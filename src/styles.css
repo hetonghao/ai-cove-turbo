@@ -430,11 +430,11 @@ h2 {
   font-weight: 700;
 }
 
-.b-control[aria-pressed="true"] .b-switch {
+.b-controls [aria-pressed="true"] .b-switch {
   background: var(--b-accent);
 }
 
-.b-control[aria-pressed="true"] .b-switch i {
+.b-controls [aria-pressed="true"] .b-switch i {
   transform: translateX(11px);
   background: #142013;
 }
@@ -5748,13 +5748,21 @@ body[data-active-tab="config"][data-config-view="catalog"] #panel-config .b-mode
   }
 }
 
-.b-image-control { display: flex; align-items: center; gap: 4px; }
-.b-image-control > .b-control { flex: 1; min-width: 0; }
-.b-image-settings { display: grid; place-items: center; width: 34px; height: 36px; flex: none; color: var(--b-muted); background: transparent; border: 1px solid var(--b-line); border-radius: 8px; cursor: pointer; }
+.b-image-control { position: relative; }
+.b-image-toggle { display: flex; align-items: center; gap: inherit; align-self: stretch; padding: 0; background: transparent; }
+/* 保留整行切换的点击范围，齿轮在它上方独立接收点击。 */
+.b-image-toggle::before { content: ""; position: absolute; inset: 0; border-radius: inherit; }
+.b-image-settings { position: relative; z-index: 1; display: grid; place-items: center; width: 34px; height: 36px; flex: none; margin-inline-start: auto; color: var(--b-muted); background: transparent; border: 1px solid var(--b-line); border-radius: 8px; cursor: pointer; }
 .b-image-settings svg { width: 16px; height: 16px; }
 .b-image-settings:hover, .b-image-settings:focus-visible { color: var(--b-ink); border-color: currentColor; }
 .b-model-dialog.b-image-dialog { inline-size: min(560px, calc(100vw - 24px)); block-size: fit-content; min-height: 0; max-height: calc(100dvh - 24px); overflow-y: auto; }
-.b-image-dialog .b-model-dialog__surface { display: block; block-size: auto; min-height: 0; }
+.b-image-dialog .b-model-dialog__surface {
+  display: block;
+  block-size: auto;
+  min-height: 0;
+  /* 弹窗由表单撑高；WebKit 18.4 会把相对于弹窗的 100% 高度上限算成 0。 */
+  max-block-size: none;
+}
 .b-image-fields { padding: 18px 22px; display: grid; gap: 14px; }
 .b-image-options { border: 1px solid var(--b-line); border-radius: 12px; overflow: hidden; }
 .b-image-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(130px, 41%); align-items: start; gap: 16px; padding: 14px; }
