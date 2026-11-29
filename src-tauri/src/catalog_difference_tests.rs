@@ -26,6 +26,7 @@ impl Fixture {
         builtin["display_name"] = json!("Codex name");
         builtin.as_object_mut().ok_or("model")?.remove("future_key");
         builtin["supports_search_tool"] = json!(true);
+        builtin["visibility"] = json!("hide");
         let root_fields = root_fields_from_document(&json!({"models":[builtin]}));
         fs::write(&fixed, serde_json::to_vec(&local)?)?;
         fs::write(
@@ -53,8 +54,7 @@ impl Fixture {
 }
 
 #[test]
-fn lists_every_raw_field_except_priority_without_legacy_conflict_markers()
--> Result<(), Box<dyn Error>> {
+fn review_and_badges_only_count_settings_offered_to_the_user() -> Result<(), Box<dyn Error>> {
     let f = Fixture::new()?;
     let review = catalog_differences(&f.home, &f.config, &f.recovery)?;
     let fields = &review.models["alpha"];
@@ -63,16 +63,12 @@ fn lists_every_raw_field_except_priority_without_legacy_conflict_markers()
             .iter()
             .map(|d| d.field.as_deref())
             .collect::<Vec<_>>(),
-        [
-            Some("display_name"),
-            Some("future_key"),
-            Some("supports_search_tool")
-        ]
+        [Some("display_name"), Some("visibility")]
     );
     assert_eq!(fields[0].local, Some(json!("Local name")));
     assert_eq!(fields[0].codex, Some(json!("Codex name")));
-    assert_eq!(fields[1].local, Some(Value::Null));
-    assert_eq!(fields[1].codex, None);
+    let status = read_catalog(&f.home, &f.config, &f.recovery, false, true, false)?;
+    assert_eq!(status.difference_counts["alpha"], fields.len());
     Ok(())
 }
 
@@ -103,18 +99,12 @@ fn retaining_then_adopting_one_field_preserves_other_settings_and_rejects_an_old
         apply(&initial, &[choose("display_name", DifferenceChoice::Codex)]),
         Err(CatalogError::ContentChanged)
     ));
-    apply(
-        &ack,
-        &[
-            choose("future_key", DifferenceChoice::Codex),
-            choose("supports_search_tool", DifferenceChoice::Codex),
-        ],
-    )?;
+    apply(&ack, &[choose("visibility", DifferenceChoice::Codex)])?;
     let doc: Value = serde_json::from_slice(&fs::read(&f.fixed)?)?;
     assert_eq!(doc["models"][0]["display_name"], "Local name");
     assert_eq!(doc["models"][0]["priority"], 1);
-    assert!(doc["models"][0].get("future_key").is_none());
-    assert_eq!(doc["models"][0]["supports_search_tool"], true);
+    assert_eq!(doc["models"][0].get("future_key"), Some(&Value::Null));
+    assert_eq!(doc["models"][0]["visibility"], "hide");
     assert_eq!(read()?.models["alpha"].len(), 1);
     let mut record = read_record(&f.recovery)?.ok_or("missing record")?;
     record
@@ -190,7 +180,7 @@ fn invalid_batch_or_unavailable_defaults_never_partially_write() -> Result<(), B
             &review,
             &[
                 choose("display_name", DifferenceChoice::Local),
-                choose("priority", DifferenceChoice::Codex)
+                choose("supports_search_tool", DifferenceChoice::Codex)
             ]
         )
         .is_err()
@@ -224,16 +214,16 @@ fn editing_context_does_not_rematerialize_an_accepted_absent_compact_limit()
     local["max_context_window"] = json!(500000);
     local["default_reasoning_level"] = json!("low");
     local["supported_reasoning_levels"] = json!([{"effort":"low","description":""}]);
-    local["auto_compact_token_limit"] = json!(180000);
+    // Existing v1.2.2 users could explicitly adopt an omitted limit. Keep that choice on upgrade.
     fs::write(&f.fixed, serde_json::to_vec(&doc)?)?;
-    let review = catalog_differences(&f.home, &f.config, &f.recovery)?;
-    resolve_catalog_differences(
-        &f.home,
-        &f.config,
-        &f.recovery,
-        &review.revision,
-        &[choose("auto_compact_token_limit", DifferenceChoice::Codex)],
-    )?;
+    let mut metadata = read_metadata(&f.home);
+    set_root_field_source(
+        &mut metadata,
+        "alpha",
+        "auto_compact_token_limit",
+        "Codex 默认",
+    );
+    save_metadata(&f.home, &metadata)?;
     let status = read_catalog(&f.home, &f.config, &f.recovery, true, false, false)?;
     let mut models = status.models;
     models[0].description = "only the description changed".into();
@@ -352,5 +342,243 @@ fn review_preserves_unknown_metadata_and_recovery_never_switches_the_active_poin
         Err(CatalogError::ContentChanged)
     ));
     assert_eq!(fs::read(&f.fixed)?, b"external change");
+    Ok(())
+}
+
+#[test]
+fn generated_descriptions_and_noneditable_fields_never_become_decisions() {
+    use super::defaults::{Rule, rule};
+    let official = json!("official");
+    assert!(
+        rule(
+            "alpha",
+            "visibility",
+            Some(&json!("hide")),
+            Some(&json!("none"))
+        ) == Rule::Codex
+    );
+    for generated in [
+        "来自当前密钥可用模型列表",
+        "Codex model alpha",
+        "Codex 模型 alpha",
+        "   ",
+    ] {
+        assert!(
+            rule(
+                "alpha",
+                "description",
+                Some(&json!(generated)),
+                Some(&official)
+            ) == Rule::Codex
+        );
+    }
+    for custom in ["Codex 模型 alpha - 私用", "Codex model beta", "自定义描述"] {
+        assert!(
+            rule(
+                "alpha",
+                "description",
+                Some(&json!(custom)),
+                Some(&official)
+            ) == Rule::Ask
+        );
+    }
+    for key in [
+        "base_instructions",
+        "some_future_capability",
+        "auto_compact_token_limit",
+    ] {
+        assert!(rule("alpha", key, Some(&json!(1)), None) == Rule::Local);
+        assert!(rule("alpha", key, Some(&json!(1)), Some(&Value::Null)) == Rule::Codex);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn live_sync_applies_automatic_defaults_even_with_unchanged_reference_and_requires_no_second_write()
+-> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new()?;
+    let binary = f.home.join("codex-fixture");
+    fs::write(
+        &binary,
+        "#!/bin/sh\ncase $1 in debug) cat \"${0%/*}/bundled.json\" ;; *) echo fixture ;; esac\n",
+    )?;
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
+    let local_before: Value = serde_json::from_slice(&fs::read(&f.fixed)?)?;
+    let mut root = local_before.clone();
+    let official = &mut root["models"][0];
+    official["description"] = json!("Official description");
+    official["base_instructions"] = json!("official instructions");
+    official["future_capability"] = Value::Null;
+    official["supports_search_tool"] = json!(true);
+    official["context_window"] = json!(272000);
+    official["max_context_window"] = json!(872000);
+    official["default_reasoning_level"] = json!("low");
+    official["supported_reasoning_levels"] =
+        json!([{"effort":"low","description":"Fast"},{"effort":"high","description":"Deep"}]);
+    fs::write(f.home.join("bundled.json"), serde_json::to_vec(&root)?)?;
+    let sync = || {
+        sync_catalog_with_executable(
+            &f.home,
+            &f.config,
+            &f.recovery,
+            CatalogSyncOptions {
+                expected_revision: "",
+                loaded: true,
+                request_verified: true,
+                restart_required: false,
+                bundled_executable: Some(&binary),
+            },
+        )
+    };
+    sync()?;
+    let mut legacy = local_before;
+    let model = &mut legacy["models"][0];
+    model["description"] = json!("来自当前密钥可用模型列表");
+    model["base_instructions"] = json!("old instructions");
+    model["future_capability"] = json!(true);
+    model["private_only"] = json!({"x":42});
+    model["auto_compact_token_limit"] = json!(900000);
+    model["context_window"] = json!(1000000);
+    model["max_context_window"] = json!(1000000);
+    model["default_reasoning_level"] = json!("high");
+    model["supported_reasoning_levels"] =
+        json!([{"effort":"high","description":"","private":7},"low"]);
+    let custom = json!({"slug":"local-only","base_instructions":"private","shell_type":"shell_command","support_verbosity":true,"truncation_policy":{"mode":"tokens","limit":20}});
+    legacy["models"]
+        .as_array_mut()
+        .ok_or("models")?
+        .push(custom.clone());
+    fs::write(&f.fixed, serde_json::to_vec(&legacy)?)?;
+    let updated = sync()?;
+    assert!(updated.restart_required && !updated.loaded && !updated.request_verified);
+    let bytes = fs::read(&f.fixed)?;
+    let doc: Value = serde_json::from_slice(&bytes)?;
+    let m = &doc["models"][0];
+    assert_eq!(m["description"], "Official description");
+    assert_eq!(m["base_instructions"], "official instructions");
+    assert_eq!(m.get("future_capability"), Some(&Value::Null));
+    assert_eq!(m["private_only"], json!({"x":42}));
+    assert_eq!(m["auto_compact_token_limit"], 900000);
+    assert_eq!(m["default_reasoning_level"], "high");
+    assert_eq!(
+        m["supported_reasoning_levels"],
+        json!([{"effort":"high","description":"Deep","private":7},{"effort":"low","description":"Fast"}])
+    );
+    assert_eq!(doc["models"][1], custom);
+    let review = catalog_differences(&f.home, &f.config, &f.recovery)?;
+    assert_eq!(
+        review.models["alpha"]
+            .iter()
+            .map(|d| d.field.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("context_window"), Some("max_context_window")]
+    );
+    assert_eq!(updated.difference_counts["alpha"], 2);
+    let metadata = read_metadata(&f.home);
+    let repeated = sync()?;
+    assert!(!repeated.restart_required && repeated.loaded);
+    assert_eq!(fs::read(&f.fixed)?, bytes);
+    assert_eq!(read_metadata(&f.home), metadata);
+    resolve_catalog_differences(
+        &f.home,
+        &f.config,
+        &f.recovery,
+        &review.revision,
+        &[choose("context_window", DifferenceChoice::Codex)],
+    )?;
+    let doc: Value = serde_json::from_slice(&fs::read(&f.fixed)?)?;
+    assert_eq!(doc["models"][0]["context_window"], 272000);
+    assert_eq!(doc["models"][0]["auto_compact_token_limit"], 244800);
+    root["models"][0]["description"] = json!("New official description");
+    fs::write(f.home.join("bundled.json"), serde_json::to_vec(&root)?)?;
+    assert_eq!(sync()?.models[0].description, "New official description");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&f.fixed)?)?;
+    doc["models"][0]["description"] = json!("My edited description");
+    fs::write(&f.fixed, serde_json::to_vec(&doc)?)?;
+    assert_eq!(sync()?.models[0].description, "My edited description");
+    assert!(
+        catalog_differences(&f.home, &f.config, &f.recovery)?.models["alpha"]
+            .iter()
+            .any(|d| d.field.as_deref() == Some("description"))
+    );
+    Ok(())
+}
+
+#[test]
+fn choosing_reasoning_changes_membership_without_asking_about_descriptions_or_the_default()
+-> Result<(), Box<dyn Error>> {
+    let f = Fixture::new()?;
+    let mut doc: Value = serde_json::from_slice(&fs::read(&f.fixed)?)?;
+    doc["models"][0]["supported_reasoning_levels"] =
+        json!(["high", {"effort":"low", "local_note":1}, "custom"]);
+    doc["models"][0]["default_reasoning_level"] = json!("high");
+    fs::write(&f.fixed, serde_json::to_vec(&doc)?)?;
+    let mut record = read_record(&f.recovery)?.ok_or("record")?;
+    let root = record.root_fields.get_mut("alpha").ok_or("alpha")?;
+    root.insert("supported_reasoning_levels".into(), json!([{"effort":"medium","description":"Official medium"},{"effort":"low","description":"Official low"}]));
+    root.insert("default_reasoning_level".into(), json!("medium"));
+    write_record(&f.recovery, &record)?;
+    let review = catalog_differences(&f.home, &f.config, &f.recovery)?;
+    let diffs = &review.models["alpha"];
+    let d = diffs
+        .iter()
+        .find(|d| d.field.as_deref() == Some("supported_reasoning_levels"))
+        .ok_or("missing effort choice")?;
+    assert_eq!(d.local, Some(json!(["low", "high"])));
+    assert_eq!(d.codex, Some(json!(["low", "medium"])));
+    assert!(
+        !diffs
+            .iter()
+            .any(|d| d.field.as_deref() == Some("default_reasoning_level"))
+    );
+    resolve_catalog_differences(
+        &f.home,
+        &f.config,
+        &f.recovery,
+        &review.revision,
+        &[choose(
+            "supported_reasoning_levels",
+            DifferenceChoice::Codex,
+        )],
+    )?;
+    let doc: Value = serde_json::from_slice(&fs::read(&f.fixed)?)?;
+    let m = &doc["models"][0];
+    assert_eq!(
+        m["supported_reasoning_levels"],
+        json!([{"effort":"low","description":"Official low","local_note":1},"custom",{"effort":"medium","description":"Official medium"}])
+    );
+    assert_eq!(m["default_reasoning_level"], "medium");
+    assert!(
+        !catalog_differences(&f.home, &f.config, &f.recovery)?.models["alpha"]
+            .iter()
+            .any(|d| d.field.as_deref() == Some("supported_reasoning_levels"))
+    );
+    Ok(())
+}
+
+#[test]
+fn ordinary_editor_save_keeps_an_official_limit_and_resolves_a_blank_description()
+-> Result<(), Box<dyn Error>> {
+    let f = Fixture::new()?;
+    let mut record = read_record(&f.recovery)?.ok_or("record")?;
+    let root = record.root_fields.get_mut("alpha").ok_or("alpha")?;
+    root.insert("auto_compact_token_limit".into(), json!(195000));
+    root.insert("description".into(), json!("Official description"));
+    write_record(&f.recovery, &record)?;
+    let mut doc: Value = serde_json::from_slice(&fs::read(&f.fixed)?)?;
+    let m = &mut doc["models"][0];
+    m["context_window"] = json!(200000);
+    m["max_context_window"] = json!(300000);
+    m["auto_compact_token_limit"] = json!(195000);
+    m["supported_reasoning_levels"] = json!(["low"]);
+    m["default_reasoning_level"] = json!("low");
+    fs::write(&f.fixed, serde_json::to_vec(&doc)?)?;
+    let status = read_catalog(&f.home, &f.config, &f.recovery, false, true, false)?;
+    let mut models = status.models;
+    models[0].description.clear();
+    let next = save_catalog_models(&f.home, &f.config, &f.recovery, &models, &status.revision)?;
+    assert_eq!(next.models[0].description, "Official description");
+    assert_eq!(next.models[0].auto_compact_token_limit, Some(195000));
     Ok(())
 }

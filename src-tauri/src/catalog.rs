@@ -9,6 +9,8 @@ use std::{
 
 use serde_json::Value;
 
+#[path = "catalog_defaults.rs"]
+mod defaults;
 #[path = "catalog_differences.rs"]
 mod differences;
 pub(crate) use differences::{
@@ -135,29 +137,24 @@ fn sync_catalog_with_executable(
             &record,
         )?;
     }
-    let current_bytes = fs::read(&fixed_path).map_err(CatalogError::Read)?;
-    if !reinitialized
-        && !options.expected_revision.is_empty()
-        && digest(&current_bytes) != options.expected_revision
-    {
-        return Err(CatalogError::ContentChanged);
-    }
-    let record = sync_catalog_from_root_with_executable(
+    let (record, changed) = sync_catalog_from_root_with_executable(
         &fixed_path,
         recovery_path,
         record,
         options.bundled_executable,
+        if reinitialized {
+            ""
+        } else {
+            options.expected_revision
+        },
     )?;
+    let modified = reinitialized || changed;
     status_from_file(
         &fixed_path,
         &record,
-        options.restart_required || reinitialized,
-        if reinitialized { false } else { options.loaded },
-        if reinitialized {
-            false
-        } else {
-            options.request_verified
-        },
+        options.restart_required || modified,
+        options.loaded && !modified,
+        options.request_verified && !modified,
     )
 }
 
@@ -174,9 +171,12 @@ pub(crate) fn preview_catalog_models(
     removed_slugs: &[String],
 ) -> Result<(String, CatalogMetadata), CatalogError> {
     let fixed_path = fixed_catalog_path(home);
-    let _record = read_record(recovery_path)?.ok_or(CatalogError::SourceUnavailable)?;
+    let record = read_record(recovery_path)?.ok_or(CatalogError::SourceUnavailable)?;
     let pointer = read_catalog_pointer(config_path)?;
-    if !is_fixed_pointer(pointer.as_deref(), &fixed_path) {
+    if record.released
+        || !owned_record(&record, &fixed_path, config_path)
+        || !is_fixed_pointer(pointer.as_deref(), &fixed_path)
+    {
         return Err(CatalogError::OwnershipConflict);
     }
     let bytes = fs::read(&fixed_path).map_err(CatalogError::Read)?;
@@ -187,8 +187,13 @@ pub(crate) fn preview_catalog_models(
     if let Some(slug) = protected_root_slug(&previous_metadata, removed_slugs) {
         return Err(CatalogError::ProtectedModel(slug));
     }
-    let (next_bytes, metadata) =
-        prepare_catalog_models(&bytes, &previous_metadata, models, removed_slugs)?;
+    let (next_bytes, metadata) = prepare_catalog_models(
+        &bytes,
+        &previous_metadata,
+        Some(&record),
+        models,
+        removed_slugs,
+    )?;
     Ok((digest(&next_bytes), metadata))
 }
 
@@ -268,13 +273,15 @@ fn ensure_catalog_with_executable(
         } else {
             rewrite_stale_fixed_pointer(config_path, pointer.as_deref(), &fixed_path)?;
         }
-        let record = sync_catalog_from_root_with_executable(
+        let (record, changed) = sync_catalog_from_root_with_executable(
             &fixed_path,
             recovery_path,
             record,
             bundled_executable,
+            "",
         )?;
-        return status_from_file(&fixed_path, &record, reinitialized, !reinitialized, false);
+        let modified = changed || reinitialized;
+        return status_from_file(&fixed_path, &record, modified, !modified, false);
     }
 
     let current_pointer = read_catalog_pointer(config_path)?;
@@ -457,7 +464,10 @@ pub(crate) fn update_catalog(
     let fixed_path = fixed_catalog_path(home);
     let record = read_record(recovery_path)?.ok_or(CatalogError::SourceUnavailable)?;
     let pointer = read_catalog_pointer(config_path)?;
-    if !is_fixed_pointer(pointer.as_deref(), &fixed_path) {
+    if record.released
+        || !owned_record(&record, &fixed_path, config_path)
+        || !is_fixed_pointer(pointer.as_deref(), &fixed_path)
+    {
         return Err(CatalogError::OwnershipConflict);
     }
     let bytes = fs::read(&fixed_path).map_err(CatalogError::Read)?;
@@ -534,10 +544,18 @@ pub(crate) fn update_catalog(
     });
     // ponytail: legacy catalogs get a one-time safe-field migration before validation.
     migrate_legacy_models(models);
+    let previous_metadata = catalog_storage::read_metadata(&fixed_path);
+    let mut metadata = previous_metadata.clone();
+    if metadata.root_available && metadata.root_source_type.as_deref() == Some("bundled_cli") {
+        defaults::reconcile(&mut document, &record.root_fields, &record, &mut metadata);
+    }
     validate_codex_document(&document)?;
-    write_atomic(
+    write_catalog_edit(
         &fixed_path,
+        &bytes,
         &serde_json::to_vec_pretty(&document).map_err(CatalogError::Json)?,
+        &previous_metadata,
+        &metadata,
     )?;
     status_from_file(&fixed_path, &record, true, false, false)
 }
@@ -570,7 +588,10 @@ pub(crate) fn save_catalog_models_with_removals(
     let fixed_path = fixed_catalog_path(home);
     let record = read_record(recovery_path)?.ok_or(CatalogError::SourceUnavailable)?;
     let pointer = read_catalog_pointer(config_path)?;
-    if !is_fixed_pointer(pointer.as_deref(), &fixed_path) {
+    if record.released
+        || !owned_record(&record, &fixed_path, config_path)
+        || !is_fixed_pointer(pointer.as_deref(), &fixed_path)
+    {
         return Err(CatalogError::OwnershipConflict);
     }
     let bytes = fs::read(&fixed_path).map_err(CatalogError::Read)?;
@@ -581,23 +602,51 @@ pub(crate) fn save_catalog_models_with_removals(
     if let Some(slug) = protected_root_slug(&previous_metadata, removed_slugs) {
         return Err(CatalogError::ProtectedModel(slug));
     }
-    let (next_bytes, metadata) =
-        prepare_catalog_models(&bytes, &previous_metadata, models, removed_slugs)?;
-    write_atomic(&fixed_path, &next_bytes)?;
-    if let Err(error) = catalog_storage::write_metadata(&fixed_path, &metadata) {
-        let _ = write_atomic(&fixed_path, &bytes);
-        let _ = catalog_storage::write_metadata(&fixed_path, &previous_metadata);
+    let (next_bytes, metadata) = prepare_catalog_models(
+        &bytes,
+        &previous_metadata,
+        Some(&record),
+        models,
+        removed_slugs,
+    )?;
+    write_catalog_edit(
+        &fixed_path,
+        &bytes,
+        &next_bytes,
+        &previous_metadata,
+        &metadata,
+    )?;
+    status_from_file(&fixed_path, &record, true, false, false)
+}
+
+fn write_catalog_edit(
+    path: &Path,
+    before: &[u8],
+    after: &[u8],
+    old_metadata: &CatalogMetadata,
+    metadata: &CatalogMetadata,
+) -> Result<(), CatalogError> {
+    write_atomic(path, after)?;
+    if metadata != old_metadata
+        && let Err(error) = catalog_storage::write_metadata(path, metadata)
+    {
+        if fs::read(path).is_ok_and(|current| current == after) {
+            write_atomic(path, before)?;
+        }
         return Err(error);
     }
-    status_from_file(&fixed_path, &record, true, false, false)
+    Ok(())
 }
 
 fn prepare_catalog_models(
     bytes: &[u8],
     previous_metadata: &CatalogMetadata,
+    snapshot: Option<&OwnershipRecord>,
     models: &[CatalogModel],
     removed_slugs: &[String],
 ) -> Result<(Vec<u8>, CatalogMetadata), CatalogError> {
+    let official =
+        snapshot.filter(|_| previous_metadata.root_source_type.as_deref() == Some("bundled_cli"));
     let normalized_models = models
         .iter()
         .cloned()
@@ -619,7 +668,12 @@ fn prepare_catalog_models(
     let mut seen = std::collections::HashSet::new();
     for (requested, model) in models.iter().zip(&normalized_models) {
         model
-            .validate_complete()
+            .validate_complete(
+                official
+                    .and_then(|record| record.root_fields.get(&model.slug))
+                    .and_then(|fields| fields.get("auto_compact_token_limit"))
+                    .and_then(Value::as_u64),
+            )
             .map_err(CatalogError::InvalidSchema)?;
         if !seen.insert(model.slug.clone()) {
             return Err(CatalogError::InvalidModel(model.slug.clone()));
@@ -669,7 +723,6 @@ fn prepare_catalog_models(
                 )
         })
     });
-    validate_codex_document(&document)?;
     let mut metadata = previous_metadata.clone();
     if let Some(template) = template.as_ref() {
         metadata.root_template_source_slug = template
@@ -691,6 +744,12 @@ fn prepare_catalog_models(
                 .insert(model.slug.clone(), model.conflicts.clone());
         }
     }
+    if metadata.root_available
+        && let Some(record) = official
+    {
+        defaults::reconcile(&mut document, &record.root_fields, record, &mut metadata);
+    }
+    validate_codex_document(&document)?;
     Ok((
         serde_json::to_vec_pretty(&document).map_err(CatalogError::Json)?,
         metadata,
@@ -787,21 +846,53 @@ fn sync_catalog_from_root_with_executable(
     recovery_path: &Path,
     mut record: OwnershipRecord,
     bundled_executable: Option<&Path>,
-) -> Result<OwnershipRecord, CatalogError> {
+    expected_revision: &str,
+) -> Result<(OwnershipRecord, bool), CatalogError> {
+    let before = fs::read(fixed_path).map_err(CatalogError::Read)?;
+    if !expected_revision.is_empty() && digest(&before) != expected_revision {
+        return Err(CatalogError::ContentChanged);
+    }
+    let metadata_path = catalog_storage::metadata_path(fixed_path);
+    let metadata_bytes = catalog_storage::read_optional(&metadata_path)?;
+    let metadata_before = metadata_bytes
+        .as_deref()
+        .map(catalog_storage::decode_metadata)
+        .transpose()?
+        .unwrap_or_default();
+    // A CLI probe can take seconds; only write back to the catalog and metadata it started with.
+    let check_inputs = || -> Result<(), CatalogError> {
+        let current = read_record(recovery_path)?.ok_or(CatalogError::OwnershipConflict)?;
+        if current.released
+            || !owned_record(&current, fixed_path, &record.config_path)
+            || !is_fixed_pointer(
+                read_catalog_pointer(&record.config_path)?.as_deref(),
+                fixed_path,
+            )
+        {
+            return Err(CatalogError::OwnershipConflict);
+        }
+        if current != record
+            || catalog_storage::read_optional(&metadata_path)? != metadata_bytes
+            || fs::read(fixed_path).map_err(CatalogError::Read)? != before
+        {
+            return Err(CatalogError::ContentChanged);
+        }
+        Ok(())
+    };
     let read_at = now_ms_string();
     let Some(snapshot) = root_snapshot(&record.config_path, bundled_executable) else {
-        let mut metadata = catalog_storage::read_metadata(fixed_path);
+        check_inputs()?;
+        let mut metadata = metadata_before;
         metadata.root_available = false;
         metadata.root_unavailable_reason = Some("root_catalog_unavailable".to_owned());
         metadata.root_unavailable_at = Some(read_at.clone());
         metadata.root_last_read_at = Some(read_at);
         catalog_storage::write_metadata(fixed_path, &metadata)?;
-        return Ok(record);
+        return Ok((record, false));
     };
     let source_document = snapshot.document;
     let source_models = snapshot.models;
     let source_digest = canonical_digest(&source_document).map_err(CatalogError::Json)?;
-    let metadata_before = catalog_storage::read_metadata(fixed_path);
     let mut metadata = metadata_before.clone();
     metadata.root_last_read_at = Some(read_at);
     metadata.root_available = true;
@@ -842,10 +933,18 @@ fn sync_catalog_from_root_with_executable(
         && metadata_before.root_codex_version == metadata.root_codex_version
         && metadata_before.root_client_version == metadata.root_client_version
         && metadata_before.root_binary_digest == metadata.root_binary_digest;
-    if !record.root_fields.is_empty() && root_metadata_stable {
-        return Ok(record);
+    let fields = root_fields_from_document(&source_document);
+    let mut document: Value = serde_json::from_slice(&before).map_err(CatalogError::Json)?;
+    let changed = defaults::reconcile(&mut document, &fields, &record, &mut metadata);
+    if root_metadata_stable && !changed && fields == record.root_fields {
+        return Ok((record, false));
     }
-    // Refresh the reference snapshot only. Every difference in an owned catalog is a user decision.
+    let after = if changed {
+        validate_codex_document(&document)?;
+        Some(serde_json::to_vec_pretty(&document).map_err(CatalogError::Json)?)
+    } else {
+        None
+    };
     let next_seen = source_models
         .iter()
         .map(|model| model.slug.clone())
@@ -854,7 +953,12 @@ fn sync_catalog_from_root_with_executable(
     metadata.root_seen_slugs.clone_from(&next_seen);
     metadata.root_field_digests = root_field_digests(&source_document);
     metadata.root_last_synced_at = Some(now_ms_string());
-    let fields = root_fields_from_document(&source_document);
+    check_inputs()?;
+    // Publish the official snapshot last: an interrupted sync can replay against the previous one.
+    catalog_storage::write_metadata(fixed_path, &metadata)?;
+    if let Some(next) = after {
+        write_atomic(fixed_path, &next)?;
+    }
     if record.root_fields != fields
         || record.root_slugs != next_seen
         || !record.root_document.is_null()
@@ -864,8 +968,7 @@ fn sync_catalog_from_root_with_executable(
         record.root_document = Value::Null;
         write_record(recovery_path, &record)?;
     }
-    catalog_storage::write_metadata(fixed_path, &metadata)?;
-    Ok(record)
+    Ok((record, changed))
 }
 
 struct RootSnapshot {
@@ -2254,11 +2357,12 @@ mod tests {
         permissions.set_mode(0o755);
         fs::set_permissions(&executable, permissions)?;
 
-        let record = sync_catalog_from_root_with_executable(
+        let (record, _) = sync_catalog_from_root_with_executable(
             &fixed_catalog_path(root.path()),
             &recovery,
             read_record(&recovery)?.ok_or("recovery missing")?,
             Some(&executable),
+            "",
         )?;
         assert_eq!(
             catalog_storage::read_metadata(&fixed_catalog_path(root.path())).root_seen_slugs,
@@ -2298,11 +2402,12 @@ mod tests {
             &executable,
             format!("#!/bin/sh\ncat \"{}\"\n", bundled_v2.display()),
         )?;
-        let record = sync_catalog_from_root_with_executable(
+        let (record, _) = sync_catalog_from_root_with_executable(
             &fixed_catalog_path(root.path()),
             &recovery,
             record,
             Some(&executable),
+            "",
         )?;
         let status = status_from_file(
             &fixed_catalog_path(root.path()),
@@ -2350,11 +2455,12 @@ mod tests {
         let mut permissions = fs::metadata(&executable)?.permissions();
         permissions.set_mode(0o755);
         fs::set_permissions(&executable, permissions)?;
-        let record = sync_catalog_from_root_with_executable(
+        let (record, _) = sync_catalog_from_root_with_executable(
             &fixed_catalog_path(root.path()),
             &recovery,
             read_record(&recovery)?.ok_or("recovery missing")?,
             Some(&executable),
+            "",
         )?;
 
         let invalid = root.path().join("codex-invalid");
@@ -2362,11 +2468,12 @@ mod tests {
         let mut permissions = fs::metadata(&invalid)?.permissions();
         permissions.set_mode(0o755);
         fs::set_permissions(&invalid, permissions)?;
-        let record = sync_catalog_from_root_with_executable(
+        let (record, _) = sync_catalog_from_root_with_executable(
             &fixed_catalog_path(root.path()),
             &recovery,
             record,
             Some(&invalid),
+            "",
         )?;
         let status = status_from_file(
             &fixed_catalog_path(root.path()),
@@ -2398,8 +2505,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn root_refresh_preserves_local_fields_until_an_explicit_choice() -> Result<(), Box<dyn Error>>
-    {
+    fn root_refresh_preserves_editable_values_but_synchronizes_hidden_capabilities()
+    -> Result<(), Box<dyn Error>> {
         let root = tempdir()?;
         let source = root.path().join("source.json");
         let (config, _) = fixture(root.path(), Some(&source));
@@ -2431,11 +2538,12 @@ mod tests {
         let mut permissions = fs::metadata(&bundled)?.permissions();
         permissions.set_mode(0o755);
         fs::set_permissions(&bundled, permissions)?;
-        let record = sync_catalog_from_root_with_executable(
+        let (record, _) = sync_catalog_from_root_with_executable(
             &fixed_catalog_path(root.path()),
             &recovery,
             read_record(&recovery)?.ok_or("recovery missing")?,
             Some(&bundled),
+            "",
         )?;
         let synced = status_from_file(
             &fixed_catalog_path(root.path()),
@@ -2484,7 +2592,11 @@ mod tests {
                 .iter()
                 .any(|slug| slug == "beta")
         );
-        assert_eq!(saved.revision, synced.revision);
+        assert_eq!(
+            synced_alpha.truncation_policy.as_ref(),
+            root_document["models"][0].get("truncation_policy")
+        );
+        assert_ne!(saved.revision, synced.revision);
         Ok(())
     }
 
@@ -2522,11 +2634,12 @@ mod tests {
         let mut permissions = fs::metadata(&bundled)?.permissions();
         permissions.set_mode(0o755);
         fs::set_permissions(&bundled, permissions)?;
-        let record = sync_catalog_from_root_with_executable(
+        let (record, _) = sync_catalog_from_root_with_executable(
             &fixed_catalog_path(root.path()),
             &recovery,
             read_record(&recovery)?.ok_or("recovery missing")?,
             Some(&bundled),
+            "",
         )?;
         let status = status_from_file(
             &fixed_catalog_path(root.path()),
@@ -2566,11 +2679,12 @@ mod tests {
         permissions.set_mode(0o755);
         fs::set_permissions(&executable, permissions)?;
 
-        let synced_record = sync_catalog_from_root_with_executable(
+        let (synced_record, _) = sync_catalog_from_root_with_executable(
             &fixed_catalog_path(root.path()),
             &recovery,
             record,
             Some(&executable),
+            "",
         )?;
         let fixed = fixed_catalog_path(root.path());
         let before = read_metadata(root.path());
@@ -2591,6 +2705,7 @@ mod tests {
             &recovery,
             synced_record,
             Some(&executable),
+            "",
         )?;
         assert_eq!(read_metadata(root.path()), before);
         assert_eq!(fs::read(&fixed)?, original_bytes);
@@ -3037,7 +3152,8 @@ mod tests {
     fn new_model_uses_the_gpt_5_6_sol_entry_as_template() -> Result<(), Box<dyn Error>> {
         let bytes = br#"{"models":[{"slug":"gpt-5.6-sol","display_name":"Sol","description":"template","visibility":"list","priority":1,"context_window":125000,"max_context_window":250000,"supported_reasoning_levels":[{"effort":"low"}],"default_reasoning_level":"low","truncation_policy":{"mode":"tokens","limit":10000},"shell_type":"shell_command","support_verbosity":true,"template_only":"kept","base_instructions":"Sol base","model_messages":{"instructions_template":"Sol instructions"}}]}"#;
         let model = complete_model("gamma");
-        let (next, _) = prepare_catalog_models(bytes, &CatalogMetadata::default(), &[model], &[])?;
+        let (next, _) =
+            prepare_catalog_models(bytes, &CatalogMetadata::default(), None, &[model], &[])?;
         let document: Value = serde_json::from_slice(&next)?;
         let gamma = document["models"]
             .as_array()
@@ -3052,7 +3168,8 @@ mod tests {
         let bytes = br#"{"models":[{"slug":"gpt-5.6-sol","display_name":"GPT-5.6-Sol","description":"template","visibility":"list","priority":1,"context_window":125000,"max_context_window":250000,"supported_reasoning_levels":[{"effort":"low"}],"default_reasoning_level":"low","truncation_policy":{"mode":"tokens","limit":10000},"shell_type":"shell_command","support_verbosity":true,"base_instructions":"BASE:GPT-5.6-Sol:keep","availability_nux":{"message":"template availability"},"model_messages":{"instructions_template":"INSTRUCTIONS:GPT-5:keep"}}]}"#;
         let mut model = complete_model("deepseek-v4-flash");
         model.display_name = "DeepSeek V4 Flash".to_owned();
-        let (next, _) = prepare_catalog_models(bytes, &CatalogMetadata::default(), &[model], &[])?;
+        let (next, _) =
+            prepare_catalog_models(bytes, &CatalogMetadata::default(), None, &[model], &[])?;
         let document: Value = serde_json::from_slice(&next)?;
         let deepseek = document["models"]
             .as_array()
@@ -3082,7 +3199,8 @@ mod tests {
         let bytes = br#"{"models":[{"slug":"gpt-6-astra","display_name":"GPT-6-Astra","description":"template","visibility":"list","priority":1,"context_window":125000,"max_context_window":250000,"supported_reasoning_levels":[{"effort":"low"}],"default_reasoning_level":"low","truncation_policy":{"mode":"tokens","limit":10000},"shell_type":"shell_command","support_verbosity":true,"base_instructions":"You are Codex, an agent based on GPT-6.","model_messages":{"instructions_template":"Follow GPT-6 instructions"}}]}"#;
         let mut model = complete_model("glm-4.6");
         model.display_name = "GLM-4.6".to_owned();
-        let (next, _) = prepare_catalog_models(bytes, &CatalogMetadata::default(), &[model], &[])?;
+        let (next, _) =
+            prepare_catalog_models(bytes, &CatalogMetadata::default(), None, &[model], &[])?;
         let document: Value = serde_json::from_slice(&next)?;
         let glm = document["models"]
             .as_array()
@@ -3129,18 +3247,18 @@ mod tests {
     fn complete_model_validation_rejects_context_outside_bounds() {
         let mut model = complete_model("alpha");
         model.context_window = Some(300_000);
-        assert!(model.validate_complete().is_err());
+        assert!(model.validate_complete(None).is_err());
     }
 
     #[test]
     fn complete_model_validation_rejects_invalid_advanced_fields() {
         let mut model = complete_model("alpha");
         model.effective_context_window_percent = Some(101);
-        assert!(model.validate_complete().is_err());
+        assert!(model.validate_complete(None).is_err());
 
         model.effective_context_window_percent = Some(90);
         model.default_service_tier = Some("priority".to_owned());
-        assert!(model.validate_complete().is_err());
+        assert!(model.validate_complete(None).is_err());
     }
 
     #[test]

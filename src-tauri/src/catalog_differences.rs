@@ -62,7 +62,7 @@ struct Pair<'a> {
     codex: Option<Fields<'a>>,
 }
 impl<'a> Pair<'a> {
-    fn differing_keys(&self) -> Vec<Option<&'a str>> {
+    fn differing_keys(&self, slug: &str) -> Vec<Option<&'a str>> {
         let (Some(local), Some(codex)) = (&self.local, &self.codex) else {
             return vec![None];
         };
@@ -72,13 +72,23 @@ impl<'a> Pair<'a> {
             .copied()
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .filter(|key| local.get(key) != codex.get(key))
+            .filter(|key| {
+                let (a, b) = (local.get(key).copied(), codex.get(key).copied());
+                super::defaults::rule(slug, key, a, b) == super::defaults::Rule::Ask && a != b
+            })
             .map(Some)
             .collect()
     }
     fn value(side: Option<&Fields<'a>>, key: Option<&str>) -> Option<Value> {
         let side = side?;
         match key {
+            Some("supported_reasoning_levels") => {
+                let value = *side.get("supported_reasoning_levels")?;
+                Some(
+                    super::defaults::selected_efforts(value)
+                        .map_or_else(|| value.clone(), Value::from),
+                )
+            }
             Some(k) => side.get(k).map(|v| (*v).clone()),
             None => Some(Value::Object(
                 side.iter()
@@ -95,7 +105,7 @@ fn fields<'a>(iter: impl Iterator<Item = (&'a String, &'a Value)>) -> Fields<'a>
         .collect()
 }
 fn pairs<'a>(document: &'a Value, record: &'a OwnershipRecord) -> BTreeMap<&'a str, Pair<'a>> {
-    let mut pairs = BTreeMap::<_, Pair>::new();
+    let mut pairs = BTreeMap::<_, Pair<'_>>::new();
     for (slug, model) in &record.root_fields {
         pairs.entry(slug.as_str()).or_default().codex = Some(fields(model.iter()));
     }
@@ -120,7 +130,7 @@ pub(super) fn counts(
     pairs(document, record)
         .into_iter()
         .filter_map(|(slug, pair)| {
-            let n = pair.differing_keys().len();
+            let n = pair.differing_keys(slug).len();
             (n > 0).then(|| (slug.to_owned(), n))
         })
         .collect()
@@ -170,7 +180,7 @@ impl CatalogSnapshot {
         let mut models = BTreeMap::new();
         for (slug, pair) in pairs(&self.document, &self.record) {
             let mut diffs = Vec::new();
-            for field in pair.differing_keys() {
+            for field in pair.differing_keys(slug) {
                 let mut d = FieldDifference {
                     field: field.map(str::to_owned),
                     local: Pair::value(pair.local.as_ref(), field),
@@ -195,6 +205,7 @@ impl CatalogSnapshot {
             &serde_json::to_vec(&(
                 catalog_storage::digest(&self.bytes),
                 self.metadata.root_available,
+                &self.metadata.root_source_digest,
                 &models,
             ))
             .map_err(CatalogError::Json)?,
@@ -268,7 +279,7 @@ pub(crate) fn prepare_catalog_differences(
             if !review.root_available {
                 return Err(CatalogError::SourceUnavailable);
             }
-            adopt_default(entries, slug, d)?;
+            adopt_default(entries, slug, d, snapshot.record.root_fields.get(slug))?;
             if let Some(acks) = snapshot.metadata.confirmed_local.get_mut(slug) {
                 acks.remove(&d.key());
             }
@@ -302,7 +313,12 @@ pub(crate) fn prepare_catalog_differences(
             .iter()
             .filter(|m| m["slug"].as_str().is_some_and(|s| changed.contains(s)))
         {
-            validate_choices(model, decisions)?;
+            let official_limit = model["slug"]
+                .as_str()
+                .and_then(|s| snapshot.record.root_fields.get(s))
+                .and_then(|m| m.get("auto_compact_token_limit"))
+                .and_then(Value::as_u64);
+            validate_choices(model, decisions, official_limit)?;
         }
         super::validate_codex_document(&snapshot.document)?;
     }
@@ -381,6 +397,7 @@ fn adopt_default(
     entries: &mut Vec<Value>,
     slug: &str,
     d: &FieldDifference,
+    official: Option<&BTreeMap<String, Value>>,
 ) -> Result<(), CatalogError> {
     let index = entries
         .iter()
@@ -390,10 +407,47 @@ fn adopt_default(
             let model = entries[i]
                 .as_object_mut()
                 .ok_or(CatalogError::ContentChanged)?;
-            if let Some(v) = value {
+            let value = if field == "supported_reasoning_levels" {
+                official.and_then(|m| m.get(field))
+            } else {
+                value.as_ref()
+            };
+            if field == "supported_reasoning_levels"
+                && let Some(v) = value.filter(|v| v.is_array())
+                && let Some(local) = model.get_mut(field).filter(|v| v.is_array())
+            {
+                super::defaults::sync_efforts(local, v, true);
+            } else if let Some(v) = value {
                 model.insert(field.clone(), v.clone());
             } else {
                 model.remove(field);
+            }
+            // A smaller window can invalidate a locally derived compression threshold.
+            if field == "context_window"
+                && official.is_some_and(|m| !m.contains_key("auto_compact_token_limit"))
+                && let Some(context) = model.get(field).and_then(Value::as_u64)
+                && let Some(limit) = model.get_mut("auto_compact_token_limit")
+                && limit
+                    .as_u64()
+                    .is_some_and(|n| n > context.saturating_mul(90) / 100)
+            {
+                *limit = Value::from(context.saturating_mul(90) / 100);
+            }
+            if field == "supported_reasoning_levels"
+                && let Some(levels) = model.get(field).and_then(Value::as_array)
+            {
+                let mut names = levels.iter().filter_map(super::defaults::effort);
+                let default = model.get("default_reasoning_level").and_then(Value::as_str);
+                if default.is_some() && !names.clone().any(|e| Some(e) == default) {
+                    let fallback = official
+                        .and_then(|m| m.get("default_reasoning_level"))
+                        .and_then(Value::as_str)
+                        .filter(|d| names.clone().any(|e| e == *d))
+                        .or_else(|| names.next());
+                    if let Some(value) = fallback.map(Value::from) {
+                        model.insert("default_reasoning_level".into(), value);
+                    }
+                }
             }
         }
         (None, None, Some(i)) => {
@@ -416,13 +470,15 @@ fn adopt_default(
     Ok(())
 }
 
-fn validate_choices(model: &Value, decisions: &[DifferenceDecision]) -> Result<(), CatalogError> {
+fn validate_choices(
+    model: &Value,
+    decisions: &[DifferenceDecision],
+    official_limit: Option<u64>,
+) -> Result<(), CatalogError> {
     let slug = model["slug"].as_str().unwrap_or_default();
     let parsed = catalog_storage::model_from_value(model, slug.to_owned());
     let mut context = false;
     let mut reasoning = false;
-    let mut tiers = false;
-    let mut summaries = false;
     let mut whole = false;
     for d in decisions
         .iter()
@@ -430,42 +486,27 @@ fn validate_choices(model: &Value, decisions: &[DifferenceDecision]) -> Result<(
     {
         match d.field.as_deref() {
             None => whole = true,
-            Some(
-                "context_window"
-                | "max_context_window"
-                | "auto_compact_token_limit"
-                | "effective_context_window_percent",
-            ) => context = true,
-            Some("default_reasoning_level" | "supported_reasoning_levels") => reasoning = true,
-            Some("service_tiers" | "default_service_tier") => tiers = true,
-            Some("supports_reasoning_summary_parameter" | "default_reasoning_summary") => {
-                summaries = true
-            }
+            Some("context_window" | "max_context_window") => context = true,
+            Some("supported_reasoning_levels") => reasoning = true,
             _ => {}
         }
     }
     let check = || {
         if whole {
-            return parsed.validate_capabilities(false);
+            return parsed.validate_capabilities(false, official_limit);
         }
         if context
             && (parsed.context_window.is_some()
                 || parsed.max_context_window.is_some()
                 || parsed.auto_compact_token_limit.is_some())
         {
-            parsed.validate_context()?;
+            parsed.validate_context(official_limit)?;
         }
         if reasoning
-            && (!parsed.supported_reasoning_levels.is_empty()
-                || parsed.default_reasoning_level.is_some())
+            && !parsed.supported_reasoning_levels.is_empty()
+            && parsed.default_reasoning_level.is_some()
         {
             parsed.validate_reasoning()?;
-        }
-        if tiers {
-            parsed.validate_service_tier()?;
-        }
-        if summaries {
-            parsed.validate_reasoning_summary()?;
         }
         Ok(())
     };

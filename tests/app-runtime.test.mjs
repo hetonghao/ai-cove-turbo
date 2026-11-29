@@ -54,7 +54,7 @@ async function runApp(source, context) {
   vm.runInNewContext(source, context);
 }
 
-async function catalogHarness({ failSave = false, failDiscovery = false, policyReason = null, freshStatus = false, capabilityOverrides = {}, models, discoveredModels = [], initialTab = "config", initialConfigView = "settings", differenceCounts = {}, rootAvailable = false, deferCapabilityListen = false, failCapabilityListen = false, catalogProblem } = {}) {
+async function catalogHarness({ failSave = false, failDiscovery = false, policyReason = null, freshStatus = false, capabilityOverrides = {}, models, discoveredModels = [], initialTab = "config", initialConfigView = "settings", differenceCounts = {}, rootAvailable = false, rootFieldDigests = {}, deferCapabilityListen = false, failCapabilityListen = false, catalogProblem } = {}) {
   const source = await readFile(new URL("../src/app.js", import.meta.url), "utf8");
   const catalog = {
     path: "/home/test/.codex/model-catalogs/ai_cove_turbo.json",
@@ -78,6 +78,7 @@ async function catalogHarness({ failSave = false, failDiscovery = false, policyR
       rootCodexVersion: "0.42.0",
       rootSourceDigest: "abc1234567890fedcba9876543210",
       rootAvailable,
+      rootFieldDigests,
       rootUnavailableReason: "root_catalog_unavailable",
       rootLastReadAt: "1730000000000",
       rootUnavailableAt: "1730000005000",
@@ -1037,6 +1038,18 @@ test("选择 Codex 未声明的压缩阈值后，调整窗口不会重新生成�
   harness.editModel("alpha"); harness.inputEditor("context-window",900000); await harness.saveEditor();
   const model=harness.calls.find(call=>call.command === "save_model_settings").args.models[0];
   assert.equal(model.contextWindow,900000);assert.equal(model.autoCompactTokenLimit,null);
+});
+
+test("修改上下文时保留 Codex 已声明的压缩阈值", async () => {
+  const harness = await catalogHarness({ rootAvailable: true, rootFieldDigests: { alpha: { auto_compact_token_limit: "digest" } },
+    models: [{ slug: "alpha", displayName: "Alpha", description: "Alpha", visibility: "list", priority: 1,
+      contextWindow: 1_000_000, maxContextWindow: 1_000_000, autoCompactTokenLimit: 150_000,
+      supportedReasoningLevels: [{ effort: "high", description: "" }], defaultReasoningLevel: "high" }] });
+  harness.editModel("alpha");
+  harness.inputEditor("context-window", 900_000);
+  await harness.saveEditor();
+  const saved = harness.calls.find(call => call.command === "save_model_settings");
+  assert.equal(saved.args.models[0].autoCompactTokenLimit, 150_000);
 });
 
 test("异常模型上下文窗口在编辑器中应先钳制到最大值并可保存", async () => {

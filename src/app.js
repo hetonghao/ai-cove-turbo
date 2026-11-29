@@ -1520,9 +1520,13 @@
     else field.value = value == null ? "" : String(value);
   }
 
-  function preservesImplicitCompactLimit() {
-    return editorMode === "edit" && editorOriginal?.autoCompactTokenLimit == null
-      && ["Codex 默认", "用户"].includes(editorOriginal?.fieldSources?.autoCompactTokenLimit);
+  function keepsEditorCompactLimit() {
+    if (editorMode !== "edit" || !editorOriginal) return false;
+    const metadata = state.catalog?.metadata;
+    const declared = metadata?.rootSourceType === "bundled_cli"
+      && Object.hasOwn(metadata.rootFieldDigests?.[editorOriginal.slug] || {}, "auto_compact_token_limit");
+    return declared || (editorOriginal.autoCompactTokenLimit == null
+      && ["Codex 默认", "用户"].includes(editorOriginal.fieldSources?.autoCompactTokenLimit));
   }
 
   function syncEditorContextFields({ syncCurrentToMaximum = false } = {}) {
@@ -1558,14 +1562,15 @@
         : (current - MODEL_CONTEXT_MIN) / (maximum - MODEL_CONTEXT_MIN);
       range.style?.setProperty?.("--range-progress", `${Math.max(0, Math.min(1, progress)) * 100}%`);
     }
-    const compactLimit = Math.floor(current * 0.9);
-    if (hint) hint.textContent = preservesImplicitCompactLimit() ? "自动压缩阈值未声明，使用 Codex 默认行为。" : `当前设置：上下文上限 ${numberFormatter.format(current)} tokens；约 ${numberFormatter.format(compactLimit)} tokens 时开始自动压缩较早内容。`;
+    const keepLimit = keepsEditorCompactLimit();
+    const compactLimit = keepLimit ? editorOriginal.autoCompactTokenLimit : Math.floor(current * 0.9);
+    if (hint) hint.textContent = compactLimit == null ? "自动压缩阈值未声明，使用 Codex 默认行为。" : `当前设置：上下文上限 ${numberFormatter.format(current)} tokens；约 ${numberFormatter.format(compactLimit)} tokens 时开始自动压缩较早内容。`;
     const contextChanged = editorDraft && (editorDraft.contextWindow !== current || editorDraft.maxContextWindow !== maximum);
     const compactLimitExceeded = editorDraft && Number(editorDraft.autoCompactTokenLimit) > compactLimit;
     if (editorDraft && (editorMode !== "edit" || editorTouchedFields.has("contextWindow") || editorTouchedFields.has("maxContextWindow") || contextChanged || compactLimitExceeded)) {
       editorDraft.maxContextWindow = maximum;
       editorDraft.contextWindow = current;
-      if (!preservesImplicitCompactLimit()) editorDraft.autoCompactTokenLimit = compactLimit;
+      if (!keepLimit) editorDraft.autoCompactTokenLimit = compactLimit;
     }
   }
 
@@ -1792,7 +1797,7 @@
       visibility: editorMode === "edit" ? editorOriginal?.visibility || "list" : "list",
       maxContextWindow: max,
       contextWindow: current,
-      autoCompactTokenLimit: preservesImplicitCompactLimit() ? null : contextTouched
+      autoCompactTokenLimit: keepsEditorCompactLimit() ? editorOriginal.autoCompactTokenLimit ?? null : contextTouched
         ? current ? Math.floor(current * 0.9) : null
         : editorOriginal?.autoCompactTokenLimit ?? editorDraft.autoCompactTokenLimit ?? null,
       defaultReasoningLevel: effort || null,

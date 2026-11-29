@@ -6,34 +6,7 @@
     visibility: "在 Codex 中显示",
     context_window: "上下文窗口",
     max_context_window: "最大上下文",
-    auto_compact_token_limit: "自动压缩阈值",
-    effective_context_window_percent: "可用上下文比例",
-    default_reasoning_level: "默认推理强度",
     supported_reasoning_levels: "可选推理强度",
-    base_instructions: "基础指令",
-    model_messages: "模型消息模板",
-    input_modalities: "输入类型",
-    shell_type: "Shell 工具类型",
-    tool_mode: "工具模式",
-    supports_search_tool: "搜索工具",
-    supports_parallel_tool_calls: "并行工具调用",
-    supports_image_detail_original: "原始图片细节",
-    experimental_supported_tools: "实验工具",
-    service_tiers: "服务档位",
-    default_service_tier: "默认服务档位",
-    use_responses_lite: "精简 Responses 模式",
-    minimal_client_version: "最低客户端版本",
-    prefer_websockets: "优先使用 WebSocket",
-    additional_speed_tiers: "附加速度档位",
-    apply_patch_tool_type: "补丁工具类型",
-    availability_nux: "可用性提示",
-    supports_reasoning_summary_parameter: "推理摘要参数",
-    upgrade: "升级提示",
-    default_reasoning_summary: "默认推理摘要",
-    default_verbosity: "默认详细程度",
-    truncation_policy: "截断策略",
-    support_verbosity: "详细程度设置",
-    supported_in_api: "API 可用性",
   };
   const fieldOrder = new Map(Object.keys(names).map((key, index) => [key, index]));
   const node = (tag, text, cls) => {
@@ -45,8 +18,11 @@
   function valueText(value, field) {
     if (value === undefined) return "未声明";
     if (value === null) return "空值（null）";
+    if (field === null) return value.display_name || "已添加此模型";
+    if (field === "supported_reasoning_levels" && Array.isArray(value))
+      return value.map((level) => typeof level === "string" ? level : level?.effort).filter(Boolean).join("、") || "无";
     if (field === "visibility" && typeof value === "string")
-      return { list: "显示（list）", hide: "隐藏（hide）", none: "不列出（none）" }[value] || value;
+      return { list: "显示", hide: "隐藏", none: "隐藏" }[value] || value;
     if (typeof value === "string") return value || "空字符串";
     if (typeof value === "boolean") return value ? "是（true）" : "否（false）";
     if (typeof value === "number")
@@ -165,7 +141,7 @@
       list.replaceChildren();
       list.scrollTop = 0;
       if (!slugs.length) {
-        list.append(node("p", "两份目录一致，没有需要处理的差异。", "b-diff-empty"));
+        list.append(node("p", "没有需要你选择的差异。", "b-diff-empty"));
         return;
       }
       for (const [i, slug] of slugs.entries()) {

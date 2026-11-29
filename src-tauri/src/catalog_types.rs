@@ -3,6 +3,7 @@ use std::{collections::BTreeMap, fmt, path::PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub(super) const DISCOVERED_DESCRIPTION: &str = "来自当前密钥可用模型列表";
 const DEFAULT_BASE_INSTRUCTIONS: &str = "You are Codex, an expert coding agent. Follow the user's instructions and work carefully in the current repository.";
 const DEFAULT_SHELL_TYPE: &str = "shell_command";
 
@@ -210,7 +211,10 @@ impl CatalogModel {
         self
     }
 
-    pub(crate) fn validate_complete(&self) -> Result<(), String> {
+    pub(crate) fn validate_complete(
+        &self,
+        official_compact_limit: Option<u64>,
+    ) -> Result<(), String> {
         if self.slug.trim().is_empty() {
             return Err("模型缺少 slug".to_owned());
         }
@@ -230,16 +234,20 @@ impl CatalogModel {
         if self.shell_type.trim().is_empty() {
             return Err(format!("模型 {} 缺少 shell_type", self.slug));
         }
-        self.validate_capabilities(true)
+        self.validate_capabilities(true, official_compact_limit)
     }
 
-    pub(crate) fn validate_capabilities(&self, require_all: bool) -> Result<(), String> {
+    pub(crate) fn validate_capabilities(
+        &self,
+        require_all: bool,
+        official_compact_limit: Option<u64>,
+    ) -> Result<(), String> {
         if require_all
             || self.context_window.is_some()
             || self.max_context_window.is_some()
             || self.auto_compact_token_limit.is_some()
         {
-            self.validate_context()?;
+            self.validate_context(official_compact_limit)?;
         }
         if require_all
             || !self.supported_reasoning_levels.is_empty()
@@ -274,7 +282,10 @@ impl CatalogModel {
         Ok(())
     }
 
-    pub(super) fn validate_context(&self) -> Result<(), String> {
+    pub(super) fn validate_context(
+        &self,
+        official_compact_limit: Option<u64>,
+    ) -> Result<(), String> {
         let Some(maximum) = self.max_context_window else {
             return Err(format!("模型 {} 缺少最大上下文窗口", self.slug));
         };
@@ -288,6 +299,7 @@ impl CatalogModel {
             return Err(format!("模型 {} 的当前上下文超出允许范围", self.slug));
         }
         if let Some(limit) = self.auto_compact_token_limit
+            && Some(limit) != official_compact_limit
             && limit > context.saturating_mul(90) / 100
         {
             return Err(format!(
@@ -337,7 +349,7 @@ impl CatalogModel {
         field_sources.insert("supportedReasoningLevels".to_owned(), "待确认".to_owned());
         Self {
             display_name: slug.clone(),
-            description: "来自当前密钥可用模型列表".to_owned(),
+            description: DISCOVERED_DESCRIPTION.to_owned(),
             visibility: "list".to_owned(),
             priority: 0,
             context_window: None,
@@ -486,7 +498,7 @@ pub(crate) struct CatalogModelUpdate {
     pub(crate) priority: Option<i64>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub(crate) struct OwnershipRecord {
     pub(crate) config_path: PathBuf,
     pub(crate) fixed_path: PathBuf,
