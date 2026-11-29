@@ -117,6 +117,8 @@ pub fn run() -> tauri::Result<()> {
             // set_model_fast,
             get_codex_thread_info,
             get_model_catalog,
+            get_catalog_differences,
+            resolve_catalog_differences,
             repair_model_catalog,
             update_model_catalog,
             save_model_catalog,
@@ -394,6 +396,54 @@ async fn get_model_catalog(
     runtime: State<'_, Arc<AppRuntime>>,
 ) -> Result<catalog::CatalogStatus, String> {
     Ok(runtime.model_catalog().await)
+}
+
+#[derive(Debug, serde::Serialize)]
+struct CatalogReviewError {
+    message: String,
+    detail: String,
+}
+impl From<catalog::CatalogError> for CatalogReviewError {
+    fn from(error: catalog::CatalogError) -> Self {
+        use catalog::CatalogError;
+        let message = match &error {
+            CatalogError::ContentChanged => "清单已变化，请重新读取后再选择。".into(),
+            CatalogError::SourceUnavailable => {
+                "暂时没有可用的 Codex 内置目录。请检查 Codex 后重新读取。".into()
+            }
+            CatalogError::OwnershipConflict => {
+                "模型目录未由 Turbo 接管。请先检查配置，再重新读取。".into()
+            }
+            CatalogError::InvalidSchema(message) => message.clone(),
+            CatalogError::Journal(_) => {
+                "保存状态需要核对。请关闭清单，查看模型目录的修复提示。".into()
+            }
+            _ => "暂时无法读写模型目录。请检查目录后重新读取。".into(),
+        };
+        Self {
+            message,
+            detail: error.to_string(),
+        }
+    }
+}
+
+#[tauri::command]
+async fn get_catalog_differences(
+    runtime: State<'_, Arc<AppRuntime>>,
+) -> Result<catalog::CatalogDifferences, CatalogReviewError> {
+    runtime.catalog_differences().await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn resolve_catalog_differences(
+    runtime: State<'_, Arc<AppRuntime>>,
+    revision: String,
+    decisions: Vec<catalog::DifferenceDecision>,
+) -> Result<catalog::CatalogStatus, CatalogReviewError> {
+    runtime
+        .resolve_catalog_differences(&revision, &decisions)
+        .await
+        .map_err(Into::into)
 }
 
 #[tauri::command]

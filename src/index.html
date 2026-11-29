@@ -288,7 +288,7 @@
                 <section class="b-model-catalog b-model-catalog--wide turbo-tilt-bubble" data-tilt-only aria-labelledby="b-model-catalog-title">
                   <header class="b-config-heading b-config-heading--catalog"><div><p class="eyebrow">MODEL CATALOG</p><h2 id="b-model-catalog-title">模型候选</h2><p>选择显示给 Codex 的模型，并设置每个模型的传输方式。</p><!-- Fast 暂停：平台再次需要时恢复说明。
                     <p id="model-fast-description" class="b-model-catalog__fast-note">启用 Fast 模式，速度提升约1.5倍至2.5倍（因模型而异），价格也会成倍提升，具体数据请参考官方口径或 AI Cove 平台实际请求倍率。<span data-model-fast-unavailable hidden>当前上游不是 AI Cove，Fast 模式不可用。</span></p>
-                  --></div><button class="b-model-catalog__info" type="button" data-model-catalog-info aria-label="查看模型候选源文件及根目录同步状态" data-tooltip="模型候选源文件：正在读取">!</button></header>
+                  --></div><div class="b-catalog-review-actions"><button type="button" class="b-catalog-review-open" data-model-differences="" aria-haspopup="dialog" aria-controls="catalog-differences-dialog">查看差异 <span data-catalog-difference-total>0</span></button><button class="b-model-catalog__info" type="button" data-model-catalog-info aria-label="查看模型候选源文件及根目录同步状态" data-tooltip="模型候选源文件：正在读取">!</button></div></header>
                   <div class="b-model-catalog__toolbar"><span><strong data-model-catalog-visible-count>0</strong> / <span data-model-catalog-total-count>0</span> 个候选显示给 Codex</span><span class="b-model-catalog__meta" data-model-catalog-meta></span><div class="b-model-catalog__toolbar-actions"><button type="button" data-action="discover-models">从上游发现</button><button type="button" data-action="create-model">添加模型</button></div></div>
                   <div class="b-model-catalog__list" data-model-catalog-list aria-live="polite"></div>
                   <p id="model-catalog-status" class="b-model-catalog__message" data-model-catalog-message role="status" aria-live="polite"></p>
@@ -300,6 +300,15 @@
                   <aside class="c-route-reset-popover c-model-delete-popover turbo-tilt-bubble" data-model-delete-popover data-tilt-glare="true" role="dialog" aria-labelledby="model-delete-title" hidden><strong id="model-delete-title" data-model-delete-title>确认删除模型？</strong><p data-model-delete-message>删除后可从上游重新导入。</p><div class="c-route-reset-popover__actions"><button class="turbo-bubble-action turbo-bubble-action--secondary" type="button" data-action="cancel-model-delete">取消</button><button class="turbo-bubble-action turbo-bubble-action--danger" type="button" data-action="confirm-model-delete">确认删除</button></div></aside>
                 </section>
 
+                <dialog id="catalog-differences-dialog" class="b-model-dialog b-differences" aria-labelledby="catalog-differences-title" aria-describedby="catalog-differences-help">
+                  <div class="b-differences__layout">
+                    <header><div><h2 id="catalog-differences-title">模型差异清单</h2><p id="catalog-differences-help">对比本地与 Codex 默认值。只保存选中的项目，排序保持不变。</p></div><button type="button" data-review-close autofocus aria-label="关闭差异清单">关闭</button></header>
+                    <div class="b-differences__filters"><label>模型 <select data-review-filter aria-label="筛选模型"></select></label><span data-review-summary></span></div>
+                    <div class="b-differences__list" data-review-list></div>
+                    <div class="b-differences__feedback"><div class="b-differences__notice" role="alert" data-review-notice></div><details data-review-error hidden><summary>技术详情</summary><pre></pre></details></div>
+                    <footer><div><span data-review-selection role="status">未选择项目</span><label data-review-removal hidden><input type="checkbox" data-review-confirm> <span></span></label></div><button type="button" data-review-reload hidden>重新读取</button><button type="button" class="b-differences__save" data-review-save disabled>保存选择</button></footer>
+                  </div>
+                </dialog>
                 <dialog class="b-model-dialog" data-model-discovery aria-labelledby="b-model-discovery-title">
                   <form method="dialog" class="b-model-dialog__surface">
                     <header><div><p class="eyebrow">UPSTREAM DISCOVERY</p><h2 id="b-model-discovery-title">当前密钥可用模型</h2><p data-model-discovery-summary>只读取当前受管 Provider 返回的模型，不显示 API Key。</p></div><button type="button" class="b-model-dialog__close" data-model-dialog-close="discovery" aria-label="关闭模型发现">×</button></header>
@@ -363,6 +372,7 @@
     <script src="./strands.js"></script>
     <script src="./connection-dom.js"></script>
     <script src="./skills.js"></script>
+    <script src="./catalog-differences.js"></script>
     <script src="./app.js?catalog-repair=1"></script>
   </body>
 </html>

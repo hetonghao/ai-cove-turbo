@@ -295,7 +295,7 @@
   let renderedModelCatalogMarkup = "";
   let modelCatalogActionMessage = "";
   let catalogRepairError = "";
-  let catalogRepairVersion = 0;
+  let catalogMutationVersion = 0;
   // let fastModelUpdateVersion = 0;
   let pendingDeleteSlug = "";
   let modelDeleteTrigger = null;
@@ -1297,7 +1297,8 @@
       const confirmationClass = modelIsComplete(model) ? "" : " b-model-row__confirm";
       const context = modelContextLabel(model);
       const source = modelSourceLabel(model);
-      const conflict = model.conflicts?.length ? " · 冲突待确认" : "";
+      const counts = state.catalog?.differenceCounts || {};
+      const differenceCount = Object.hasOwn(counts, model.slug) ? counts[model.slug] : 0;
       const visible = model.visibility === "list";
       const visibilityLabel = visible ? "隐藏 " + modelLabel : "显示 " + modelLabel;
       const rootPresence = modelRootPresence(model);
@@ -1315,7 +1316,9 @@
         ? '<label class="b-model-fast"><span>Fast</span><input type="checkbox" switch role="switch" data-model-fast aria-label="' + escapeHtml(modelLabel) + ' Fast 模式" aria-describedby="model-fast-description"><span class="b-switch" aria-hidden="true"><i></i></span></label>'
         : "";
       */
-      const sourceMarkup = source ? (source === "上游" ? conflict ? '<span class="b-model-row__confirm" data-model-source="' + escapeHtml(source) + '">' + escapeHtml(conflict.slice(3)) + '</span>' : "" : '<span data-model-source="' + escapeHtml(source) + '">' + escapeHtml(source + conflict) + '</span>') : conflict ? '<span class="b-model-row__confirm">' + escapeHtml(conflict.slice(3)) + '</span>' : '';
+      const sourceMarkup = differenceCount
+        ? '<button type="button" class="b-model-row__differences" data-model-differences="' + escapeHtml(model.slug) + '" aria-label="查看 ' + escapeHtml(modelLabel) + ' 的 ' + differenceCount + ' 项差异" aria-haspopup="dialog" aria-controls="catalog-differences-dialog">查看差异</button>'
+        : source && source !== "上游" && source !== "冲突" ? '<span data-model-source="' + escapeHtml(source) + '">' + escapeHtml(source) + '</span>' : '';
       return '<article class="b-model-row" draggable="false" data-model-slug="' + escapeHtml(model.slug) + '"><button class="b-model-row__drag" type="button" draggable="true" data-model-drag-handle aria-label="拖动 ' + escapeHtml(modelLabel) + ' 调整优先级" title="拖动调整优先级"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="6" r="1.5"/><circle cx="16" cy="6" r="1.5"/><circle cx="8" cy="12" r="1.5"/><circle cx="16" cy="12" r="1.5"/><circle cx="8" cy="18" r="1.5"/><circle cx="16" cy="18" r="1.5"/></svg></button><span class="b-model-row__copy"><span class="b-model-row__identity">' + rootModelStatusMarkup(model) + '<strong>' + escapeHtml(modelLabel) + '</strong>' + modelSlugMarkup(model, modelLabel) + '</span><span class="b-model-row__details' + confirmationClass + '"><span>' + escapeHtml(context) + '</span>' + sourceMarkup + '</span>' + capabilityBadge(model.slug) + '<div class="b-transport-toggle" role="group" aria-label="传输方式：' + escapeHtml(modelLabel) + '"><button class="b-transport-toggle__option" type="button" data-model-transport="auto" aria-pressed="' + String(transport === "auto") + '">自动</button><button class="b-transport-toggle__option" type="button" data-model-transport="http" aria-pressed="' + String(transport === "http") + '">HTTP</button></div></span><span class="b-model-row__actions">' + /* fastMarkup + */ '<button class="b-model-row__edit" type="button" data-model-edit aria-label="编辑 ' + escapeHtml(modelLabel) + '">编辑</button><button class="b-model-row__copy-action" type="button" data-model-copy aria-label="复制 ' + escapeHtml(modelLabel) + '">复制</button><button class="b-model-row__visibility" type="button" data-model-visibility-toggle aria-pressed="' + String(visible) + '" aria-label="' + escapeHtml(visibilityLabel) + '" title="' + escapeHtml(visibilityLabel) + '">' + visibilityIcon(visible) + '</button>' + deleteMarkup + '</span></article>';
     }).join("");
   }
@@ -1356,6 +1359,8 @@
     const total = $("[data-model-catalog-total-count]");
     const metadata = $("[data-model-catalog-meta]");
     if (count) count.textContent = String(totalCount);
+    const differenceTotal = $("[data-catalog-difference-total]");
+    if (differenceTotal) differenceTotal.textContent = String(Object.values(catalog.differenceCounts || {}).reduce((sum, n) => sum + n, 0));
     if (visible) visible.textContent = String(visibleCount);
     if (total) total.textContent = String(totalCount);
     if (metadata) {
@@ -1464,7 +1469,8 @@
   };
 
   function markEditorFieldTouched(target) {
-    const field = editorFieldSourceKeys[target?.dataset?.modelField];
+    const key = target?.dataset?.modelField;
+    const field = editorFieldSourceKeys[key] || key || (target?.dataset?.modelEffort ? "supportedReasoningLevels" : null);
     if (field) editorTouchedFields.add(field);
   }
 
@@ -1514,6 +1520,11 @@
     else field.value = value == null ? "" : String(value);
   }
 
+  function preservesImplicitCompactLimit() {
+    return editorMode === "edit" && editorOriginal?.autoCompactTokenLimit == null
+      && ["Codex 默认", "用户"].includes(editorOriginal?.fieldSources?.autoCompactTokenLimit);
+  }
+
   function syncEditorContextFields({ syncCurrentToMaximum = false } = {}) {
     const maxField = modelEditorElement('[data-model-field="max-context-window"]');
     const range = modelEditorElement('[data-model-field="context-window"]');
@@ -1548,13 +1559,13 @@
       range.style?.setProperty?.("--range-progress", `${Math.max(0, Math.min(1, progress)) * 100}%`);
     }
     const compactLimit = Math.floor(current * 0.9);
-    if (hint) hint.textContent = `当前设置：上下文上限 ${numberFormatter.format(current)} tokens；约 ${numberFormatter.format(compactLimit)} tokens 时开始自动压缩较早内容。`;
+    if (hint) hint.textContent = preservesImplicitCompactLimit() ? "自动压缩阈值未声明，使用 Codex 默认行为。" : `当前设置：上下文上限 ${numberFormatter.format(current)} tokens；约 ${numberFormatter.format(compactLimit)} tokens 时开始自动压缩较早内容。`;
     const contextChanged = editorDraft && (editorDraft.contextWindow !== current || editorDraft.maxContextWindow !== maximum);
     const compactLimitExceeded = editorDraft && Number(editorDraft.autoCompactTokenLimit) > compactLimit;
     if (editorDraft && (editorMode !== "edit" || editorTouchedFields.has("contextWindow") || editorTouchedFields.has("maxContextWindow") || contextChanged || compactLimitExceeded)) {
       editorDraft.maxContextWindow = maximum;
       editorDraft.contextWindow = current;
-      editorDraft.autoCompactTokenLimit = compactLimit;
+      if (!preservesImplicitCompactLimit()) editorDraft.autoCompactTokenLimit = compactLimit;
     }
   }
 
@@ -1763,7 +1774,9 @@
     const preservedEfforts = (editorDraft.supportedReasoningLevels || [])
       .map((level) => level.effort)
       .filter((effort) => effort && !MODEL_REASONING_OPTIONS.includes(effort));
-    const supportedReasoningLevels = [...selectedEfforts, ...preservedEfforts]
+    const pickedEfforts = [...selectedEfforts, ...preservedEfforts];
+    const existingLevels = editorDraft.supportedReasoningLevels || [];
+    const supportedReasoningLevels = existingLevels.length === pickedEfforts.length && existingLevels.every(l => pickedEfforts.includes(l.effort)) ? existingLevels : pickedEfforts
       .map((effort) => ({ effort, description: (editorDraft.supportedReasoningLevels || []).find((level) => level.effort === effort)?.description || "" }));
     const effort = String(read("reasoning-effort")?.value || "");
     const contextTouched = editorMode !== "edit"
@@ -1775,29 +1788,15 @@
       ...editorDraft,
       slug,
       displayName: String(read("displayName")?.value || "").trim(),
-      description: String(read("description")?.value || "").trim() || `Codex 模型 ${slug}`,
+      description: String(read("description")?.value || "").trim() || (editorMode === "edit" ? "" : `Codex 模型 ${slug}`),
       visibility: editorMode === "edit" ? editorOriginal?.visibility || "list" : "list",
       maxContextWindow: max,
       contextWindow: current,
-      effectiveContextWindowPercent: editorDraft.effectiveContextWindowPercent ?? 95,
-      autoCompactTokenLimit: contextTouched
+      autoCompactTokenLimit: preservesImplicitCompactLimit() ? null : contextTouched
         ? current ? Math.floor(current * 0.9) : null
         : editorOriginal?.autoCompactTokenLimit ?? editorDraft.autoCompactTokenLimit ?? null,
-      truncationPolicy: editorDraft.truncationPolicy || "auto",
       defaultReasoningLevel: effort || null,
       supportedReasoningLevels,
-      supportsReasoningSummaryParameter: editorDraft.supportsReasoningSummaryParameter ?? false,
-      defaultReasoningSummary: editorDraft.defaultReasoningSummary || "none",
-      inputModalities: editorDraft.inputModalities ?? defaultModelCapabilities().inputModalities,
-      supportsSearchTool: editorDraft.supportsSearchTool ?? false,
-      supportsParallelToolCalls: editorDraft.supportsParallelToolCalls ?? false,
-      supportsImageDetailOriginal: editorDraft.supportsImageDetailOriginal ?? false,
-      toolMode: editorDraft.toolMode ?? null,
-      experimentalSupportedTools: editorDraft.experimentalSupportedTools ?? [],
-      serviceTiers: editorDraft.serviceTiers ?? [],
-      defaultServiceTier: editorDraft.defaultServiceTier ?? null,
-      useResponsesLite: editorDraft.useResponsesLite ?? false,
-      preferWebsockets: editorDraft.preferWebsockets ?? false,
     };
     result.fieldSources = { ...(editorDraft.fieldSources || {}) };
     const presentationFields = new Set(["slug", "displayName", "description", "visibility"]);
@@ -1831,7 +1830,7 @@
     if (!model.supportedReasoningLevels?.length) return "请填写至少一个 reasoning effort（不支持推理时填写 none）。";
     if (model.defaultReasoningLevel && !model.supportedReasoningLevels.some((level) => level.effort === model.defaultReasoningLevel)) return "默认 reasoning effort 必须来自支持列表。";
     if (model.defaultServiceTier && !model.serviceTiers?.some((tier) => tier.id === model.defaultServiceTier)) return "默认服务层必须来自服务层列表。";
-    if (model.supportsReasoningSummaryParameter === false) model.defaultReasoningSummary = "none";
+    if (editorMode !== "edit" && model.supportsReasoningSummaryParameter === false) model.defaultReasoningSummary = "none";
     return "";
   }
 
@@ -3481,7 +3480,7 @@
       const hadFocus = document.activeElement === control;
       const previousModels = state.catalog.models;
       pendingAction = action;
-      catalogRepairVersion += 1;
+      catalogMutationVersion += 1;
       catalogRepairError = "";
       renderState();
       try {
@@ -3499,7 +3498,7 @@
         if (detail) detail.open = true;
       } finally {
         pendingAction = "";
-        catalogRepairVersion += 1;
+        catalogMutationVersion += 1;
         renderState();
         if (hadFocus && (document.activeElement === control || document.activeElement === document.body)) {
           const next = state.catalog?.problem ? control
@@ -3628,10 +3627,10 @@
     capabilityRefreshPending = false;
     refreshing = true;
     // const fastVersion = fastModelUpdateVersion;
-    const repairVersion = catalogRepairVersion;
+    const mutationVersion = catalogMutationVersion;
     try {
       const status = await invoke("get_app_status");
-      if (canRefreshStatus() && repairVersion === catalogRepairVersion) {
+      if (canRefreshStatus() && mutationVersion === catalogMutationVersion) {
         const animateNew = statusHydrated;
         statusHydrated = true;
         applyStatus(status, { animateNew /*, fastVersion */ });
@@ -3941,6 +3940,19 @@
 
   function init() {
     bindImagePreferences();
+    window.TurboCatalogDifferences?.bind({
+      dialog: $("#catalog-differences-dialog"), invoke, getModels: catalogModels, hasDraft: () => modelSettingsDirty() || editorDraftDirty(),
+      onSaved(catalog, count) {
+        catalogMutationVersion += 1;
+        editorDraft = null; editorOriginal = null; editorDraftKey = "";
+        const draft = catalogDraft;
+        const previousModels = state.catalog.models;
+        state.catalog = catalog;
+        catalogDraft = draft ? mergeSavedModelIntoListDraft(catalog.models, draft, previousModels) : null;
+        modelCatalogActionMessage = "已保存 " + count + " 项差异选择。";
+        renderState();
+      },
+    });
     state.tab = readTab();
     state.configView = readConfigView();
     syncLiveRequests();

@@ -62,6 +62,7 @@ pub(super) fn status_from_file(
             .map(|path| path.display().to_string()),
         models,
         changes: diff_models(&baseline, &document),
+        difference_counts: super::differences::counts(&document, record, &metadata),
         restart_required,
         loaded,
         request_verified,
@@ -262,7 +263,31 @@ pub(super) fn read_metadata(fixed_path: &Path) -> CatalogMetadata {
     let Ok(bytes) = fs::read(&path) else {
         return CatalogMetadata::default();
     };
-    serde_json::from_slice::<CatalogMetadata>(&bytes).unwrap_or_default()
+    decode_metadata(&bytes).unwrap_or_default()
+}
+
+pub(super) fn decode_metadata(bytes: &[u8]) -> Result<CatalogMetadata, CatalogError> {
+    let mut metadata =
+        serde_json::from_slice::<CatalogMetadata>(bytes).map_err(CatalogError::Json)?;
+    // v1.2.1 stored translated warning strings; the review now compares the actual values.
+    let mut local_preferences = Vec::new();
+    metadata.conflicts.retain(|slug, markers| {
+        markers.retain(|marker| {
+            if let Some(key) = marker
+                .strip_suffix(": 根目录建议未覆盖 Turbo 值")
+                .or_else(|| marker.strip_suffix(": 根目录更新与 Turbo 修改冲突，保留 Turbo 值"))
+            {
+                local_preferences.push((slug.clone(), key.to_owned()));
+                return false;
+            }
+            true
+        });
+        !markers.is_empty()
+    });
+    for (slug, key) in local_preferences {
+        super::set_root_field_source(&mut metadata, &slug, &key, "用户");
+    }
+    Ok(metadata)
 }
 
 pub(super) fn write_metadata(
@@ -301,6 +326,44 @@ pub(super) fn set_string(model: &mut Value, key: &str, value: &str) {
 pub(super) fn set_number(model: &mut Value, key: &str, value: i64) {
     if let Some(object) = model.as_object_mut() {
         object.insert(key.to_owned(), serde_json::json!(value));
+    }
+}
+
+pub(super) fn write_changed_model_fields(
+    target: &mut Value,
+    requested: &CatalogModel,
+    normalized: &CatalogModel,
+) {
+    // Compare the editor's projections, then patch only explicit changes into the raw document.
+    // In particular an absent compact limit must stay absent when editing the context window.
+    let project = |model: &CatalogModel| {
+        let mut value = json!({});
+        write_model_fields(&mut value, model);
+        value
+    };
+    let before = project(&model_from_value(target, requested.slug.clone()));
+    let requested = project(requested);
+    let effective = project(normalized);
+    let (Some(old), Some(new), Some(raw)) = (
+        before.as_object(),
+        requested.as_object(),
+        target.as_object_mut(),
+    ) else {
+        return;
+    };
+    for (key, val) in new {
+        if old.get(key) != Some(val) {
+            if let Some(final_value) = effective.get(key) {
+                raw.insert(key.clone(), final_value.clone());
+            } else {
+                raw.remove(key);
+            }
+        }
+    }
+    for key in old.keys() {
+        if !new.contains_key(key) {
+            raw.remove(key);
+        }
     }
 }
 

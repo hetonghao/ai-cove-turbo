@@ -132,6 +132,8 @@ const MODEL_SETTINGS_JOURNAL_VERSION: u8 = 1;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct ModelSettingsJournal {
     version: u8,
+    #[serde(default)]
+    catalog_only: bool,
     catalog_before: Vec<u8>,
     catalog_before_revision: String,
     catalog_after_revision: Option<String>,
@@ -312,6 +314,7 @@ impl AppStatus {
                 source_path: None,
                 models: Vec::new(),
                 changes: Vec::new(),
+                difference_counts: Default::default(),
                 restart_required: false,
                 loaded: false,
                 request_verified: false,
@@ -563,19 +566,28 @@ impl AppRuntime {
         let traffic = self.metrics.traffic_snapshot();
         let catalog_request_verified = {
             let baseline_request_id = self.activation_baseline_request_id.load(Ordering::Relaxed);
+            let catalog = lock_mutex(&self.catalog);
             let mut pending = lock_mutex(&self.pending_verification_models);
-            let verified = pending
-                .iter()
-                .filter(|model| {
-                    traffic.recent_requests.iter().any(|request| {
-                        request.id > baseline_request_id
-                            && request.is_successful_responses_for(model)
-                    })
+            if !catalog.loaded || catalog.request_verified {
+                false
+            } else if pending.is_empty() {
+                // A removal leaves no removed model that could serve a verification request.
+                traffic.recent_requests.iter().any(|r| {
+                    r.id > baseline_request_id
+                        && catalog
+                            .models
+                            .iter()
+                            .any(|m| r.is_successful_responses_for(&m.slug))
                 })
-                .cloned()
-                .collect::<HashSet<_>>();
-            pending.retain(|model| !verified.contains(model));
-            !verified.is_empty() && pending.is_empty()
+            } else {
+                pending.retain(|slug| {
+                    !traffic
+                        .recent_requests
+                        .iter()
+                        .any(|r| r.id > baseline_request_id && r.is_successful_responses_for(slug))
+                });
+                pending.is_empty()
+            }
         };
         let waiting_for_request = read_lock(&self.status).codex_state == "waiting_request";
         if metrics.successful_responses > self.activation_baseline.load(Ordering::Relaxed)
@@ -913,6 +925,89 @@ impl AppRuntime {
         lock_mutex(&self.catalog).clone()
     }
 
+    pub(crate) async fn catalog_differences(
+        &self,
+    ) -> Result<catalog::CatalogDifferences, catalog::CatalogError> {
+        let _guard = self.catalog_write_lock.lock().await;
+        catalog::catalog_differences(
+            self.paths.catalog_home(),
+            &self.paths.config_path,
+            &self.paths.catalog_recovery_path(),
+        )
+    }
+
+    pub(crate) async fn resolve_catalog_differences(
+        &self,
+        revision: &str,
+        decisions: &[catalog::DifferenceDecision],
+    ) -> Result<CatalogStatus, catalog::CatalogError> {
+        use catalog::CatalogError;
+        let _guard = self.catalog_write_lock.lock().await;
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(CatalogError::InvalidSchema(
+                "Turbo 正在退出，请稍后重试。".into(),
+            ));
+        }
+        let current = lock_mutex(&self.catalog).clone();
+        if current.state != "owned" || current.problem.is_some() {
+            return Err(CatalogError::OwnershipConflict);
+        }
+        let home = self.paths.catalog_home();
+        let config = &self.paths.config_path;
+        let recovery = self.paths.catalog_recovery_path();
+        self.recover_model_settings_journal().map_err(|detail| {
+            let error = CatalogError::Journal(detail);
+            self.report_catalog_error(&error);
+            error
+        })?;
+        let prepared =
+            catalog::prepare_catalog_differences(home, config, &recovery, revision, decisions)?;
+        let modified = !prepared.changed.is_empty();
+        let mut context = self.prepare_settings_journal(home, &prepared.before_revision(), true)?;
+        context.journal.catalog_after_revision = prepared.after_revision();
+        context.journal.metadata_after = Some(prepared.metadata_after().clone());
+        if let Err(e) = write_model_settings_journal(&context.journal_path, &context.journal)
+            .map_err(CatalogError::Write)
+            .and_then(|()| prepared.check_current(config, &recovery))
+        {
+            remove_file_if_present(&context.journal_path).map_err(CatalogError::Write)?;
+            return Err(e);
+        }
+        let write_result = prepared.write().and_then(|()| {
+            catalog::read_catalog(
+                home,
+                config,
+                &recovery,
+                current.restart_required || modified,
+                current.loaded && !modified,
+                current.request_verified && !modified,
+            )
+        });
+        let next = match write_result {
+            Ok(next) => next,
+            Err(error) => {
+                if let Err(detail) = self.recover_model_settings_journal() {
+                    let failure = CatalogError::Journal(detail);
+                    self.report_catalog_error(&failure);
+                    return Err(failure);
+                }
+                return Err(error);
+            }
+        };
+        if let Err(detail) = Self::complete_model_settings_journal(&mut context) {
+            let failure = CatalogError::Journal(detail);
+            self.report_catalog_error(&failure);
+            return Err(failure);
+        }
+        if modified {
+            let mut pending = lock_mutex(&self.pending_verification_models);
+            pending.extend(prepared.changed);
+            pending.retain(|slug| next.models.iter().any(|m| &m.slug == slug));
+        }
+        self.publish_catalog(next.clone());
+        Ok(next)
+    }
+
     pub(crate) async fn repair_model_catalog(&self) -> Result<CatalogStatus, String> {
         let _lifecycle_guard = self.lifecycle_lock.lock().await;
         let _write_guard = self.catalog_write_lock.lock().await;
@@ -1047,6 +1142,15 @@ impl AppRuntime {
         home: &Path,
         expected_revision: &str,
     ) -> Result<ModelSettingsJournalContext, catalog::CatalogError> {
+        self.prepare_settings_journal(home, expected_revision, false)
+    }
+
+    fn prepare_settings_journal(
+        &self,
+        home: &Path,
+        expected_revision: &str,
+        catalog_only: bool,
+    ) -> Result<ModelSettingsJournalContext, catalog::CatalogError> {
         let fixed_path = catalog::fixed_catalog_path(home);
         let before = fs::read(&fixed_path).map_err(catalog::CatalogError::Read)?;
         let metadata_before = catalog::read_metadata(home);
@@ -1054,12 +1158,17 @@ impl AppRuntime {
         let journal_path = self.paths.model_settings_journal_path();
         let journal = ModelSettingsJournal {
             version: MODEL_SETTINGS_JOURNAL_VERSION,
+            catalog_only,
             catalog_before_revision: expected_revision.to_owned(),
             catalog_before: before.clone(),
             catalog_after_revision: None,
             metadata_before: metadata_before.clone(),
             metadata_after: None,
-            policy_before: read_optional_file(&policy_path).map_err(catalog::CatalogError::Read)?,
+            policy_before: if catalog_only {
+                None
+            } else {
+                read_optional_file(&policy_path).map_err(catalog::CatalogError::Read)?
+            },
             policy_after_revision: None,
             policy_after: None,
             committed: false,
@@ -1125,9 +1234,11 @@ impl AppRuntime {
     fn complete_model_settings_journal(
         context: &mut ModelSettingsJournalContext,
     ) -> Result<(), String> {
-        context.journal.policy_after_revision = read_optional_file(&context.policy_path)
-            .map_err(|error| error.to_string())?
-            .map(|bytes| catalog::revision(&bytes));
+        if !context.journal.catalog_only {
+            context.journal.policy_after_revision = read_optional_file(&context.policy_path)
+                .map_err(|error| error.to_string())?
+                .map(|bytes| catalog::revision(&bytes));
+        }
         context.journal.committed = true;
         write_model_settings_journal(&context.journal_path, &context.journal)
             .map_err(|error| format!("model_settings_journal_failed:{error}"))?;
@@ -1291,22 +1402,27 @@ impl AppRuntime {
         }
 
         let policy_path = self.paths.model_policy_path();
-        let current_policy = read_optional_file(&policy_path)
-            .map_err(|error| format!("无法读取待恢复的传输策略：{error}"))?;
-        let policy_before = optional_revision(current_policy.as_deref())
-            == optional_revision(journal.policy_before.as_deref());
-        let policy_after = journal
-            .policy_after_revision
-            .as_deref()
-            .is_some_and(|revision| {
-                optional_revision(current_policy.as_deref()).as_deref() == Some(revision)
-            })
-            || journal.policy_after.as_ref().is_some_and(|expected| {
-                current_policy
-                    .as_deref()
-                    .and_then(parse_journal_policy)
-                    .is_some_and(|current| current == *expected)
-            });
+        let (policy_before, policy_after) = if journal.catalog_only {
+            (true, false)
+        } else {
+            let current_policy = read_optional_file(&policy_path)
+                .map_err(|error| format!("无法读取待恢复的传输策略：{error}"))?;
+            let policy_before = optional_revision(current_policy.as_deref())
+                == optional_revision(journal.policy_before.as_deref());
+            let policy_after = journal
+                .policy_after_revision
+                .as_deref()
+                .is_some_and(|revision| {
+                    optional_revision(current_policy.as_deref()).as_deref() == Some(revision)
+                })
+                || journal.policy_after.as_ref().is_some_and(|expected| {
+                    current_policy
+                        .as_deref()
+                        .and_then(parse_journal_policy)
+                        .is_some_and(|current| current == *expected)
+                });
+            (policy_before, policy_after)
+        };
         if !policy_before && !policy_after {
             return Err("传输策略在联合保存恢复期间发生外部修改，请人工确认".to_owned());
         }
@@ -1316,14 +1432,25 @@ impl AppRuntime {
                 .map_err(|error| format!("无法清理模型设置恢复记录：{error}"));
         }
         if catalog_after {
-            catalog::restore_catalog_bytes(
-                &home,
-                &self.paths.config_path,
-                &self.paths.catalog_recovery_path(),
-                &current_catalog_revision,
-                &journal.catalog_before,
-            )
-            .map_err(|error| format!("无法恢复模型目录：{error}"))?;
+            if journal.catalog_only {
+                catalog::undo_review_write(
+                    &home,
+                    &self.paths.config_path,
+                    &self.paths.catalog_recovery_path(),
+                    &current_catalog_revision,
+                    &journal.catalog_before,
+                )
+                .map_err(|e| format!("无法恢复模型目录：{e}"))?;
+            } else {
+                catalog::restore_catalog_bytes(
+                    &home,
+                    &self.paths.config_path,
+                    &self.paths.catalog_recovery_path(),
+                    &current_catalog_revision,
+                    &journal.catalog_before,
+                )
+                .map_err(|e| format!("无法恢复模型目录：{e}"))?;
+            }
         }
         if catalog_after || metadata_after {
             catalog::save_metadata(&home, &journal.metadata_before)
@@ -1395,62 +1522,23 @@ impl AppRuntime {
                 ));
             }
         }
+        // Discovery describes a remote provider; it must not replace the Codex snapshot or local decisions.
+        let home = self.paths.catalog_home();
         let metadata = CatalogMetadata {
             source_url: Some(result.source_url.clone()),
             source_version: result.source_version.clone(),
             fetched_at: Some(result.fetched_at.clone()),
             etag: result.etag.clone(),
             metadata_path: Some(
-                catalog::fixed_catalog_path(
-                    &self
-                        .paths
-                        .config_path
-                        .parent()
-                        .and_then(Path::parent)
-                        .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
-                )
-                .with_file_name("ai_cove_turbo.metadata.json")
-                .display()
-                .to_string(),
+                catalog::fixed_catalog_path(home)
+                    .with_file_name("ai_cove_turbo.metadata.json")
+                    .display()
+                    .to_string(),
             ),
-            field_sources: result
-                .models
-                .iter()
-                .map(|model| (model.slug.clone(), model.field_sources.clone()))
-                .collect(),
-            root_source_digest: None,
-            root_seen_slugs: Vec::new(),
-            root_removed_slugs: Vec::new(),
-            root_available: false,
-            root_unavailable_reason: None,
-            root_unavailable_at: None,
-            root_source_type: None,
-            root_codex_version: None,
-            root_client_version: None,
-            root_binary_digest: None,
-            root_last_read_at: None,
-            root_last_synced_at: None,
-            root_template_source_slug: None,
-            root_template_source_digest: None,
-            root_field_digests: BTreeMap::new(),
-            user_overrides: BTreeMap::new(),
-            conflicts: result
-                .models
-                .iter()
-                .filter(|model| !model.conflicts.is_empty())
-                .map(|model| (model.slug.clone(), model.conflicts.clone()))
-                .collect(),
+            ..catalog::read_metadata(home)
         };
-        catalog::save_metadata(
-            &self
-                .paths
-                .config_path
-                .parent()
-                .and_then(Path::parent)
-                .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
-            &metadata,
-        )
-        .map_err(|_| catalog_discovery::DiscoveryError::MetadataWrite)?;
+        catalog::save_metadata(home, &metadata)
+            .map_err(|_| catalog_discovery::DiscoveryError::MetadataWrite)?;
         lock_mutex(&self.catalog).metadata = metadata.clone();
         self.update_status(|app_status| app_status.catalog.metadata = metadata);
         Ok(result)
@@ -2863,6 +2951,75 @@ supports_websockets = false
             fs::read(catalog::fixed_catalog_path(&home))?,
             fs::read(&source)?
         );
+        assert!(!runtime.paths.model_settings_journal_path().exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn review_saved_choices_publish_the_right_lifecycle_without_changing_policy()
+    -> Result<(), Box<dyn Error>> {
+        let temp = tempdir()?;
+        let home = temp.path();
+        let fixed = catalog::fixed_catalog_path(home);
+        let paths = RuntimePaths {
+            config_path: home.join(".codex/config.toml"),
+            data_dir: home.join("data"),
+        };
+        fs::create_dir_all(fixed.parent().ok_or("catalog directory")?)?;
+        fs::create_dir_all(&paths.data_dir)?;
+        fs::write(
+            &paths.config_path,
+            format!(
+                "model_catalog_json = {}",
+                toml_edit::value(fixed.display().to_string())
+            ),
+        )?;
+        let local = serde_json::json!({"slug":"alpha","priority":2,"display_name":"My alpha","visibility":"list","shell_type":"shell_command","support_verbosity":true,"truncation_policy":{"mode":"tokens","limit":10000}});
+        fs::write(
+            &fixed,
+            serde_json::to_vec(&serde_json::json!({"models":[local]}))?,
+        )?;
+        let mut builtin = local.as_object().ok_or("model")?.clone();
+        builtin.remove("slug");
+        builtin.insert("display_name".into(), serde_json::json!("Default alpha"));
+        builtin.insert("visibility".into(), serde_json::json!("hide"));
+        let recovery = paths.catalog_recovery_path();
+        fs::write(
+            &recovery,
+            serde_json::to_vec(
+                &serde_json::json!({"config_path":paths.config_path,"fixed_path":fixed,"baseline_models":[],"root_fields":{"alpha":builtin}}),
+            )?,
+        )?;
+        catalog::save_metadata(
+            home,
+            &CatalogMetadata {
+                root_available: true,
+                root_source_type: Some("bundled_cli".into()),
+                ..CatalogMetadata::default()
+            },
+        )?;
+        let initial =
+            catalog::read_catalog(home, &paths.config_path, &recovery, false, true, true)?;
+        let runtime = AppRuntime::new(paths);
+        runtime.publish_catalog(initial.clone());
+        let choose = |field: &str, choice: &str| {
+            serde_json::from_value(
+                serde_json::json!({"slug":"alpha","field":field,"choice":choice}),
+            )
+        };
+        let diff = runtime.catalog_differences().await?;
+        let kept = runtime
+            .resolve_catalog_differences(&diff.revision, &[choose("display_name", "local")?])
+            .await?;
+        assert_eq!(kept.revision, initial.revision);
+        assert!(!kept.restart_required && kept.loaded && kept.request_verified);
+        let diff = runtime.catalog_differences().await?;
+        let adopted = runtime
+            .resolve_catalog_differences(&diff.revision, &[choose("visibility", "codex")?])
+            .await?;
+        assert!(adopted.restart_required && !adopted.loaded && !adopted.request_verified);
+        assert_eq!(adopted.models[0].visibility, "hide");
+        assert!(!runtime.paths.model_policy_path().exists());
         assert!(!runtime.paths.model_settings_journal_path().exists());
         Ok(())
     }

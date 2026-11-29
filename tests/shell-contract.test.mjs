@@ -426,7 +426,6 @@ test("模型目录支持上游发现、编辑向导与完整能力字段", async
   assert.match(app, /supportsSearchTool: false/);
   assert.match(app, /supportsParallelToolCalls: false/);
   assert.match(app, /useResponsesLite: false/);
-  assert.match(app, /sourceMarkup = source \?/);
   assert.match(app, /updates = catalogModels\(\)\.map\(\(model, priority\) => \(\{ slug: model\.slug, visibility: model\.visibility, priority: priority \+ 1 \}\)\)/);
   assert.match(app, /persistModelEntry[\s\S]*save_model_settings/);
   assert.doesNotMatch(app, /catalogFullDirty|const saveFull/);

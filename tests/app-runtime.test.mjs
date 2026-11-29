@@ -54,10 +54,11 @@ async function runApp(source, context) {
   vm.runInNewContext(source, context);
 }
 
-async function catalogHarness({ failSave = false, failDiscovery = false, policyReason = null, freshStatus = false, capabilityOverrides = {}, models, discoveredModels = [], initialTab = "config", initialConfigView = "settings", rootAvailable = false, deferCapabilityListen = false, failCapabilityListen = false, catalogProblem } = {}) {
+async function catalogHarness({ failSave = false, failDiscovery = false, policyReason = null, freshStatus = false, capabilityOverrides = {}, models, discoveredModels = [], initialTab = "config", initialConfigView = "settings", differenceCounts = {}, rootAvailable = false, deferCapabilityListen = false, failCapabilityListen = false, catalogProblem } = {}) {
   const source = await readFile(new URL("../src/app.js", import.meta.url), "utf8");
   const catalog = {
     path: "/home/test/.codex/model-catalogs/ai_cove_turbo.json",
+    differenceCounts,
     state: catalogProblem ? "error" : "owned",
     sourcePath: "/home/test/models.json",
     models: [
@@ -622,6 +623,13 @@ test("确认删除模型候选后列表移除目标并向后端传递删除意�
   assert.match(harness.catalogMarkup(), /data-model-slug="beta"/);
 });
 
+test("没有旧冲突标记的模型也能从候选行进入差异清单", async () => {
+  const harness = await catalogHarness({ differenceCounts: {alpha: 3}, rootAvailable:true });
+  const rows = harness.catalogMarkup().split('<article').slice(1);
+  assert.match(rows.find(r => r.includes('data-model-slug="alpha"')), /<button[^>]*data-model-differences[^>]*>查看差异/);
+  assert.doesNotMatch(rows.find(r => r.includes('data-model-slug="beta"')), /data-model-differences/);
+});
+
 test("根目录移除模型显示红色感叹号并保留可删除入口", async () => {
   const harness = await catalogHarness({
     rootAvailable: true,
@@ -1021,6 +1029,14 @@ test("新建模型默认模板可直接通过完整性校验", async () => {
   assert.equal(harness.editorSource("contextWindow").textContent, "来源：模板");
   assert.equal(harness.editorSource("maxContextWindow").textContent, "来源：模板");
   assert.equal(harness.editorSource("supportedReasoningLevels").textContent, "来源：模板");
+});
+
+test("选择 Codex 未声明的压缩阈值后，调整窗口不会重新生成阈值", async () => {
+  const harness = await catalogHarness({ models: [{ slug: "alpha", displayName: "Alpha", description: "Alpha", visibility: "list", priority: 1,
+    contextWindow: 1_000_000, maxContextWindow: 1_000_000, supportedReasoningLevels: [{effort:"high",description:""}], defaultReasoningLevel:"high", fieldSources: {autoCompactTokenLimit:"Codex 默认"} }] });
+  harness.editModel("alpha"); harness.inputEditor("context-window",900000); await harness.saveEditor();
+  const model=harness.calls.find(call=>call.command === "save_model_settings").args.models[0];
+  assert.equal(model.contextWindow,900000);assert.equal(model.autoCompactTokenLimit,null);
 });
 
 test("异常模型上下文窗口在编辑器中应先钳制到最大值并可保存", async () => {

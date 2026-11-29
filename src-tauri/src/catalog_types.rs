@@ -135,7 +135,12 @@ impl CatalogModel {
             self.field_sources
                 .insert("shellType".to_owned(), "模板".to_owned());
         }
-        if self.auto_compact_token_limit.is_none() {
+        if self.auto_compact_token_limit.is_none()
+            && !self
+                .field_sources
+                .get("autoCompactTokenLimit")
+                .is_some_and(|s| matches!(s.as_str(), "Codex 默认" | "用户"))
+        {
             self.auto_compact_token_limit = self
                 .context_window
                 .map(|context| context.saturating_mul(90) / 100);
@@ -225,6 +230,51 @@ impl CatalogModel {
         if self.shell_type.trim().is_empty() {
             return Err(format!("模型 {} 缺少 shell_type", self.slug));
         }
+        self.validate_capabilities(true)
+    }
+
+    pub(crate) fn validate_capabilities(&self, require_all: bool) -> Result<(), String> {
+        if require_all
+            || self.context_window.is_some()
+            || self.max_context_window.is_some()
+            || self.auto_compact_token_limit.is_some()
+        {
+            self.validate_context()?;
+        }
+        if require_all
+            || !self.supported_reasoning_levels.is_empty()
+            || self.default_reasoning_level.is_some()
+        {
+            self.validate_reasoning()?;
+        }
+        self.validate_service_tier()?;
+        self.validate_reasoning_summary()
+    }
+
+    pub(super) fn validate_service_tier(&self) -> Result<(), String> {
+        if let Some(default_tier) = &self.default_service_tier
+            && !self
+                .service_tiers
+                .iter()
+                .any(|tier| tier.id == *default_tier)
+        {
+            return Err(format!("模型 {} 的默认服务层不在支持列表中", self.slug));
+        }
+        Ok(())
+    }
+    pub(super) fn validate_reasoning_summary(&self) -> Result<(), String> {
+        if !self.supports_reasoning_summary_parameter
+            && self
+                .default_reasoning_summary
+                .as_deref()
+                .is_some_and(|value| value != "none")
+        {
+            return Err(format!("模型 {} 不支持 reasoning summary", self.slug));
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_context(&self) -> Result<(), String> {
         let Some(maximum) = self.max_context_window else {
             return Err(format!("模型 {} 缺少最大上下文窗口", self.slug));
         };
@@ -253,6 +303,9 @@ impl CatalogModel {
                 self.slug
             ));
         }
+        Ok(())
+    }
+    pub(super) fn validate_reasoning(&self) -> Result<(), String> {
         if self.supported_reasoning_levels.is_empty() {
             return Err(format!(
                 "模型 {} 缺少 supported reasoning effort",
@@ -271,22 +324,6 @@ impl CatalogModel {
                 "模型 {} 的默认 reasoning effort 不在支持列表中",
                 self.slug
             ));
-        }
-        if let Some(default_tier) = &self.default_service_tier
-            && !self
-                .service_tiers
-                .iter()
-                .any(|tier| tier.id == *default_tier)
-        {
-            return Err(format!("模型 {} 的默认服务层不在支持列表中", self.slug));
-        }
-        if !self.supports_reasoning_summary_parameter
-            && self
-                .default_reasoning_summary
-                .as_deref()
-                .is_some_and(|value| value != "none")
-        {
-            return Err(format!("模型 {} 不支持 reasoning summary", self.slug));
         }
         Ok(())
     }
@@ -371,6 +408,7 @@ pub(crate) struct CatalogStatus {
     pub(crate) source_path: Option<String>,
     pub(crate) models: Vec<CatalogModel>,
     pub(crate) changes: Vec<CatalogChange>,
+    pub(crate) difference_counts: BTreeMap<String, usize>,
     pub(crate) restart_required: bool,
     pub(crate) loaded: bool,
     pub(crate) request_verified: bool,
@@ -432,6 +470,10 @@ pub(crate) struct CatalogMetadata {
     pub(crate) field_sources: BTreeMap<String, BTreeMap<String, String>>,
     #[serde(default)]
     pub(crate) conflicts: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) confirmed_local: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(flatten)]
+    pub(crate) extra: BTreeMap<String, Value>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
