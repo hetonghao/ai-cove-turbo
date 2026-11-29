@@ -54,11 +54,12 @@ async function runApp(source, context) {
   vm.runInNewContext(source, context);
 }
 
-async function catalogHarness({ failSave = false, failDiscovery = false, policyReason = null, freshStatus = false, capabilityOverrides = {}, models, discoveredModels = [], initialTab = "config", initialConfigView = "settings", differenceCounts = {}, rootAvailable = false, rootFieldDigests = {}, deferCapabilityListen = false, failCapabilityListen = false, catalogProblem } = {}) {
+async function catalogHarness({ failSave = false, failDiscovery = false, policyReason = null, freshStatus = false, capabilityOverrides = {}, models, discoveredModels = [], initialTab = "config", initialConfigView = "settings", differenceCounts = {}, codexContextLimits = {}, rootAvailable = false, rootFieldDigests = {}, deferCapabilityListen = false, failCapabilityListen = false, catalogProblem } = {}) {
   const source = await readFile(new URL("../src/app.js", import.meta.url), "utf8");
   const catalog = {
     path: "/home/test/.codex/model-catalogs/ai_cove_turbo.json",
     differenceCounts,
+    codexContextLimits,
     state: catalogProblem ? "error" : "owned",
     sourcePath: "/home/test/models.json",
     models: [
@@ -161,6 +162,7 @@ async function catalogHarness({ failSave = false, failDiscovery = false, policyR
     if (source) return editorSources.get(source) || null;
     if (selector === "[data-model-efforts]") return editorEfforts;
     if (selector === "[data-model-compact-hint]") return editorFields.get("compact-hint") || null;
+    if (selector === "#model-context-help") return editorFields.get("context-help");
     const action = selector.match(/^\[data-model-editor-action="([^"]+)"\]$/)?.[1];
     if (action) return editorActions.get(action) || null;
     return null;
@@ -174,6 +176,7 @@ async function catalogHarness({ failSave = false, failDiscovery = false, policyR
     editorFields.set(name, field);
   });
   editorFields.set("compact-hint", element({ modelCompactHint: "" }));
+  editorFields.set("context-help", element());
   const contextPresets = [256000, 512000, 1000000, 2000000].map((value) => {
     const target = element({ modelContextPreset: String(value) });
     target.closest = (selector) => selector === "[data-model-context-preset]" ? target : null;
@@ -1134,6 +1137,40 @@ test("手动设置上下文窗口时同时保存窗口、最大值和推导的�
   assert.equal(model.contextWindow, 400000);
   assert.equal(model.maxContextWindow, 400000);
   assert.equal(model.autoCompactTokenLimit, 360000);
+});
+
+test("输入或预设超过 Codex 上限时先调整草稿并提示保存，改回合法值会清除提示", async () => {
+  const harness = await catalogHarness({ codexContextLimits: { alpha: 872_000 } });
+  harness.editModel("alpha");
+  const field = harness.editorField("context-window");
+  const help = harness.editorField("context-help");
+  assert.equal(field.max, "872000");
+  harness.inputEditor("context-window", 1_000_000);
+  assert.equal(field.value, "872000");
+  assert.match(help.textContent, /Codex.*872,000.*保存调整/);
+  harness.inputEditor("context-window", 512_000);
+  assert.equal(field.value, "512000");
+  assert.doesNotMatch(help.textContent, /保存调整/);
+  harness.clickContextPreset(2_000_000);
+  assert.equal(field.value, "872000");
+  assert.match(help.textContent, /保存调整/);
+  assert.ok(!harness.calls.some((c) => c.command === "save_model_settings"));
+  await harness.saveEditor();
+  const model = harness.calls.find((c) => c.command === "save_model_settings").args.models.find((m) => m.slug === "alpha");
+  assert.deepEqual([model.contextWindow, model.maxContextWindow, model.autoCompactTokenLimit], [872_000, 872_000, 784_800]);
+});
+
+test("打开已有超限模型只调整不合法的值，保存前不改目录", async () => {
+  const harness = await catalogHarness({ codexContextLimits: { alpha: 350_000 } });
+  harness.editModel("alpha");
+  assert.equal(harness.editorField("context-window").value, "200000");
+  assert.match(harness.editorField("context-help").textContent, /350,000.*保存调整/);
+  harness.closeEditor();
+  assert.ok(!harness.calls.some((c) => c.command === "save_model_settings"));
+  harness.editModel("alpha");
+  await harness.saveEditor();
+  const saved = harness.calls.find((c) => c.command === "save_model_settings").args.models[0];
+  assert.deepEqual([saved.contextWindow, saved.maxContextWindow], [200_000, 350_000]);
 });
 
 test("上下文预设同时更新两个字段，编辑其他字段时保留原来的值", async () => {

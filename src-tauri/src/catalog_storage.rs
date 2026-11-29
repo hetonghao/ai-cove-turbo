@@ -62,7 +62,18 @@ pub(super) fn status_from_file(
             .map(|path| path.display().to_string()),
         models,
         changes: diff_models(&baseline, &document),
-        difference_counts: super::differences::counts(&document, record, &metadata),
+        difference_counts: super::differences::counts(&document, record, &metadata)?,
+        codex_context_limits: record
+            .root_fields
+            .iter()
+            .filter(|_| metadata.root_source_type.as_deref() == Some("bundled_cli"))
+            .filter_map(|(slug, fields)| {
+                Some((
+                    slug.clone(),
+                    super::OfficialContext::from_fields(fields).maximum?,
+                ))
+            })
+            .collect(),
         restart_required,
         loaded,
         request_verified,

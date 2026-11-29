@@ -24,6 +24,52 @@ fn default_input_modalities() -> Vec<String> {
     vec!["text".to_owned(), "image".to_owned()]
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct OfficialContext {
+    pub(super) maximum: Option<u64>,
+    compact: Option<u64>,
+}
+
+impl OfficialContext {
+    pub(super) fn from_fields(fields: &BTreeMap<String, Value>) -> Self {
+        Self {
+            maximum: fields
+                .get("max_context_window")
+                .and_then(Value::as_u64)
+                .filter(|&v| v > 0),
+            compact: fields
+                .get("auto_compact_token_limit")
+                .and_then(Value::as_u64),
+        }
+    }
+
+    pub(super) fn minimum(self) -> u64 {
+        if self.maximum.is_some_and(|cap| cap < 125_000) {
+            1
+        } else {
+            125_000
+        }
+    }
+
+    pub(super) fn capped_windows(
+        self,
+        current: Option<u64>,
+        maximum: Option<u64>,
+    ) -> Option<(u64, u64)> {
+        let cap = self.maximum?;
+        let current = current?;
+        (current > cap || maximum.is_some_and(|n| n > cap)).then(|| (current.min(cap), cap))
+    }
+
+    pub(super) fn compact_after(self, limit: u64, window: u64) -> u64 {
+        if Some(limit) == self.compact {
+            limit
+        } else {
+            limit.min(window.saturating_mul(90) / 100)
+        }
+    }
+}
+
 // CLIPPY-ALLOW: Codex 的模型能力协议使用独立布尔字段，合并会改变 JSON 契约。
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -211,10 +257,7 @@ impl CatalogModel {
         self
     }
 
-    pub(crate) fn validate_complete(
-        &self,
-        official_compact_limit: Option<u64>,
-    ) -> Result<(), String> {
+    pub(super) fn validate_complete(&self, official: OfficialContext) -> Result<(), String> {
         if self.slug.trim().is_empty() {
             return Err("模型缺少 slug".to_owned());
         }
@@ -234,27 +277,8 @@ impl CatalogModel {
         if self.shell_type.trim().is_empty() {
             return Err(format!("模型 {} 缺少 shell_type", self.slug));
         }
-        self.validate_capabilities(true, official_compact_limit)
-    }
-
-    pub(crate) fn validate_capabilities(
-        &self,
-        require_all: bool,
-        official_compact_limit: Option<u64>,
-    ) -> Result<(), String> {
-        if require_all
-            || self.context_window.is_some()
-            || self.max_context_window.is_some()
-            || self.auto_compact_token_limit.is_some()
-        {
-            self.validate_context(official_compact_limit)?;
-        }
-        if require_all
-            || !self.supported_reasoning_levels.is_empty()
-            || self.default_reasoning_level.is_some()
-        {
-            self.validate_reasoning()?;
-        }
+        self.validate_context(official)?;
+        self.validate_reasoning()?;
         self.validate_service_tier()?;
         self.validate_reasoning_summary()
     }
@@ -282,25 +306,25 @@ impl CatalogModel {
         Ok(())
     }
 
-    pub(super) fn validate_context(
-        &self,
-        official_compact_limit: Option<u64>,
-    ) -> Result<(), String> {
+    pub(super) fn validate_context(&self, official: OfficialContext) -> Result<(), String> {
         let Some(maximum) = self.max_context_window else {
             return Err(format!("模型 {} 缺少最大上下文窗口", self.slug));
         };
-        if maximum < 125_000 {
-            return Err(format!("模型 {} 的最大上下文必须至少为 125000", self.slug));
+        let minimum = official.minimum();
+        if maximum < minimum {
+            return Err(format!(
+                "模型 {} 的最大上下文必须至少为 {minimum}",
+                self.slug
+            ));
         }
         let Some(context) = self.context_window else {
             return Err(format!("模型 {} 缺少当前上下文窗口", self.slug));
         };
-        if !(125_000..=maximum).contains(&context) {
+        if !(minimum..=maximum).contains(&context) {
             return Err(format!("模型 {} 的当前上下文超出允许范围", self.slug));
         }
         if let Some(limit) = self.auto_compact_token_limit
-            && Some(limit) != official_compact_limit
-            && limit > context.saturating_mul(90) / 100
+            && official.compact_after(limit, context) != limit
         {
             return Err(format!(
                 "模型 {} 的自动压缩阈值必须不超过上下文的 90%",
@@ -421,6 +445,7 @@ pub(crate) struct CatalogStatus {
     pub(crate) models: Vec<CatalogModel>,
     pub(crate) changes: Vec<CatalogChange>,
     pub(crate) difference_counts: BTreeMap<String, usize>,
+    pub(crate) codex_context_limits: BTreeMap<String, u64>,
     pub(crate) restart_required: bool,
     pub(crate) loaded: bool,
     pub(crate) request_verified: bool,

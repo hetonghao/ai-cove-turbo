@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use std::error::Error;
+use std::{collections::BTreeMap, error::Error};
 use tempfile::{TempDir, tempdir};
 
 struct Fixture {
@@ -59,11 +59,8 @@ fn review_and_badges_only_count_settings_offered_to_the_user() -> Result<(), Box
     let review = catalog_differences(&f.home, &f.config, &f.recovery)?;
     let fields = &review.models["alpha"];
     assert_eq!(
-        fields
-            .iter()
-            .map(|d| d.field.as_deref())
-            .collect::<Vec<_>>(),
-        [Some("display_name"), Some("visibility")]
+        fields.iter().map(|d| d.field.as_str()).collect::<Vec<_>>(),
+        ["display_name", "visibility"]
     );
     assert_eq!(fields[0].local, Some(json!("Local name")));
     assert_eq!(fields[0].codex, Some(json!("Codex name")));
@@ -75,7 +72,7 @@ fn review_and_badges_only_count_settings_offered_to_the_user() -> Result<(), Box
 fn choose(field: &str, choice: DifferenceChoice) -> DifferenceDecision {
     DifferenceDecision {
         slug: "alpha".into(),
-        field: Some(field.into()),
+        field: field.into(),
         choice,
     }
 }
@@ -86,6 +83,7 @@ fn context_review_keeps_or_replaces_both_values_as_one_choice() -> Result<(), Bo
     let mut document: Value = serde_json::from_slice(&fs::read(&f.fixed)?)?;
     document["models"][0]["context_window"] = json!(1_000_000);
     document["models"][0]["max_context_window"] = json!(1_000_000);
+    document["models"][0]["auto_compact_token_limit"] = json!(900_000);
     let before = serde_json::to_vec(&document)?;
     fs::write(&f.fixed, &before)?;
     let mut record = read_record(&f.recovery)?.ok_or("missing record")?;
@@ -102,21 +100,45 @@ fn context_review_keeps_or_replaces_both_values_as_one_choice() -> Result<(), Bo
     let rows = &review.models["alpha"];
     assert_eq!(
         rows.iter()
-            .filter(|row| matches!(
-                row.field.as_deref(),
-                Some("context_window" | "max_context_window")
-            ))
+            .filter(|row| matches!(row.field.as_str(), "context_window" | "max_context_window"))
             .count(),
         1
     );
     let context = rows
         .iter()
-        .find(|row| row.field.as_deref() == Some("context_window"))
+        .find(|row| row.field == "context_window")
         .ok_or("missing context")?;
     assert_eq!(
         context.codex,
         Some(json!({"context_window": 272_000, "max_context_window": 872_000}))
     );
+    assert_eq!(
+        context.local_after_limit,
+        Some(json!({"context_window":872_000, "max_context_window":872_000}))
+    );
+    // Simulate a pre-cap Turbo that acknowledged the original 1M value without changing it.
+    let mut metadata = read_metadata(&f.home);
+    let old_stamp = digest(&serde_json::to_vec(&(
+        &context.local,
+        true,
+        &context.codex,
+        true,
+    ))?);
+    metadata
+        .confirmed_local
+        .entry("alpha".into())
+        .or_default()
+        .insert("field:context_window".into(), old_stamp);
+    save_metadata(&f.home, &metadata)?;
+    assert!(
+        !read()?.models["alpha"]
+            .iter()
+            .find(|d| d.field == "context_window")
+            .ok_or("context")?
+            .kept
+    );
+    let status = || read_catalog(&f.home, &f.config, &f.recovery, false, true, false);
+    assert_eq!(status()?.difference_counts["alpha"], 3);
     assert!(matches!(
         save(
             &review,
@@ -124,11 +146,23 @@ fn context_review_keeps_or_replaces_both_values_as_one_choice() -> Result<(), Bo
         ),
         Err(CatalogError::ContentChanged)
     ));
-    save(
+    let changed = save(
         &review,
         &[choose("context_window", DifferenceChoice::Local)],
     )?;
-    assert_eq!(fs::read(&f.fixed)?, before);
+    assert!(changed.contains("alpha"));
+    let saved: Value = serde_json::from_slice(&fs::read(&f.fixed)?)?;
+    assert_eq!(saved["models"][0]["context_window"], 872_000);
+    assert_eq!(saved["models"][0]["max_context_window"], 872_000);
+    assert_eq!(saved["models"][0]["auto_compact_token_limit"], 784_800);
+    assert!(
+        read()?.models["alpha"]
+            .iter()
+            .find(|d| d.field == "context_window")
+            .ok_or("context")?
+            .kept
+    );
+    assert_eq!(status()?.difference_counts["alpha"], 2);
 
     save(
         &read()?,
@@ -157,8 +191,13 @@ fn retaining_then_adopting_one_field_preserves_other_settings_and_rejects_an_old
     let kept = apply(&initial, &[choose("display_name", DifferenceChoice::Local)])?;
     assert!(kept.is_empty());
     assert_eq!(fs::read(&f.fixed)?, before);
+    let counts = || {
+        read_catalog(&f.home, &f.config, &f.recovery, false, true, false)
+            .map(|status| status.difference_counts)
+    };
     let ack = read()?;
     assert!(ack.models["alpha"][0].kept);
+    assert_eq!(counts()?["alpha"], 1);
     assert!(matches!(
         apply(&initial, &[choose("display_name", DifferenceChoice::Codex)]),
         Err(CatalogError::ContentChanged)
@@ -170,6 +209,7 @@ fn retaining_then_adopting_one_field_preserves_other_settings_and_rejects_an_old
     assert_eq!(doc["models"][0].get("future_key"), Some(&Value::Null));
     assert_eq!(doc["models"][0]["visibility"], "hide");
     assert_eq!(read()?.models["alpha"].len(), 1);
+    assert!(!counts()?.contains_key("alpha"));
     let mut record = read_record(&f.recovery)?.ok_or("missing record")?;
     record
         .root_fields
@@ -178,11 +218,12 @@ fn retaining_then_adopting_one_field_preserves_other_settings_and_rejects_an_old
         .insert("display_name".into(), json!("New Codex name"));
     write_record(&f.recovery, &record)?;
     assert!(!read()?.models["alpha"][0].kept);
+    assert_eq!(counts()?["alpha"], 1);
     Ok(())
 }
 
 #[test]
-fn one_sided_models_are_explicit_whole_entry_decisions() -> Result<(), Box<dyn Error>> {
+fn one_sided_models_do_not_appear_in_reviews_or_counts() -> Result<(), Box<dyn Error>> {
     let f = Fixture::new()?;
     let mut record = read_record(&f.recovery)?.ok_or("record")?;
     let template = record.root_fields["alpha"].clone();
@@ -197,36 +238,37 @@ fn one_sided_models_are_explicit_whole_entry_decisions() -> Result<(), Box<dyn E
         .as_array_mut()
         .ok_or("models")?
         .push(custom);
-    fs::write(&f.fixed, serde_json::to_vec(&document)?)?;
+    let original = serde_json::to_vec(&document)?;
+    fs::write(&f.fixed, &original)?;
     let review = catalog_differences(&f.home, &f.config, &f.recovery)?;
-    assert!(review.models["local-only"][0].codex.is_none());
-    assert!(review.models["builtin-only"][0].local.is_none());
-    let model = |slug: &str, choice| DifferenceDecision {
-        slug: slug.into(),
-        field: None,
-        choice,
-    };
-    resolve_catalog_differences(
-        &f.home,
-        &f.config,
-        &f.recovery,
-        &review.revision,
-        &[model("builtin-only", DifferenceChoice::Local)],
-    )?;
-    let current = catalog_differences(&f.home, &f.config, &f.recovery)?;
-    resolve_catalog_differences(
-        &f.home,
-        &f.config,
-        &f.recovery,
-        &current.revision,
-        &[
-            model("builtin-only", DifferenceChoice::Codex),
-            model("local-only", DifferenceChoice::Codex),
-        ],
-    )?;
-    let after = catalog_differences(&f.home, &f.config, &f.recovery)?;
-    assert!(!after.models.contains_key("builtin-only"));
-    assert!(!after.models.contains_key("local-only"));
+    assert_eq!(
+        review.models.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["alpha"]
+    );
+    let status = read_catalog(&f.home, &f.config, &f.recovery, false, true, false)?;
+    assert_eq!(
+        status.difference_counts,
+        BTreeMap::from([("alpha".into(), 2)])
+    );
+    assert!(status.models.iter().any(|m| m.slug == "local-only"));
+    assert!(!status.models.iter().any(|m| m.slug == "builtin-only"));
+    for slug in ["local-only", "builtin-only"] {
+        let decision = DifferenceDecision {
+            slug: slug.into(),
+            ..choose("display_name", DifferenceChoice::Codex)
+        };
+        assert!(matches!(
+            resolve_catalog_differences(
+                &f.home,
+                &f.config,
+                &f.recovery,
+                &review.revision,
+                &[decision]
+            ),
+            Err(CatalogError::ContentChanged)
+        ));
+    }
+    assert_eq!(fs::read(&f.fixed)?, original);
     Ok(())
 }
 
@@ -534,9 +576,9 @@ fn live_sync_applies_automatic_defaults_even_with_unchanged_reference_and_requir
     assert_eq!(
         review.models["alpha"]
             .iter()
-            .map(|d| d.field.as_deref())
+            .map(|d| d.field.as_str())
             .collect::<Vec<_>>(),
-        [Some("context_window")]
+        ["context_window"]
     );
     assert_eq!(updated.difference_counts["alpha"], 1);
     let metadata = read_metadata(&f.home);
@@ -564,7 +606,7 @@ fn live_sync_applies_automatic_defaults_even_with_unchanged_reference_and_requir
     assert!(
         catalog_differences(&f.home, &f.config, &f.recovery)?.models["alpha"]
             .iter()
-            .any(|d| d.field.as_deref() == Some("description"))
+            .any(|d| d.field == "description")
     );
     Ok(())
 }
@@ -587,15 +629,11 @@ fn choosing_reasoning_changes_membership_without_asking_about_descriptions_or_th
     let diffs = &review.models["alpha"];
     let d = diffs
         .iter()
-        .find(|d| d.field.as_deref() == Some("supported_reasoning_levels"))
+        .find(|d| d.field == "supported_reasoning_levels")
         .ok_or("missing effort choice")?;
     assert_eq!(d.local, Some(json!(["low", "high"])));
     assert_eq!(d.codex, Some(json!(["low", "medium"])));
-    assert!(
-        !diffs
-            .iter()
-            .any(|d| d.field.as_deref() == Some("default_reasoning_level"))
-    );
+    assert!(!diffs.iter().any(|d| d.field == "default_reasoning_level"));
     resolve_catalog_differences(
         &f.home,
         &f.config,
@@ -616,7 +654,7 @@ fn choosing_reasoning_changes_membership_without_asking_about_descriptions_or_th
     assert!(
         !catalog_differences(&f.home, &f.config, &f.recovery)?.models["alpha"]
             .iter()
-            .any(|d| d.field.as_deref() == Some("supported_reasoning_levels"))
+            .any(|d| d.field == "supported_reasoning_levels")
     );
     Ok(())
 }
@@ -644,5 +682,97 @@ fn ordinary_editor_save_keeps_an_official_limit_and_resolves_a_blank_description
     let next = save_catalog_models(&f.home, &f.config, &f.recovery, &models, &status.revision)?;
     assert_eq!(next.models[0].description, "Official description");
     assert_eq!(next.models[0].auto_compact_token_limit, Some(195000));
+    Ok(())
+}
+
+#[test]
+fn editor_and_preview_bound_changed_windows_by_slug_using_the_official_snapshot()
+-> Result<(), Box<dyn Error>> {
+    let f = Fixture::new()?;
+    let mut doc: Value = serde_json::from_slice(&fs::read(&f.fixed)?)?;
+    let model = &mut doc["models"][0];
+    model["context_window"] = json!(200_000);
+    model["max_context_window"] = json!(300_000);
+    model["supported_reasoning_levels"] = json!(["low"]);
+    model["default_reasoning_level"] = json!("low");
+    let mut sibling = model.clone();
+    sibling["slug"] = json!("unchanged");
+    let mut custom = sibling.clone();
+    custom["slug"] = json!("custom");
+    doc["models"]
+        .as_array_mut()
+        .ok_or("models")?
+        .extend([sibling, custom]);
+    fs::write(&f.fixed, serde_json::to_vec(&doc)?)?;
+    let mut record = read_record(&f.recovery)?.ok_or("record")?;
+    let fields = record.root_fields.get_mut("alpha").ok_or("alpha")?;
+    fields.insert("max_context_window".into(), json!(872_000));
+    record.root_fields.insert(
+        "unchanged".into(),
+        BTreeMap::from([("max_context_window".into(), json!(160_000))]),
+    );
+    write_record(&f.recovery, &record)?;
+    let status = read_catalog(&f.home, &f.config, &f.recovery, false, true, false)?;
+    assert_eq!(status.codex_context_limits["alpha"], 872_000);
+    assert!(!status.codex_context_limits.contains_key("custom"));
+
+    let mut edits = status.models;
+    for m in edits.iter_mut().filter(|m| m.slug != "unchanged") {
+        m.context_window = Some(1_000_000);
+        m.max_context_window = Some(1_000_000);
+        m.auto_compact_token_limit = Some(900_000);
+    }
+    let (preview, _) = preview_catalog_models(
+        &f.home,
+        &f.config,
+        &f.recovery,
+        &edits,
+        &status.revision,
+        &[],
+    )?;
+    let saved = save_catalog_models(&f.home, &f.config, &f.recovery, &edits, &status.revision)?;
+    assert_eq!(preview, saved.revision);
+    let model = |slug: &str| saved.models.iter().find(|m| m.slug == slug).ok_or("model");
+    let alpha = model("alpha")?;
+    assert_eq!(
+        (
+            alpha.context_window,
+            alpha.max_context_window,
+            alpha.auto_compact_token_limit
+        ),
+        (Some(872_000), Some(872_000), Some(784_800))
+    );
+    assert_eq!(model("unchanged")?.max_context_window, Some(300_000));
+    assert_eq!(model("custom")?.context_window, Some(1_000_000));
+    Ok(())
+}
+
+#[test]
+fn keeping_a_legal_window_only_lowers_its_excess_ceiling() -> Result<(), Box<dyn Error>> {
+    let f = Fixture::new()?;
+    let mut doc: Value = serde_json::from_slice(&fs::read(&f.fixed)?)?;
+    doc["models"][0]["context_window"] = json!(32_000);
+    doc["models"][0]["max_context_window"] = json!(1_000_000);
+    let mut record = read_record(&f.recovery)?.ok_or("record")?;
+    // Codex supplies only the maximum for this small-window model.
+    record
+        .root_fields
+        .get_mut("alpha")
+        .ok_or("alpha")?
+        .insert("max_context_window".into(), json!(64_000));
+    fs::write(&f.fixed, serde_json::to_vec(&doc)?)?;
+    write_record(&f.recovery, &record)?;
+    let review = catalog_differences(&f.home, &f.config, &f.recovery)?;
+    resolve_catalog_differences(
+        &f.home,
+        &f.config,
+        &f.recovery,
+        &review.revision,
+        &[choose("context_window", DifferenceChoice::Local)],
+    )?;
+    let saved: Value = serde_json::from_slice(&fs::read(&f.fixed)?)?;
+    assert_eq!(saved["models"][0]["context_window"], 32_000);
+    assert_eq!(saved["models"][0]["max_context_window"], 64_000);
+    assert!(saved["models"][0].get("auto_compact_token_limit").is_none());
     Ok(())
 }

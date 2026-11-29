@@ -17,7 +17,6 @@
   function valueText(value, field) {
     if (value === undefined) return "未声明";
     if (value === null) return "空值（null）";
-    if (field === null) return value.display_name || "已添加此模型";
     if (field === "supported_reasoning_levels" && Array.isArray(value))
       return value.map((level) => typeof level === "string" ? level : level?.effort).filter(Boolean).join("、") || "无";
     if (field === "visibility" && typeof value === "string")
@@ -54,13 +53,13 @@
     const list = part("list"),
       filter = part("filter"),
       summary = part("summary"),
+      keptControl = part("kept-control"),
+      showKept = part("show-kept"),
       selection = part("selection"),
       notice = part("notice"),
       save = part("save"),
       close = part("close"),
-      reload = part("reload"),
-      removal = part("removal"),
-      confirmRemoval = part("confirm");
+      reload = part("reload");
     let generation = 0,
       snapshot,
       saving = false,
@@ -77,25 +76,26 @@
       errorDetails.querySelector("pre").textContent = detail;
     }
     function footer() {
-      const removed = [...picks.values()].filter((d) => d.removes);
       selection.textContent = picks.size ? "已选择 " + picks.size + " 项" : "未选择项目";
-      removal.hidden = removed.length === 0;
-      removal.querySelector("span").textContent = removed.length
-        ? "确认从本地移除：" + removed.map((d) => d.slug).join("、")
-        : "";
-      save.disabled = saving || hasDraft() || !picks.size || (!!removed.length && !confirmRemoval.checked);
+      save.disabled = saving || hasDraft() || !picks.size;
     }
     function fieldRow(slug, d) {
       const item = node("fieldset", null, "b-diff-field");
       const legend = node(
         "legend",
-        d.field === null ? "模型条目" : Object.hasOwn(names, d.field) ? names[d.field] : d.field,
+        Object.hasOwn(names, d.field) ? names[d.field] : d.field,
       );
       if (d.kept) legend.append(node("small", "已保留本地"));
       item.append(legend);
       const sides = node("div", null, "b-diff-sides");
-      let local = valueText(d.local, d.field),
+      const capped = d.localAfterLimit;
+      let local = valueText(capped ?? d.local, d.field),
         codex = valueText(d.codex, d.field);
+      if (capped && capped.context_window === capped.max_context_window) local = "设为上限 " + local;
+      if (capped && !d.kept && !hasDraft() && !picks.has(d)) {
+        picks.set(d, { slug, field: d.field, choice: "local", suggested: true });
+        footer();
+      }
       if (local === codex && typeof d.local !== typeof d.codex) {
         if (typeof d.local === "string") local = JSON.stringify(d.local);
         if (typeof d.codex === "string") codex = JSON.stringify(d.codex);
@@ -112,48 +112,64 @@
         input.value = side;
         input.checked = picks.get(d)?.choice === side;
         input.disabled = hasDraft() || (side === "codex" && !snapshot.rootAvailable);
-        const removes = side === "codex" && d.field === null && d.codex === undefined;
-        const action =
-          side === "local"
-            ? "保留本地"
-            : removes
-              ? "采用默认：移除此模型"
-              : d.field === null
-                ? "采用默认：添加此模型"
-                : "采用 Codex 默认";
-        label.append(input, document.createTextNode(action));
-        cell.append(label);
-        cell.append(
-          d.field === null && d[side] === undefined
-            ? node("span", "没有此模型", "b-diff-value")
-            : previewValue(side === "local" ? local : codex, at),
-        );
-        input.addEventListener("change", () => {
-          picks.set(d, { slug, field: d.field, choice: side, removes });
-          confirmRemoval.checked = false;
+        label.append(input, document.createTextNode(side === "local" ? "保留本地" : "采用 Codex 默认"));
+        const value = previewValue(side === "local" ? local : codex, at);
+        value.id = name + "-" + side;
+        input.setAttribute("aria-describedby", value.id);
+        cell.append(label, value);
+        if (side === "local" && capped) {
+          const note = node("small", "本地原为 " + valueText(d.local, d.field) + "，超过 Codex 上限。", "b-diff-limit-note");
+          note.id = name + "-limit";
+          input.setAttribute("aria-describedby", value.id + " " + note.id);
+          cell.append(note);
+        }
+        const choose = () => {
+          if (picks.get(d)?.choice === side && !picks.get(d).suggested) return;
+          picks.set(d, { slug, field: d.field, choice: side });
           footer();
-        });
+        };
+        input.addEventListener("change", choose);
+        // Clicking an already checked suggestion is still an explicit choice across filters.
+        if (capped && side === "local") input.addEventListener("click", choose);
         sides.append(cell);
       }
       item.append(sides);
       return item;
     }
+    function visibleFields(slug) {
+      return snapshot.models[slug].filter((d) => d.field && (showKept.checked || !d.kept));
+    }
+    function updateFilter(wanted = filter.value) {
+      const slugs = order.filter((slug) => visibleFields(slug).length);
+      const opt = (value, text) => {
+        const el = node("option", text);
+        el.value = value;
+        return el;
+      };
+      filter.replaceChildren(opt("", "全部差异模型"), ...slugs.map((slug) => opt(slug, slug)));
+      filter.value = slugs.includes(wanted) ? wanted : "";
+      filter.disabled = !slugs.length;
+      renderGroups();
+    }
     function renderGroups() {
+      // Only preselect a correction the user has seen in this view. Explicit picks survive filtering.
+      for (const [d, pick] of picks) if (pick.suggested) picks.delete(d);
+      footer();
       const slugs = filter.value ? order.filter((s) => s === filter.value) : order;
-      const count = slugs.reduce((n, s) => n + snapshot.models[s].length, 0);
-      summary.textContent = slugs.length + " 个模型 · " + count + " 项差异";
+      const groups = slugs.map((slug) => ({ slug, fields: visibleFields(slug) }))
+        .filter(({ fields }) => fields.length);
+      const shown = groups.flatMap(({ fields }) => fields);
+      const kept = shown.filter((d) => d.kept).length;
+      summary.textContent = groups.length + " 个模型 · " + (shown.length - kept) + " 项待处理" + (kept ? " · " + kept + " 项已保留" : "");
       list.replaceChildren();
       list.scrollTop = 0;
-      if (!slugs.length) {
+      if (!groups.length) {
         list.append(node("p", "没有需要你选择的差异。", "b-diff-empty"));
         return;
       }
-      for (const [i, slug] of slugs.entries()) {
-        const group = node("details", null, "b-diff-model"),
-          title = node("summary"),
-          fields = [...snapshot.models[slug]].sort(
-            (a, b) => (fieldOrder.get(a.field) ?? Infinity) - (fieldOrder.get(b.field) ?? Infinity),
-          );
+      for (const [i, { slug, fields }] of groups.entries()) {
+        const group = node("details", null, "b-diff-model"), title = node("summary");
+        fields.sort((a, b) => (fieldOrder.get(a.field) ?? Infinity) - (fieldOrder.get(b.field) ?? Infinity));
         title.append(node("strong", slug), node("span", fields.length + " 项"));
         group.append(title);
         const populate = () => {
@@ -170,10 +186,11 @@
       const id = ++generation;
       snapshot = null;
       picks.clear();
-      confirmRemoval.checked = false;
       footer();
       filter.replaceChildren();
       filter.disabled = true;
+      keptControl.hidden = true;
+      showKept.checked = false;
       reload.hidden = true;
       list.replaceChildren();
       notice.textContent = "";
@@ -185,21 +202,14 @@
         const next = await invoke("get_catalog_differences");
         if (id !== generation || !dialog.open) return;
         snapshot = next;
+        keptControl.hidden = !Object.values(next.models).some((fields) => fields.some((d) => d.field && d.kept));
         const sorted = new Set([...getModels().map((m) => m.slug), ...Object.keys(next.models)]);
         order = [...sorted].filter((s) => Object.hasOwn(next.models, s));
-        const opt = (value, text) => {
-          const el = node("option", text);
-          el.value = value;
-          return el;
-        };
-        filter.append(opt("", "全部模型"), ...order.map((s) => opt(s, s)));
-        filter.value = order.includes(wanted) ? wanted : "";
-        filter.disabled = !order.length;
         if (hasDraft())
           notice.textContent = "模型候选有未保存的修改。请先关闭清单，保存或撤销列表或编辑器中的修改。";
         else if (!next.rootAvailable)
           notice.textContent = "Codex 内置目录暂时不可用。这里展示上次读取的值，目前只能保留本地。";
-        renderGroups();
+        updateFilter(wanted);
       } catch (error) {
         if (id !== generation || !dialog.open) return;
         summary.textContent = "未能读取差异";
@@ -219,7 +229,7 @@
       void load(trigger.dataset.modelDifferences);
     });
     filter.addEventListener("change", renderGroups);
-    confirmRemoval.addEventListener("change", footer);
+    showKept.addEventListener("change", () => updateFilter());
     close.addEventListener("click", () => dialog.close());
     reload.addEventListener("click", () => load(filter.value));
     dialog.addEventListener("cancel", (e) => {
@@ -238,9 +248,9 @@
       saving = true;
       close.disabled = true;
       filter.disabled = true;
+      showKept.disabled = true;
       list.inert = true;
       reload.hidden = true;
-      confirmRemoval.disabled = true;
       footer();
       try {
         const catalog = await invoke("resolve_catalog_differences", {
@@ -257,8 +267,8 @@
         saving = false;
         close.disabled = false;
         filter.disabled = false;
+        showKept.disabled = false;
         list.inert = false;
-        confirmRemoval.disabled = false;
         footer();
       }
     });

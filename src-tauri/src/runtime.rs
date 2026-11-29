@@ -315,6 +315,7 @@ impl AppStatus {
                 models: Vec::new(),
                 changes: Vec::new(),
                 difference_counts: Default::default(),
+                codex_context_limits: Default::default(),
                 restart_required: false,
                 loaded: false,
                 request_verified: false,

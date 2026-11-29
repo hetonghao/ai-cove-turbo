@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -35,11 +36,11 @@ use catalog_storage::{
     status_from_file, valid_truncation_policy, write_atomic, write_catalog_pointer,
     write_model_fields, write_record,
 };
-use catalog_types::OwnershipRecord;
 pub(crate) use catalog_types::{
     CatalogChange, CatalogError, CatalogMetadata, CatalogModel, CatalogModelUpdate, CatalogStatus,
     ReasoningLevel, ServiceTier,
 };
+use catalog_types::{OfficialContext, OwnershipRecord};
 
 pub(crate) fn fixed_catalog_path(home: &Path) -> PathBuf {
     home.join(".codex")
@@ -209,6 +210,7 @@ pub(crate) fn starting_status(home: &Path) -> CatalogStatus {
         models: Vec::new(),
         changes: Vec::new(),
         difference_counts: Default::default(),
+        codex_context_limits: Default::default(),
         restart_required: false,
         loaded: false,
         request_verified: false,
@@ -647,11 +649,7 @@ fn prepare_catalog_models(
 ) -> Result<(Vec<u8>, CatalogMetadata), CatalogError> {
     let official =
         snapshot.filter(|_| previous_metadata.root_source_type.as_deref() == Some("bundled_cli"));
-    let normalized_models = models
-        .iter()
-        .cloned()
-        .map(CatalogModel::with_safe_defaults)
-        .collect::<Vec<_>>();
+    let mut normalized_models = Vec::with_capacity(models.len());
     let mut document: Value = serde_json::from_slice(bytes).map_err(CatalogError::Json)?;
     let entries = document
         .get_mut("models")
@@ -666,41 +664,53 @@ fn prepare_catalog_models(
     });
     let template = needs_template.then(|| select_template(entries)).flatten();
     let mut seen = std::collections::HashSet::new();
-    for (requested, model) in models.iter().zip(&normalized_models) {
+    for requested in models {
+        let limits = official
+            .and_then(|record| record.root_fields.get(&requested.slug))
+            .map(OfficialContext::from_fields)
+            .unwrap_or_default();
+        let existing = entries
+            .iter_mut()
+            .find(|entry| entry["slug"].as_str() == Some(&requested.slug));
+        let mut requested = Cow::Borrowed(requested);
+        // The editor submits other models too; only bound a new or edited context.
+        if !existing.as_ref().is_some_and(|entry| {
+            entry["context_window"].as_u64() == requested.context_window
+                && entry["max_context_window"].as_u64() == requested.max_context_window
+        }) && let Some((window, maximum)) =
+            limits.capped_windows(requested.context_window, requested.max_context_window)
+        {
+            let requested = requested.to_mut();
+            requested.context_window = Some(window);
+            requested.max_context_window = Some(maximum);
+            requested.auto_compact_token_limit = requested
+                .auto_compact_token_limit
+                .map(|n| limits.compact_after(n, window));
+        }
+        let model = requested.as_ref().clone().with_safe_defaults();
         model
-            .validate_complete(
-                official
-                    .and_then(|record| record.root_fields.get(&model.slug))
-                    .and_then(|fields| fields.get("auto_compact_token_limit"))
-                    .and_then(Value::as_u64),
-            )
+            .validate_complete(limits)
             .map_err(CatalogError::InvalidSchema)?;
         if !seen.insert(model.slug.clone()) {
             return Err(CatalogError::InvalidModel(model.slug.clone()));
         }
-        if let Some(existing) = entries
-            .iter_mut()
-            .find(|entry| entry.get("slug").and_then(Value::as_str) == Some(model.slug.as_str()))
-        {
-            catalog_storage::write_changed_model_fields(existing, requested, model);
+        if let Some(existing) = existing {
+            catalog_storage::write_changed_model_fields(existing, &requested, &model);
         } else {
             let mut created = template.clone().unwrap_or_else(|| serde_json::json!({}));
-            write_model_fields(&mut created, model);
+            write_model_fields(&mut created, &model);
             if let Some(template) = template.as_ref() {
-                let source_model = models
-                    .iter()
-                    .find(|source| source.slug == model.slug)
-                    .unwrap_or(model);
                 if let Some(messages) = created
                     .get_mut("model_messages")
                     .and_then(Value::as_object_mut)
                 {
                     messages.remove("instructions_template");
                 }
-                sanitize_new_model_template(&mut created, template, source_model);
+                sanitize_new_model_template(&mut created, template, &requested);
             }
             entries.push(created);
         }
+        normalized_models.push(model);
     }
     entries.sort_by(|left, right| {
         let left_priority = left
@@ -1587,6 +1597,7 @@ pub(crate) fn restore_catalog(
         models: record.baseline_models,
         changes: Vec::new(),
         difference_counts: Default::default(),
+        codex_context_limits: Default::default(),
         restart_required: false,
         loaded: false,
         request_verified: false,
@@ -2568,7 +2579,7 @@ mod tests {
         assert!(
             review.models["beta"]
                 .iter()
-                .any(|d| d.field.as_deref() == Some("description")
+                .any(|d| d.field == "description"
                     && d.codex == Some(serde_json::json!("root beta update")))
         );
         assert_eq!(
@@ -2602,7 +2613,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn new_builtin_model_is_listed_for_review_without_adding_it_locally()
+    fn new_builtin_model_is_ignored_by_review_without_adding_it_locally()
     -> Result<(), Box<dyn Error>> {
         let root = tempdir()?;
         let source = root.path().join("source.json");
@@ -2650,8 +2661,8 @@ mod tests {
         )?;
         assert!(!status.models.iter().any(|m| m.slug == "remote-basic"));
         let review = catalog_differences(root.path(), &config, &recovery)?;
-        assert!(review.models["remote-basic"][0].local.is_none());
-        assert!(review.models["remote-basic"][0].codex.is_some());
+        assert!(!review.models.contains_key("remote-basic"));
+        assert!(!status.difference_counts.contains_key("remote-basic"));
         Ok(())
     }
 
@@ -2696,7 +2707,7 @@ mod tests {
         let review = catalog_differences(root.path(), &config, &recovery)?;
         let description = review.models["alpha"]
             .iter()
-            .find(|d| d.field.as_deref() == Some("description"))
+            .find(|d| d.field == "description")
             .ok_or("missing difference")?;
         assert_eq!(description.local, Some(serde_json::json!("a")));
         assert_eq!(description.codex, Some(serde_json::json!("bundled update")));
@@ -3247,18 +3258,18 @@ mod tests {
     fn complete_model_validation_rejects_context_outside_bounds() {
         let mut model = complete_model("alpha");
         model.context_window = Some(300_000);
-        assert!(model.validate_complete(None).is_err());
+        assert!(model.validate_complete(OfficialContext::default()).is_err());
     }
 
     #[test]
     fn complete_model_validation_rejects_invalid_advanced_fields() {
         let mut model = complete_model("alpha");
         model.effective_context_window_percent = Some(101);
-        assert!(model.validate_complete(None).is_err());
+        assert!(model.validate_complete(OfficialContext::default()).is_err());
 
         model.effective_context_window_percent = Some(90);
         model.default_service_tier = Some("priority".to_owned());
-        assert!(model.validate_complete(None).is_err());
+        assert!(model.validate_complete(OfficialContext::default()).is_err());
     }
 
     #[test]

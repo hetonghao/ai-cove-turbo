@@ -308,6 +308,7 @@
   let editorMode = "create";
   let editorOriginal = null;
   let editorTouchedFields = new Set();
+  let editorCappedAt = null;
   let editorDraftKey = "";
 
   function readTab() {
@@ -1120,14 +1121,24 @@
     return Boolean(catalogDraft) && catalogListSignature(catalogDraft) !== catalogListSignature(state.catalog?.models);
   }
 
+  function codexContextLimit(slug) {
+    const cap = state.catalog?.codexContextLimits?.[slug];
+    return Number.isSafeInteger(cap) && cap > 0 ? cap : null;
+  }
+
+  function contextMinimum(cap) {
+    return cap !== null && cap < MODEL_CONTEXT_MIN ? 1 : MODEL_CONTEXT_MIN;
+  }
+
   function modelIsComplete(model) {
     const max = Number(model?.maxContextWindow);
     const current = Number(model?.contextWindow);
     const levels = model?.supportedReasoningLevels || [];
+    const minimum = contextMinimum(codexContextLimit(model?.slug));
     return Number.isFinite(max)
-      && max >= MODEL_CONTEXT_MIN
+      && max >= minimum
       && Number.isFinite(current)
-      && current >= MODEL_CONTEXT_MIN
+      && current >= minimum
       && current <= max
       && levels.length > 0
       && levels.some((level) => level.effort === model?.defaultReasoningLevel);
@@ -1531,25 +1542,52 @@
   }
 
   function editorContext() {
+    const cap = codexContextLimit(modelEditorElement('[data-model-field="slug"]')?.value.trim());
     const value = Number(modelEditorElement('[data-model-field="context-window"]')?.value);
     const edited = editorTouchedFields.has("contextWindow");
-    const current = edited ? (Number.isSafeInteger(value) && value >= MODEL_CONTEXT_MIN ? value : null) : editorDraft.contextWindow ?? null;
-    const maximum = edited ? current : editorDraft.maxContextWindow ?? null;
-    const repaired = !edited && Number.isSafeInteger(current) && Number.isSafeInteger(maximum)
-      && maximum >= MODEL_CONTEXT_MIN && current > maximum;
-    const context = repaired ? maximum : current;
+    const minimum = contextMinimum(cap);
+    const valid = Number.isInteger(value) && value >= minimum && (Number.isSafeInteger(value) || cap !== null);
+    const current = edited ? (valid ? value : null) : editorDraft.contextWindow ?? null;
+    const originalMax = edited ? current : editorDraft.maxContextWindow ?? null;
+    const capped = cap !== null && (current > cap || originalMax > cap);
+    const maximum = capped ? cap : originalMax;
+    const context = current !== null && maximum >= minimum ? Math.min(current, maximum) : current;
+    const derived = context === null ? null : Math.floor(context * 0.9);
+    const previousLimit = editorDraft.autoCompactTokenLimit ?? null;
     const compact = keepsEditorCompactLimit() ? editorOriginal.autoCompactTokenLimit ?? null
-      : edited || repaired ? (context === null ? null : Math.floor(context * 0.9))
-      : editorDraft.autoCompactTokenLimit ?? null;
-    return { contextWindow: context, maxContextWindow: maximum, autoCompactTokenLimit: compact };
+      : edited ? derived
+      : context !== current && previousLimit !== null ? Math.min(derived, previousLimit) : previousLimit;
+    return { cap, capped, values: { contextWindow: context, maxContextWindow: maximum, autoCompactTokenLimit: compact } };
   }
 
-  function renderEditorContextHint() {
+  function renderEditorContextHint(newInput = false) {
+    const field = modelEditorElement('[data-model-field="context-window"]');
+    if (!field) return;
+    const { cap, capped, values: { contextWindow, autoCompactTokenLimit } } = editorContext();
+    const minimum = contextMinimum(cap);
+    field.max = cap === null ? "" : String(cap);
+    field.min = String(minimum);
+    if (contextWindow !== null && Number(field.value) !== contextWindow) field.value = String(contextWindow);
+    if (capped) editorCappedAt = cap;
+    else if (newInput || editorCappedAt !== cap) editorCappedAt = null;
+    const adjusted = editorCappedAt !== null;
+    const help = modelEditorElement("#model-context-help");
+    if (help) {
+      let message = "单位：tokens。修改此值时，上下文窗口和最大上下文会一起更新。";
+      if (cap !== null) {
+        const max = numberFormatter.format(cap);
+        message = adjusted ? `${contextWindow === cap ? "窗口" : "本地上限"}已调至 Codex 允许的最大值 ${max} tokens。点击「保存调整」应用。`
+          : `Codex 最多允许 ${max} tokens。修改窗口会同时更新本地上限。`;
+      }
+      if (help.textContent !== message) help.textContent = message;
+      help.dataset.adjusted = String(adjusted);
+    }
+    const save = modelEditorElement('[data-model-editor-action="save"]');
+    if (save) save.textContent = adjusted ? "保存调整" : "保存";
     const hint = modelEditorElement("[data-model-compact-hint]");
     if (!hint) return;
-    const { contextWindow, autoCompactTokenLimit } = editorContext();
     if (contextWindow === null) {
-      hint.textContent = "请输入不小于 125,000 的整数。";
+      hint.textContent = `请输入不小于 ${numberFormatter.format(minimum)} 的整数。`;
     } else {
       const threshold = autoCompactTokenLimit == null ? Math.floor(contextWindow * 0.9)
         : Math.min(autoCompactTokenLimit, Math.floor(contextWindow * 0.9));
@@ -1594,9 +1632,7 @@
     setEditorField("slug", editorDraft.slug);
     setEditorField("displayName", editorDraft.displayName || editorDraft.slug);
     setEditorField("description", editorDraft.description || "");
-    const current = editorDraft.contextWindow;
-    const maximum = editorDraft.maxContextWindow;
-    setEditorField("context-window", current != null && maximum >= MODEL_CONTEXT_MIN ? Math.min(current, maximum) : current);
+    setEditorField("context-window", editorDraft.contextWindow);
     setEditorField("transport", policyModels()[editorDraft.slug] || "auto");
     renderEditorEffortOptions();
     syncEditorReasoningOptions();
@@ -1733,6 +1769,7 @@
     const reuseDraft = Boolean(editorDraft && editorDraftKey === draftKey);
     editorMode = mode;
     if (!reuseDraft) {
+      editorCappedAt = null;
       editorOriginal = model ? cloneModel(model) : null;
       editorTouchedFields = new Set();
       editorDraft = cloneModel(model || createModelDraft());
@@ -1771,7 +1808,7 @@
       displayName: String(read("displayName")?.value || "").trim(),
       description: String(read("description")?.value || "").trim() || (editorMode === "edit" ? "" : `Codex 模型 ${slug}`),
       visibility: editorMode === "edit" ? editorOriginal?.visibility || "list" : "list",
-      ...editorContext(),
+      ...editorContext().values,
       defaultReasoningLevel: effort || null,
       supportedReasoningLevels,
     };
@@ -1803,9 +1840,10 @@
         .some((field) => editorTouchedFields.has(field));
       return changedAdvancedField ? "该旧目录尚未声明完整能力；请先补充上下文窗口后再修改能力字段。" : "";
     }
-    if (!Number.isSafeInteger(model.contextWindow) || model.contextWindow < MODEL_CONTEXT_MIN
+    const minimum = contextMinimum(codexContextLimit(model.slug));
+    if (!Number.isSafeInteger(model.contextWindow) || model.contextWindow < minimum
       || !Number.isSafeInteger(model.maxContextWindow) || model.contextWindow > model.maxContextWindow)
-      return "请输入不小于 125,000 的上下文窗口整数。";
+      return `请输入不小于 ${numberFormatter.format(minimum)} 的上下文窗口整数。`;
     if (!model.supportedReasoningLevels?.length) return "请填写至少一个 reasoning effort（不支持推理时填写 none）。";
     if (model.defaultReasoningLevel && !model.supportedReasoningLevels.some((level) => level.effort === model.defaultReasoningLevel)) return "默认 reasoning effort 必须来自支持列表。";
     if (model.defaultServiceTier && !model.serviceTiers?.some((tier) => tier.id === model.defaultServiceTier)) return "默认服务层必须来自服务层列表。";
@@ -1929,6 +1967,7 @@
   }
 
   async function saveModelEditor() {
+    renderEditorContextHint();
     const model = readModelEditor();
     const error = $("[data-model-editor-error]");
     const validation = validateModelEditor(model);
@@ -1965,6 +2004,7 @@
   }
 
   function undoModelEditor() {
+    editorCappedAt = null;
     editorDraft = cloneModel(editorOriginal || createModelDraft());
     editorTouchedFields = new Set();
     renderModelEditor();
@@ -4025,7 +4065,7 @@
         if (!field) return;
         field.value = contextPreset.dataset.modelContextPreset;
         markEditorFieldTouched(field);
-        renderEditorContextHint();
+        renderEditorContextHint(true);
         return;
       }
       const editorAction = event.target.closest?.("[data-model-editor-action]");
@@ -4176,7 +4216,7 @@
         discoveryQuery = event.target.value.trim().toLowerCase();
         renderDiscoveredModels();
       }
-      if (event.target.matches?.('[data-model-field="context-window"]')) renderEditorContextHint();
+      if (["context-window", "slug"].includes(event.target.dataset?.modelField)) renderEditorContextHint(true);
     });
     document.addEventListener("pointerdown", (event) => {
       if (event.button !== 0) return;
