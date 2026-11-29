@@ -1,6 +1,6 @@
 [package]
 name = "ai-cove-turbo"
-version = "1.2.4"
+version = "2.1.5"
 description = "AI Cove Turbo desktop shell"
 authors = ["AI Cove"]
 edition = "2024"
