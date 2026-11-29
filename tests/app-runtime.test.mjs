@@ -160,7 +160,6 @@ async function catalogHarness({ failSave = false, failDiscovery = false, policyR
     const source = selector.match(/^\[data-model-source-for="([^"]+)"\]$/)?.[1];
     if (source) return editorSources.get(source) || null;
     if (selector === "[data-model-efforts]") return editorEfforts;
-    if (selector === "[data-model-context-value]") return editorFields.get("context-value") || null;
     if (selector === "[data-model-compact-hint]") return editorFields.get("compact-hint") || null;
     const action = selector.match(/^\[data-model-editor-action="([^"]+)"\]$/)?.[1];
     if (action) return editorActions.get(action) || null;
@@ -168,13 +167,12 @@ async function catalogHarness({ failSave = false, failDiscovery = false, policyR
   };
   editorRoot.showModal = () => { editorRoot.open = true; };
   editorRoot.close = () => { editorRoot.open = false; };
-  ["slug", "displayName", "description", "max-context-window", "context-window", "reasoning-effort", "transport"].forEach((name) => {
+  ["slug", "displayName", "description", "context-window", "reasoning-effort", "transport"].forEach((name) => {
     const field = element({ modelField: name });
-    field.type = name === "context-window" ? "range" : "text";
+    field.type = name === "context-window" ? "number" : "text";
     field.matches = (selector) => selector.includes(`[data-model-field="${name}"]`);
     editorFields.set(name, field);
   });
-  editorFields.set("context-value", element({ modelContextValue: "" }));
   editorFields.set("compact-hint", element({ modelCompactHint: "" }));
   const contextPresets = [256000, 512000, 1000000, 2000000].map((value) => {
     const target = element({ modelContextPreset: String(value) });
@@ -627,7 +625,7 @@ test("确认删除模型候选后列表移除目标并向后端传递删除意�
 test("没有旧冲突标记的模型也能从候选行进入差异清单", async () => {
   const harness = await catalogHarness({ differenceCounts: {alpha: 3}, rootAvailable:true });
   const rows = harness.catalogMarkup().split('<article').slice(1);
-  assert.match(rows.find(r => r.includes('data-model-slug="alpha"')), /<button[^>]*data-model-differences[^>]*>查看差异/);
+  assert.match(rows.find(r => r.includes('data-model-slug="alpha"')), /<button[^>]*data-model-differences="alpha"[^>]*aria-label="查看 Alpha 的 3 项差异"[^>]*>/);
   assert.doesNotMatch(rows.find(r => r.includes('data-model-slug="beta"')), /data-model-differences/);
 });
 
@@ -1028,7 +1026,6 @@ test("新建模型默认模板可直接通过完整性校验", async () => {
   assert.equal(harness.editorField("reasoning-effort").value, "high");
   assert.doesNotMatch(harness.editorError(), /待确认/);
   assert.equal(harness.editorSource("contextWindow").textContent, "来源：模板");
-  assert.equal(harness.editorSource("maxContextWindow").textContent, "来源：模板");
   assert.equal(harness.editorSource("supportedReasoningLevels").textContent, "来源：模板");
 });
 
@@ -1126,36 +1123,46 @@ test("模型保存失败后仍可继续修正并重试", async () => {
   assert.equal(harness.editorActionDisabled("undo"), false);
 });
 
-test("拖动上下文上限滑块应同步显示自动压缩位置并保存对应阈值", async () => {
+test("手动设置上下文窗口时同时保存窗口、最大值和推导的压缩阈值", async () => {
   const harness = await catalogHarness();
   harness.editModel("alpha");
+  assert.equal(harness.editorField("context-window").value, "200000");
   harness.inputEditor("context-window", 400000);
-  assert.equal(harness.editorField("context-window").value, "400000");
-  assert.equal(harness.editorField("context-value").textContent, "400,000 tokens");
-  assert.equal(harness.editorField("compact-hint").textContent, "当前设置：上下文上限 400,000 tokens；约 360,000 tokens 时开始自动压缩较早内容。");
+  assert.match(harness.editorField("compact-hint").textContent, /360,000 tokens/);
   await harness.saveEditor();
   const model = harness.calls.find((call) => call.command === "save_model_settings").args.models.find((candidate) => candidate.slug === "alpha");
   assert.equal(model.contextWindow, 400000);
+  assert.equal(model.maxContextWindow, 400000);
   assert.equal(model.autoCompactTokenLimit, 360000);
 });
 
-test("上下文快捷预设可快速填写最大上下文", async () => {
+test("上下文预设同时更新两个字段，编辑其他字段时保留原来的值", async () => {
   const harness = await catalogHarness();
+  harness.editModel("alpha");
+  harness.editorField("displayName").value = "Alpha renamed";
+  await harness.saveEditor();
+  const first = harness.calls.find((call) => call.command === "save_model_settings").args.models[0];
+  assert.equal(first.contextWindow, 200000);
+  assert.equal(first.maxContextWindow, 500000);
+
   harness.editModel("alpha");
   harness.clickContextPreset(512000);
-  assert.equal(harness.editorField("max-context-window").value, "512000");
   assert.equal(harness.editorField("context-window").value, "512000");
+  await harness.saveEditor();
+  const second = harness.calls.filter((call) => call.command === "save_model_settings").at(-1).args.models[0];
+  assert.equal(second.contextWindow, 512000);
+  assert.equal(second.maxContextWindow, 512000);
 });
 
-test("修改最大上下文时同步上下文上限", async () => {
+test("上下文窗口留空或填入小数时不会保存", async () => {
   const harness = await catalogHarness();
   harness.editModel("alpha");
-  harness.inputEditor("max-context-window", 1000000);
-  assert.equal(harness.editorField("max-context-window").value, "1000000");
-  assert.equal(harness.editorField("context-window").value, "1000000");
-  assert.equal(harness.editorField("context-value").textContent, "1,000,000 tokens");
-  harness.inputEditor("context-window", 400000);
-  assert.equal(harness.editorField("context-window").value, "400000");
+  for (const value of ["", 124999, 272000.5]) {
+    harness.inputEditor("context-window", value);
+    await harness.saveEditor();
+    assert.equal(harness.calls.some((call) => call.command === "save_model_settings"), false);
+    assert.match(harness.editorError(), /125,000.*整数/);
+  }
 });
 
 test("策略文件读取失败时在模型候选区保留可执行提示", async () => {

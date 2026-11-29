@@ -1316,10 +1316,12 @@
         ? '<label class="b-model-fast"><span>Fast</span><input type="checkbox" switch role="switch" data-model-fast aria-label="' + escapeHtml(modelLabel) + ' Fast 模式" aria-describedby="model-fast-description"><span class="b-switch" aria-hidden="true"><i></i></span></label>'
         : "";
       */
-      const sourceMarkup = differenceCount
-        ? '<button type="button" class="b-model-row__differences" data-model-differences="' + escapeHtml(model.slug) + '" aria-label="查看 ' + escapeHtml(modelLabel) + ' 的 ' + differenceCount + ' 项差异" aria-haspopup="dialog" aria-controls="catalog-differences-dialog">查看差异</button>'
-        : source && source !== "上游" && source !== "冲突" ? '<span data-model-source="' + escapeHtml(source) + '">' + escapeHtml(source) + '</span>' : '';
-      return '<article class="b-model-row" draggable="false" data-model-slug="' + escapeHtml(model.slug) + '"><button class="b-model-row__drag" type="button" draggable="true" data-model-drag-handle aria-label="拖动 ' + escapeHtml(modelLabel) + ' 调整优先级" title="拖动调整优先级"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="6" r="1.5"/><circle cx="16" cy="6" r="1.5"/><circle cx="8" cy="12" r="1.5"/><circle cx="16" cy="12" r="1.5"/><circle cx="8" cy="18" r="1.5"/><circle cx="16" cy="18" r="1.5"/></svg></button><span class="b-model-row__copy"><span class="b-model-row__identity">' + rootModelStatusMarkup(model) + '<strong>' + escapeHtml(modelLabel) + '</strong>' + modelSlugMarkup(model, modelLabel) + '</span><span class="b-model-row__details' + confirmationClass + '"><span>' + escapeHtml(context) + '</span>' + sourceMarkup + '</span>' + capabilityBadge(model.slug) + '<div class="b-transport-toggle" role="group" aria-label="传输方式：' + escapeHtml(modelLabel) + '"><button class="b-transport-toggle__option" type="button" data-model-transport="auto" aria-pressed="' + String(transport === "auto") + '">自动</button><button class="b-transport-toggle__option" type="button" data-model-transport="http" aria-pressed="' + String(transport === "http") + '">HTTP</button></div></span><span class="b-model-row__actions">' + /* fastMarkup + */ '<button class="b-model-row__edit" type="button" data-model-edit aria-label="编辑 ' + escapeHtml(modelLabel) + '">编辑</button><button class="b-model-row__copy-action" type="button" data-model-copy aria-label="复制 ' + escapeHtml(modelLabel) + '">复制</button><button class="b-model-row__visibility" type="button" data-model-visibility-toggle aria-pressed="' + String(visible) + '" aria-label="' + escapeHtml(visibilityLabel) + '" title="' + escapeHtml(visibilityLabel) + '">' + visibilityIcon(visible) + '</button>' + deleteMarkup + '</span></article>';
+      const differenceMarkup = differenceCount
+        ? '<button type="button" class="b-model-row__differences" data-model-differences="' + escapeHtml(model.slug) + '" aria-label="查看 ' + escapeHtml(modelLabel) + ' 的 ' + differenceCount + ' 项差异" title="查看差异" aria-haspopup="dialog" aria-controls="catalog-differences-dialog"><span>查看差异</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h17l-3-3m4 11H4l3 3"/></svg></button>'
+        : '';
+      const sourceMarkup = !differenceCount && source && source !== "上游" && source !== "冲突"
+        ? '<span data-model-source="' + escapeHtml(source) + '">' + escapeHtml(source) + '</span>' : '';
+      return '<article class="b-model-row" draggable="false" data-model-slug="' + escapeHtml(model.slug) + '"><button class="b-model-row__drag" type="button" draggable="true" data-model-drag-handle aria-label="拖动 ' + escapeHtml(modelLabel) + ' 调整优先级" title="拖动调整优先级"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="6" r="1.5"/><circle cx="16" cy="6" r="1.5"/><circle cx="8" cy="12" r="1.5"/><circle cx="16" cy="12" r="1.5"/><circle cx="8" cy="18" r="1.5"/><circle cx="16" cy="18" r="1.5"/></svg></button><span class="b-model-row__copy"><span class="b-model-row__identity">' + rootModelStatusMarkup(model) + '<strong>' + escapeHtml(modelLabel) + '</strong>' + modelSlugMarkup(model, modelLabel) + '</span><span class="b-model-row__details' + confirmationClass + '"><span>' + escapeHtml(context) + '</span>' + sourceMarkup + '</span>' + capabilityBadge(model.slug) + '<div class="b-transport-toggle" role="group" aria-label="传输方式：' + escapeHtml(modelLabel) + '"><button class="b-transport-toggle__option" type="button" data-model-transport="auto" aria-pressed="' + String(transport === "auto") + '">自动</button><button class="b-transport-toggle__option" type="button" data-model-transport="http" aria-pressed="' + String(transport === "http") + '">HTTP</button></div></span><span class="b-model-row__actions">' + /* fastMarkup + */ differenceMarkup + '<button class="b-model-row__edit" type="button" data-model-edit aria-label="编辑 ' + escapeHtml(modelLabel) + '">编辑</button><button class="b-model-row__copy-action" type="button" data-model-copy aria-label="复制 ' + escapeHtml(modelLabel) + '">复制</button><button class="b-model-row__visibility" type="button" data-model-visibility-toggle aria-pressed="' + String(visible) + '" aria-label="' + escapeHtml(visibilityLabel) + '" title="' + escapeHtml(visibilityLabel) + '">' + visibilityIcon(visible) + '</button>' + deleteMarkup + '</span></article>';
     }).join("");
   }
   function catalogRows() {
@@ -1462,7 +1464,6 @@
     displayName: "displayName",
     description: "description",
     visibility: "visibility",
-    "max-context-window": "maxContextWindow",
     "context-window": "contextWindow",
     "reasoning-effort": "defaultReasoningLevel",
     "model-effort": "supportedReasoningLevels",
@@ -1529,48 +1530,30 @@
       && ["Codex 默认", "用户"].includes(editorOriginal.fieldSources?.autoCompactTokenLimit));
   }
 
-  function syncEditorContextFields({ syncCurrentToMaximum = false } = {}) {
-    const maxField = modelEditorElement('[data-model-field="max-context-window"]');
-    const range = modelEditorElement('[data-model-field="context-window"]');
-    const output = modelEditorElement("[data-model-context-value]");
+  function editorContext() {
+    const value = Number(modelEditorElement('[data-model-field="context-window"]')?.value);
+    const edited = editorTouchedFields.has("contextWindow");
+    const current = edited ? (Number.isSafeInteger(value) && value >= MODEL_CONTEXT_MIN ? value : null) : editorDraft.contextWindow ?? null;
+    const maximum = edited ? current : editorDraft.maxContextWindow ?? null;
+    const repaired = !edited && Number.isSafeInteger(current) && Number.isSafeInteger(maximum)
+      && maximum >= MODEL_CONTEXT_MIN && current > maximum;
+    const context = repaired ? maximum : current;
+    const compact = keepsEditorCompactLimit() ? editorOriginal.autoCompactTokenLimit ?? null
+      : edited || repaired ? (context === null ? null : Math.floor(context * 0.9))
+      : editorDraft.autoCompactTokenLimit ?? null;
+    return { contextWindow: context, maxContextWindow: maximum, autoCompactTokenLimit: compact };
+  }
+
+  function renderEditorContextHint() {
     const hint = modelEditorElement("[data-model-compact-hint]");
-    const maximum = Number(maxField?.value);
-    const validMaximum = Number.isFinite(maximum) && maximum >= MODEL_CONTEXT_MIN;
-    if (range) {
-      range.min = String(MODEL_CONTEXT_MIN);
-      range.max = validMaximum ? String(maximum) : String(MODEL_CONTEXT_MIN);
-      range.disabled = !validMaximum;
-      range.style?.setProperty?.("--range-progress", "0%");
-    }
-    if (!validMaximum) {
-      if (range) range.value = "125000";
-      if (output) output.textContent = "待确认";
-      if (hint) hint.textContent = "设置最大上下文后，将显示自动压缩位置。";
-      return;
-    }
-    const requested = syncCurrentToMaximum
-      ? maximum
-      : editorTouchedFields.has("contextWindow")
-      ? Number(range?.value || maximum)
-      : Number(editorDraft?.contextWindow || maximum);
-    const current = Math.min(maximum, Math.max(MODEL_CONTEXT_MIN, Number.isFinite(requested) ? requested : maximum));
-    if (range) range.value = String(current);
-    if (output) output.textContent = Number(current).toLocaleString("zh-CN") + " tokens";
-    if (range) {
-      const progress = maximum === MODEL_CONTEXT_MIN
-        ? 1
-        : (current - MODEL_CONTEXT_MIN) / (maximum - MODEL_CONTEXT_MIN);
-      range.style?.setProperty?.("--range-progress", `${Math.max(0, Math.min(1, progress)) * 100}%`);
-    }
-    const keepLimit = keepsEditorCompactLimit();
-    const compactLimit = keepLimit ? editorOriginal.autoCompactTokenLimit : Math.floor(current * 0.9);
-    if (hint) hint.textContent = compactLimit == null ? "自动压缩阈值未声明，使用 Codex 默认行为。" : `当前设置：上下文上限 ${numberFormatter.format(current)} tokens；约 ${numberFormatter.format(compactLimit)} tokens 时开始自动压缩较早内容。`;
-    const contextChanged = editorDraft && (editorDraft.contextWindow !== current || editorDraft.maxContextWindow !== maximum);
-    const compactLimitExceeded = editorDraft && Number(editorDraft.autoCompactTokenLimit) > compactLimit;
-    if (editorDraft && (editorMode !== "edit" || editorTouchedFields.has("contextWindow") || editorTouchedFields.has("maxContextWindow") || contextChanged || compactLimitExceeded)) {
-      editorDraft.maxContextWindow = maximum;
-      editorDraft.contextWindow = current;
-      if (!keepLimit) editorDraft.autoCompactTokenLimit = compactLimit;
+    if (!hint) return;
+    const { contextWindow, autoCompactTokenLimit } = editorContext();
+    if (contextWindow === null) {
+      hint.textContent = "请输入不小于 125,000 的整数。";
+    } else {
+      const threshold = autoCompactTokenLimit == null ? Math.floor(contextWindow * 0.9)
+        : Math.min(autoCompactTokenLimit, Math.floor(contextWindow * 0.9));
+      hint.textContent = "较早的对话内容约在 " + numberFormatter.format(threshold) + " tokens 时开始自动压缩。";
     }
   }
 
@@ -1611,7 +1594,9 @@
     setEditorField("slug", editorDraft.slug);
     setEditorField("displayName", editorDraft.displayName || editorDraft.slug);
     setEditorField("description", editorDraft.description || "");
-    setEditorField("max-context-window", editorDraft.maxContextWindow);
+    const current = editorDraft.contextWindow;
+    const maximum = editorDraft.maxContextWindow;
+    setEditorField("context-window", current != null && maximum >= MODEL_CONTEXT_MIN ? Math.min(current, maximum) : current);
     setEditorField("transport", policyModels()[editorDraft.slug] || "auto");
     renderEditorEffortOptions();
     syncEditorReasoningOptions();
@@ -1624,14 +1609,14 @@
         ? editorDraft.defaultReasoningLevel
         : reasoning.value;
     }
-    ["slug", "displayName", "description", "contextWindow", "maxContextWindow", "supportedReasoningLevels", "defaultReasoningLevel"].forEach((field) => {
+    ["slug", "displayName", "description", "contextWindow", "supportedReasoningLevels", "defaultReasoningLevel"].forEach((field) => {
       const source = modelEditorElement('[data-model-source-for="' + field + '"]');
       if (!source) return;
       const value = editorDraft.fieldSources?.[field] || "模板";
       source.textContent = "来源：" + value;
       source.dataset.source = value;
     });
-    syncEditorContextFields();
+    renderEditorContextHint();
   }
 
   function openModelDialog(dialog) {
@@ -1768,10 +1753,6 @@
   function readModelEditor() {
     const read = (name) => modelEditorElement('[data-model-field="' + name + '"]');
     const slug = String(read("slug")?.value || "").trim();
-    const maxValue = Number(read("max-context-window")?.value);
-    const currentValue = Number(read("context-window")?.value);
-    const max = Number.isFinite(maxValue) && maxValue > 0 ? maxValue : null;
-    const current = max && Number.isFinite(currentValue) && currentValue > 0 ? currentValue : null;
     const selectedEfforts = Array.from(modelEditorElement("[data-model-efforts]")?.querySelectorAll?.("[data-model-effort]") || [])
       .filter((option) => option.checked)
       .map((option) => option.dataset.modelEffort)
@@ -1784,22 +1765,13 @@
     const supportedReasoningLevels = existingLevels.length === pickedEfforts.length && existingLevels.every(l => pickedEfforts.includes(l.effort)) ? existingLevels : pickedEfforts
       .map((effort) => ({ effort, description: (editorDraft.supportedReasoningLevels || []).find((level) => level.effort === effort)?.description || "" }));
     const effort = String(read("reasoning-effort")?.value || "");
-    const contextTouched = editorMode !== "edit"
-      || editorTouchedFields.has("contextWindow")
-      || editorTouchedFields.has("maxContextWindow")
-      || editorDraft.contextWindow !== editorOriginal?.contextWindow
-      || editorDraft.maxContextWindow !== editorOriginal?.maxContextWindow;
     const result = {
       ...editorDraft,
       slug,
       displayName: String(read("displayName")?.value || "").trim(),
       description: String(read("description")?.value || "").trim() || (editorMode === "edit" ? "" : `Codex 模型 ${slug}`),
       visibility: editorMode === "edit" ? editorOriginal?.visibility || "list" : "list",
-      maxContextWindow: max,
-      contextWindow: current,
-      autoCompactTokenLimit: keepsEditorCompactLimit() ? editorOriginal.autoCompactTokenLimit ?? null : contextTouched
-        ? current ? Math.floor(current * 0.9) : null
-        : editorOriginal?.autoCompactTokenLimit ?? editorDraft.autoCompactTokenLimit ?? null,
+      ...editorContext(),
       defaultReasoningLevel: effort || null,
       supportedReasoningLevels,
     };
@@ -1810,6 +1782,7 @@
       const currentValue = result[field] ?? null;
       const originalValue = editorOriginal?.[field] ?? (arrayFields.has(field) ? [] : null);
       const changed = editorTouchedFields.has(field)
+        || (field === "maxContextWindow" && editorTouchedFields.has("contextWindow"))
         || (editorOriginal && JSON.stringify(currentValue) !== JSON.stringify(originalValue));
       result.fieldSources[field] = changed
         ? "用户"
@@ -1830,8 +1803,9 @@
         .some((field) => editorTouchedFields.has(field));
       return changedAdvancedField ? "该旧目录尚未声明完整能力；请先补充上下文窗口后再修改能力字段。" : "";
     }
-    if (!Number.isFinite(model.maxContextWindow) || model.maxContextWindow < MODEL_CONTEXT_MIN) return "请填写至少 125000 的最大上下文窗口。";
-    if (!Number.isFinite(model.contextWindow) || model.contextWindow < MODEL_CONTEXT_MIN || model.contextWindow > model.maxContextWindow) return "当前上下文必须处于 125000 至最大上下文之间。";
+    if (!Number.isSafeInteger(model.contextWindow) || model.contextWindow < MODEL_CONTEXT_MIN
+      || !Number.isSafeInteger(model.maxContextWindow) || model.contextWindow > model.maxContextWindow)
+      return "请输入不小于 125,000 的上下文窗口整数。";
     if (!model.supportedReasoningLevels?.length) return "请填写至少一个 reasoning effort（不支持推理时填写 none）。";
     if (model.defaultReasoningLevel && !model.supportedReasoningLevels.some((level) => level.effort === model.defaultReasoningLevel)) return "默认 reasoning effort 必须来自支持列表。";
     if (model.defaultServiceTier && !model.serviceTiers?.some((tier) => tier.id === model.defaultServiceTier)) return "默认服务层必须来自服务层列表。";
@@ -4047,12 +4021,11 @@
       }
       const contextPreset = event.target.closest?.("[data-model-context-preset]");
       if (contextPreset) {
-        const maximum = Number(contextPreset.dataset.modelContextPreset);
-        const maxField = modelEditorElement('[data-model-field="max-context-window"]');
-        if (!maxField || !Number.isFinite(maximum)) return;
-        maxField.value = String(maximum);
-        markEditorFieldTouched(maxField);
-        syncEditorContextFields({ syncCurrentToMaximum: true });
+        const field = modelEditorElement('[data-model-field="context-window"]');
+        if (!field) return;
+        field.value = contextPreset.dataset.modelContextPreset;
+        markEditorFieldTouched(field);
+        renderEditorContextHint();
         return;
       }
       const editorAction = event.target.closest?.("[data-model-editor-action]");
@@ -4203,9 +4176,7 @@
         discoveryQuery = event.target.value.trim().toLowerCase();
         renderDiscoveredModels();
       }
-      if (event.target.matches?.('[data-model-field="max-context-window"], [data-model-field="context-window"]')) {
-        syncEditorContextFields({ syncCurrentToMaximum: event.target.matches?.('[data-model-field="max-context-window"]') });
-      }
+      if (event.target.matches?.('[data-model-field="context-window"]')) renderEditorContextHint();
     });
     document.addEventListener("pointerdown", (event) => {
       if (event.button !== 0) return;

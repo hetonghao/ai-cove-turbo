@@ -81,6 +81,70 @@ fn choose(field: &str, choice: DifferenceChoice) -> DifferenceDecision {
 }
 
 #[test]
+fn context_review_keeps_or_replaces_both_values_as_one_choice() -> Result<(), Box<dyn Error>> {
+    let f = Fixture::new()?;
+    let mut document: Value = serde_json::from_slice(&fs::read(&f.fixed)?)?;
+    document["models"][0]["context_window"] = json!(1_000_000);
+    document["models"][0]["max_context_window"] = json!(1_000_000);
+    let before = serde_json::to_vec(&document)?;
+    fs::write(&f.fixed, &before)?;
+    let mut record = read_record(&f.recovery)?.ok_or("missing record")?;
+    let official = record.root_fields.get_mut("alpha").ok_or("missing model")?;
+    official.insert("context_window".into(), json!(272_000));
+    official.insert("max_context_window".into(), json!(872_000));
+    write_record(&f.recovery, &record)?;
+
+    let read = || catalog_differences(&f.home, &f.config, &f.recovery);
+    let save = |review: &CatalogDifferences, choices: &[DifferenceDecision]| {
+        resolve_catalog_differences(&f.home, &f.config, &f.recovery, &review.revision, choices)
+    };
+    let review = read()?;
+    let rows = &review.models["alpha"];
+    assert_eq!(
+        rows.iter()
+            .filter(|row| matches!(
+                row.field.as_deref(),
+                Some("context_window" | "max_context_window")
+            ))
+            .count(),
+        1
+    );
+    let context = rows
+        .iter()
+        .find(|row| row.field.as_deref() == Some("context_window"))
+        .ok_or("missing context")?;
+    assert_eq!(
+        context.codex,
+        Some(json!({"context_window": 272_000, "max_context_window": 872_000}))
+    );
+    assert!(matches!(
+        save(
+            &review,
+            &[choose("max_context_window", DifferenceChoice::Codex)]
+        ),
+        Err(CatalogError::ContentChanged)
+    ));
+    save(
+        &review,
+        &[choose("context_window", DifferenceChoice::Local)],
+    )?;
+    assert_eq!(fs::read(&f.fixed)?, before);
+
+    save(
+        &read()?,
+        &[
+            choose("context_window", DifferenceChoice::Codex),
+            choose("display_name", DifferenceChoice::Codex),
+        ],
+    )?;
+    let saved: Value = serde_json::from_slice(&fs::read(&f.fixed)?)?;
+    assert_eq!(saved["models"][0]["context_window"], 272_000);
+    assert_eq!(saved["models"][0]["max_context_window"], 872_000);
+    assert_eq!(saved["models"][0]["display_name"], "Codex name");
+    Ok(())
+}
+
+#[test]
 fn retaining_then_adopting_one_field_preserves_other_settings_and_rejects_an_old_review()
 -> Result<(), Box<dyn Error>> {
     let f = Fixture::new()?;
@@ -472,9 +536,9 @@ fn live_sync_applies_automatic_defaults_even_with_unchanged_reference_and_requir
             .iter()
             .map(|d| d.field.as_deref())
             .collect::<Vec<_>>(),
-        [Some("context_window"), Some("max_context_window")]
+        [Some("context_window")]
     );
-    assert_eq!(updated.difference_counts["alpha"], 2);
+    assert_eq!(updated.difference_counts["alpha"], 1);
     let metadata = read_metadata(&f.home);
     let repeated = sync()?;
     assert!(!repeated.restart_required && repeated.loaded);

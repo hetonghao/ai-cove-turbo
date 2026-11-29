@@ -5,7 +5,6 @@
     description: "模型描述",
     visibility: "在 Codex 中显示",
     context_window: "上下文窗口",
-    max_context_window: "最大上下文",
     supported_reasoning_levels: "可选推理强度",
   };
   const fieldOrder = new Map(Object.keys(names).map((key, index) => [key, index]));
@@ -23,6 +22,11 @@
       return value.map((level) => typeof level === "string" ? level : level?.effort).filter(Boolean).join("、") || "无";
     if (field === "visibility" && typeof value === "string")
       return { list: "显示", hide: "隐藏", none: "隐藏" }[value] || value;
+    if (field === "context_window" && typeof value === "object") {
+      const current = valueText(value.context_window);
+      const maximum = value.max_context_window;
+      return maximum == null || maximum === value.context_window ? current : current + "（上限 " + valueText(maximum) + "）";
+    }
     if (typeof value === "string") return value || "空字符串";
     if (typeof value === "boolean") return value ? "是（true）" : "否（false）";
     if (typeof value === "number")
@@ -153,13 +157,13 @@
         title.append(node("strong", slug), node("span", fields.length + " 项"));
         group.append(title);
         const populate = () => {
-          if (group.open && group.children.length === 1)
-            group.append(...fields.map((d) => fieldRow(slug, d)));
+          if (!group.isConnected || !group.open || group.children.length !== 1) return;
+          group.append(...fields.map((d) => fieldRow(slug, d)));
         };
+        list.append(group);
         group.open = i === 0;
         populate();
         group.addEventListener("toggle", populate);
-        list.append(group);
       }
     }
     async function load(wanted) {

@@ -55,6 +55,8 @@ impl FieldDifference {
     }
 }
 
+const CONTEXT_FIELDS: [&str; 2] = ["context_window", "max_context_window"];
+
 type Fields<'a> = BTreeMap<&'a str, &'a Value>;
 #[derive(Default)]
 struct Pair<'a> {
@@ -62,10 +64,33 @@ struct Pair<'a> {
     codex: Option<Fields<'a>>,
 }
 impl<'a> Pair<'a> {
+    fn context(local: &Fields<'_>, preferred: &Fields<'_>) -> Value {
+        Value::Object(
+            CONTEXT_FIELDS
+                .into_iter()
+                .filter_map(|key| {
+                    preferred
+                        .get(key)
+                        .or_else(|| local.get(key))
+                        .map(|&value| (key.to_owned(), value.clone()))
+                })
+                .collect(),
+        )
+    }
+
     fn differing_keys(&self, slug: &str) -> Vec<Option<&'a str>> {
         let (Some(local), Some(codex)) = (&self.local, &self.codex) else {
             return vec![None];
         };
+        let context = Self::context(local, codex);
+        let changed_context = context["max_context_window"]
+            .as_u64()
+            .is_some_and(|maximum| {
+                context["context_window"]
+                    .as_u64()
+                    .is_some_and(|current| (125_000..=maximum).contains(&current))
+            })
+            && context != Self::context(local, local);
         local
             .keys()
             .chain(codex.keys())
@@ -73,6 +98,9 @@ impl<'a> Pair<'a> {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .filter(|key| {
+                if CONTEXT_FIELDS.contains(key) {
+                    return *key == "context_window" && changed_context;
+                }
                 let (a, b) = (local.get(key).copied(), codex.get(key).copied());
                 super::defaults::rule(slug, key, a, b) == super::defaults::Rule::Ask && a != b
             })
@@ -181,10 +209,20 @@ impl CatalogSnapshot {
         for (slug, pair) in pairs(&self.document, &self.record) {
             let mut diffs = Vec::new();
             for field in pair.differing_keys(slug) {
+                let (local, codex) = match (field, &pair.local, &pair.codex) {
+                    (Some("context_window"), Some(local), Some(codex)) => (
+                        Some(Pair::context(local, local)),
+                        Some(Pair::context(local, codex)),
+                    ),
+                    _ => (
+                        Pair::value(pair.local.as_ref(), field),
+                        Pair::value(pair.codex.as_ref(), field),
+                    ),
+                };
                 let mut d = FieldDifference {
                     field: field.map(str::to_owned),
-                    local: Pair::value(pair.local.as_ref(), field),
-                    codex: Pair::value(pair.codex.as_ref(), field),
+                    local,
+                    codex,
                     kept: false,
                 };
                 if let Some(ack) = self
@@ -288,8 +326,24 @@ pub(crate) fn prepare_catalog_differences(
             }
             changed.insert(slug.to_owned());
         }
-        if let Some(key) = &d.field {
+        let fields = d.field.as_deref();
+        let keys = if fields == Some("context_window") {
+            &CONTEXT_FIELDS[..]
+        } else {
+            fields.as_slice()
+        };
+        for &key in keys {
             let keep = decision.choice == DifferenceChoice::Local;
+            if !keep
+                && d.field.as_deref() == Some("context_window")
+                && !snapshot
+                    .record
+                    .root_fields
+                    .get(slug)
+                    .is_some_and(|values| values.contains_key(key))
+            {
+                continue;
+            }
             super::set_root_field_source(
                 &mut snapshot.metadata,
                 slug,
@@ -417,6 +471,11 @@ fn adopt_default(
                 && let Some(local) = model.get_mut(field).filter(|v| v.is_array())
             {
                 super::defaults::sync_efforts(local, v, true);
+            } else if field == "context_window" {
+                let context = value
+                    .and_then(Value::as_object)
+                    .ok_or(CatalogError::ContentChanged)?;
+                model.extend(context.clone());
             } else if let Some(v) = value {
                 model.insert(field.clone(), v.clone());
             } else {
@@ -486,7 +545,7 @@ fn validate_choices(
     {
         match d.field.as_deref() {
             None => whole = true,
-            Some("context_window" | "max_context_window") => context = true,
+            Some("context_window") => context = true,
             Some("supported_reasoning_levels") => reasoning = true,
             _ => {}
         }
