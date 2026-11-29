@@ -44,16 +44,8 @@ pub(super) fn rule(slug: &str, key: &str, local: Option<&Value>, codex: Option<&
     }
     if let Some(value) = local.filter(|v| !v.is_null()) {
         match key {
-            // There is one visibility toggle in Turbo; both Codex spellings mean hidden.
-            "visibility"
-                if matches!(value.as_str(), Some("hide" | "none"))
-                    && matches!(codex.and_then(Value::as_str), Some("hide" | "none")) =>
-            {
-                return Rule::Codex;
-            }
-            "display_name" | "visibility" | "context_window" | "max_context_window" => {
-                return Rule::Ask;
-            }
+            "visibility" => return Rule::Local,
+            "display_name" | "context_window" | "max_context_window" => return Rule::Ask,
             "description" if !placeholder(slug, value) => return Rule::Ask,
             "supported_reasoning_levels"
                 if selected_efforts(value) != codex.and_then(selected_efforts) =>

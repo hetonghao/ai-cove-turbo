@@ -2975,7 +2975,7 @@ supports_websockets = false
                 toml_edit::value(fixed.display().to_string())
             ),
         )?;
-        let local = serde_json::json!({"slug":"alpha","priority":2,"display_name":"My alpha","visibility":"list","shell_type":"shell_command","support_verbosity":true,"truncation_policy":{"mode":"tokens","limit":10000}});
+        let local = serde_json::json!({"slug":"alpha","priority":2,"display_name":"My alpha","description":"My description","visibility":"list","shell_type":"shell_command","support_verbosity":true,"truncation_policy":{"mode":"tokens","limit":10000}});
         fs::write(
             &fixed,
             serde_json::to_vec(&serde_json::json!({"models":[local]}))?,
@@ -2983,6 +2983,10 @@ supports_websockets = false
         let mut builtin = local.as_object().ok_or("model")?.clone();
         builtin.remove("slug");
         builtin.insert("display_name".into(), serde_json::json!("Default alpha"));
+        builtin.insert(
+            "description".into(),
+            serde_json::json!("Default description"),
+        );
         builtin.insert("visibility".into(), serde_json::json!("hide"));
         let recovery = paths.catalog_recovery_path();
         fs::write(
@@ -3016,10 +3020,11 @@ supports_websockets = false
         assert!(!kept.restart_required && kept.loaded && kept.request_verified);
         let diff = runtime.catalog_differences().await?;
         let adopted = runtime
-            .resolve_catalog_differences(&diff.revision, &[choose("visibility", "codex")?])
+            .resolve_catalog_differences(&diff.revision, &[choose("description", "codex")?])
             .await?;
         assert!(adopted.restart_required && !adopted.loaded && !adopted.request_verified);
-        assert_eq!(adopted.models[0].visibility, "hide");
+        assert_eq!(adopted.models[0].description, "Default description");
+        assert_eq!(adopted.models[0].visibility, "list");
         assert!(!runtime.paths.model_policy_path().exists());
         assert!(!runtime.paths.model_settings_journal_path().exists());
         Ok(())

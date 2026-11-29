@@ -20,13 +20,14 @@ impl Fixture {
         let recovery = home.join("recovery.json");
         fs::write(&config, "")?;
         write_catalog_pointer(&config, Some(&fixed))?;
-        let local = json!({"models":[{"slug":"alpha","priority":1,"display_name":"Local name","description":"description","visibility":"list","shell_type":"shell_command","support_verbosity":true,"truncation_policy":{"mode":"tokens","limit":10000},"future_key":null}]});
+        let local = json!({"models":[{"slug":"alpha","priority":1,"display_name":"Local name","description":"description","visibility":"hide","shell_type":"shell_command","support_verbosity":true,"truncation_policy":{"mode":"tokens","limit":10000},"future_key":null}]});
         let mut builtin = local["models"][0].clone();
         builtin["priority"] = json!(3);
         builtin["display_name"] = json!("Codex name");
+        builtin["description"] = json!("Codex description");
         builtin.as_object_mut().ok_or("model")?.remove("future_key");
         builtin["supports_search_tool"] = json!(true);
-        builtin["visibility"] = json!("hide");
+        builtin["visibility"] = json!("list");
         let root_fields = root_fields_from_document(&json!({"models":[builtin]}));
         fs::write(&fixed, serde_json::to_vec(&local)?)?;
         fs::write(
@@ -60,12 +61,27 @@ fn review_and_badges_only_count_settings_offered_to_the_user() -> Result<(), Box
     let fields = &review.models["alpha"];
     assert_eq!(
         fields.iter().map(|d| d.field.as_str()).collect::<Vec<_>>(),
-        ["display_name", "visibility"]
+        ["description", "display_name"]
     );
-    assert_eq!(fields[0].local, Some(json!("Local name")));
-    assert_eq!(fields[0].codex, Some(json!("Codex name")));
+    assert_eq!(fields[1].local, Some(json!("Local name")));
+    assert_eq!(fields[1].codex, Some(json!("Codex name")));
     let status = read_catalog(&f.home, &f.config, &f.recovery, false, true, false)?;
     assert_eq!(status.difference_counts["alpha"], fields.len());
+    resolve_catalog_differences(
+        &f.home,
+        &f.config,
+        &f.recovery,
+        &review.revision,
+        &[
+            choose("display_name", DifferenceChoice::Codex),
+            choose("description", DifferenceChoice::Codex),
+        ],
+    )?;
+    let remaining = catalog_differences(&f.home, &f.config, &f.recovery)?;
+    assert!(remaining.models.is_empty());
+    let status = read_catalog(&f.home, &f.config, &f.recovery, false, true, false)?;
+    assert!(status.difference_counts.is_empty());
+    assert_eq!(status.models[0].visibility, "hide");
     Ok(())
 }
 
@@ -196,15 +212,20 @@ fn retaining_then_adopting_one_field_preserves_other_settings_and_rejects_an_old
             .map(|status| status.difference_counts)
     };
     let ack = read()?;
-    assert!(ack.models["alpha"][0].kept);
+    assert!(
+        ack.models["alpha"]
+            .iter()
+            .any(|d| d.field == "display_name" && d.kept)
+    );
     assert_eq!(counts()?["alpha"], 1);
     assert!(matches!(
         apply(&initial, &[choose("display_name", DifferenceChoice::Codex)]),
         Err(CatalogError::ContentChanged)
     ));
-    apply(&ack, &[choose("visibility", DifferenceChoice::Codex)])?;
+    apply(&ack, &[choose("description", DifferenceChoice::Codex)])?;
     let doc: Value = serde_json::from_slice(&fs::read(&f.fixed)?)?;
     assert_eq!(doc["models"][0]["display_name"], "Local name");
+    assert_eq!(doc["models"][0]["description"], "Codex description");
     assert_eq!(doc["models"][0]["priority"], 1);
     assert_eq!(doc["models"][0].get("future_key"), Some(&Value::Null));
     assert_eq!(doc["models"][0]["visibility"], "hide");
@@ -455,14 +476,6 @@ fn review_preserves_unknown_metadata_and_recovery_never_switches_the_active_poin
 fn generated_descriptions_and_noneditable_fields_never_become_decisions() {
     use super::defaults::{Rule, rule};
     let official = json!("official");
-    assert!(
-        rule(
-            "alpha",
-            "visibility",
-            Some(&json!("hide")),
-            Some(&json!("none"))
-        ) == Rule::Codex
-    );
     for generated in [
         "来自当前密钥可用模型列表",
         "Codex model alpha",
@@ -513,6 +526,7 @@ fn live_sync_applies_automatic_defaults_even_with_unchanged_reference_and_requir
     let local_before: Value = serde_json::from_slice(&fs::read(&f.fixed)?)?;
     let mut root = local_before.clone();
     let official = &mut root["models"][0];
+    official["visibility"] = json!("list");
     official["description"] = json!("Official description");
     official["base_instructions"] = json!("official instructions");
     official["future_capability"] = Value::Null;
@@ -562,6 +576,7 @@ fn live_sync_applies_automatic_defaults_even_with_unchanged_reference_and_requir
     let doc: Value = serde_json::from_slice(&bytes)?;
     let m = &doc["models"][0];
     assert_eq!(m["description"], "Official description");
+    assert_eq!(m["visibility"], "hide");
     assert_eq!(m["base_instructions"], "official instructions");
     assert_eq!(m.get("future_capability"), Some(&Value::Null));
     assert_eq!(m["private_only"], json!({"x":42}));
