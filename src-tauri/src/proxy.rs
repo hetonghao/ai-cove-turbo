@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -126,7 +126,7 @@ pub(crate) struct ProxyOptions {
     pub(crate) websocket_enabled: Arc<AtomicBool>,
     pub(crate) ai_cove_private_websocket_zstd: bool,
     pub(crate) metrics: Arc<Metrics>,
-    pub(crate) preferred_ports: Vec<u16>,
+    pub(crate) listen_port: u16,
     pub(crate) max_request_body_bytes: usize,
 }
 
@@ -1147,7 +1147,7 @@ pub(crate) async fn start_proxy_with_policy(
     model_policy_path: Option<std::path::PathBuf>,
     codex_config_path: Option<std::path::PathBuf>,
 ) -> Result<ProxyHandle, ProxyError> {
-    let listener = bind_preferred(&options.preferred_ports).await?;
+    let listener = bind_loopback(options.listen_port).await?;
     let address = listener.local_addr().map_err(ProxyError::Bind)?;
     let endpoint = format!("http://{address}/v1");
     let websocket_connector = HttpsConnectorBuilder::new()
@@ -1272,19 +1272,10 @@ pub(crate) async fn start_proxy_with_policy(
     })
 }
 
-async fn bind_preferred(ports: &[u16]) -> Result<TcpListener, ProxyError> {
-    let mut last_error = None;
-    let candidates = if ports.is_empty() { &[0][..] } else { ports };
-    for port in candidates {
-        let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), *port);
-        match TcpListener::bind(address).await {
-            Ok(listener) => return Ok(listener),
-            Err(error) => last_error = Some(error),
-        }
-    }
-    Err(ProxyError::Bind(last_error.unwrap_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no candidate ports")
-    })))
+async fn bind_loopback(port: u16) -> Result<TcpListener, ProxyError> {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        .await
+        .map_err(ProxyError::Bind)
 }
 
 async fn wait_for_health(address: SocketAddr) -> Result<(), ProxyError> {
@@ -2764,7 +2755,7 @@ data: {"type":"response.completed"}
             websocket_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             ai_cove_private_websocket_zstd: false,
             metrics: Arc::clone(&metrics),
-            preferred_ports: vec![0],
+            listen_port: 0,
             max_request_body_bytes: 1024 * 1024,
         })
         .await?;
@@ -2847,7 +2838,7 @@ data: {"type":"response.completed"}
             websocket_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             ai_cove_private_websocket_zstd: false,
             metrics: Arc::new(Metrics::default()),
-            preferred_ports: vec![0],
+            listen_port: 0,
             max_request_body_bytes: 1024 * 1024,
         })
         .await?;
@@ -2904,7 +2895,7 @@ data: {"type":"response.completed"}
             websocket_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             ai_cove_private_websocket_zstd: false,
             metrics: Arc::new(Metrics::default()),
-            preferred_ports: vec![0],
+            listen_port: 0,
             max_request_body_bytes: 1024 * 1024,
         })
         .await?;
@@ -2958,7 +2949,7 @@ data: {"type":"response.completed"}
             websocket_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             ai_cove_private_websocket_zstd: true,
             metrics: Arc::default(),
-            preferred_ports: vec![0],
+            listen_port: 0,
             max_request_body_bytes: 1024 * 1024,
         })
         .await?;
@@ -3042,7 +3033,7 @@ data: {"type":"response.completed"}
             websocket_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             ai_cove_private_websocket_zstd: false,
             metrics: Arc::clone(&metrics),
-            preferred_ports: vec![0],
+            listen_port: 0,
             max_request_body_bytes: 128 * 1024 * 1024,
         })
         .await?;
@@ -3138,7 +3129,7 @@ data: {"type":"response.completed"}
             websocket_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             ai_cove_private_websocket_zstd: false,
             metrics: Arc::clone(&metrics),
-            preferred_ports: vec![0],
+            listen_port: 0,
             max_request_body_bytes: 1024 * 1024,
         })
         .await?;
@@ -3318,7 +3309,7 @@ data: {"type":"response.completed"}
             websocket_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             ai_cove_private_websocket_zstd: false,
             metrics: Arc::new(Metrics::default()),
-            preferred_ports: vec![0],
+            listen_port: 0,
             max_request_body_bytes: 1024,
         })
         .await?;
@@ -3365,7 +3356,7 @@ data: {"type":"response.completed"}
             websocket_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             ai_cove_private_websocket_zstd: false,
             metrics: Arc::clone(&metrics),
-            preferred_ports: vec![0],
+            listen_port: 0,
             max_request_body_bytes: 4,
         })
         .await?;
@@ -3421,7 +3412,7 @@ data: {"type":"response.completed"}
             websocket_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             ai_cove_private_websocket_zstd: false,
             metrics: Arc::clone(&metrics),
-            preferred_ports: vec![0],
+            listen_port: 0,
             max_request_body_bytes: 1024,
         })
         .await?;
@@ -3488,7 +3479,7 @@ data: {"type":"response.completed"}
             websocket_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             ai_cove_private_websocket_zstd: true,
             metrics: Arc::clone(&metrics),
-            preferred_ports: vec![0],
+            listen_port: 0,
             max_request_body_bytes: 1024,
         })
         .await?;
@@ -3593,7 +3584,7 @@ data: {"type":"response.completed"}
             websocket_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             ai_cove_private_websocket_zstd: true,
             metrics: Arc::clone(&metrics),
-            preferred_ports: vec![0],
+            listen_port: 0,
             max_request_body_bytes: 1024,
         })
         .await?;
@@ -3692,7 +3683,7 @@ data: {"type":"response.completed"}
             websocket_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             ai_cove_private_websocket_zstd: true,
             metrics: Arc::clone(&metrics),
-            preferred_ports: vec![0],
+            listen_port: 0,
             max_request_body_bytes: 1024,
         })
         .await?;
@@ -3747,7 +3738,7 @@ data: {"type":"response.completed"}
             websocket_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             ai_cove_private_websocket_zstd: true,
             metrics: Arc::new(Metrics::default()),
-            preferred_ports: vec![0],
+            listen_port: 0,
             max_request_body_bytes: 1024,
         })
         .await?;
@@ -3802,7 +3793,7 @@ data: {"type":"response.completed"}
             websocket_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             ai_cove_private_websocket_zstd: true,
             metrics: Arc::new(Metrics::default()),
-            preferred_ports: vec![0],
+            listen_port: 0,
             max_request_body_bytes: 1024,
         })
         .await?;
@@ -3865,7 +3856,7 @@ data: {"type":"response.completed"}
             websocket_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             ai_cove_private_websocket_zstd: false,
             metrics: Arc::clone(&metrics),
-            preferred_ports: vec![0],
+            listen_port: 0,
             max_request_body_bytes: 1024,
         })
         .await?;
@@ -3954,7 +3945,7 @@ data: {"type":"response.completed"}
             websocket_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ai_cove_private_websocket_zstd: false,
             metrics: Arc::clone(&metrics),
-            preferred_ports: vec![0],
+            listen_port: 0,
             max_request_body_bytes: 1024 * 1024,
         })
         .await?;
@@ -4035,7 +4026,7 @@ data: {"type":"response.completed"}
                 websocket_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 ai_cove_private_websocket_zstd: true,
                 metrics: Arc::new(Metrics::default()),
-                preferred_ports: vec![0],
+                listen_port: 0,
                 max_request_body_bytes: 1024 * 1024,
             },
             Some(directory.path().join("policy.json")),
@@ -4074,7 +4065,7 @@ data: {"type":"response.completed"}
             websocket_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             ai_cove_private_websocket_zstd: true,
             metrics: Arc::clone(&metrics),
-            preferred_ports: vec![0],
+            listen_port: 0,
             max_request_body_bytes: 1024,
         })
         .await?;
@@ -4114,7 +4105,7 @@ data: {"type":"response.completed"}
             websocket_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             ai_cove_private_websocket_zstd: true,
             metrics: Arc::clone(&metrics),
-            preferred_ports: vec![0],
+            listen_port: 0,
             max_request_body_bytes: 128 * 1024 * 1024,
         })
         .await?;

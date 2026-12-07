@@ -36,14 +36,14 @@ use crate::{
     },
     proxy::{
         CapabilityModelStatus, ConnectionSnapshot, Metrics, ModelPolicyStatus, ModelPolicyUpdate,
-        ProxyHandle, ProxyOptions, effective_auth_headers, persist_api_key as persist_auth_key,
-        set_auth_override, start_proxy_with_policy,
+        ProxyError, ProxyHandle, ProxyOptions, effective_auth_headers,
+        persist_api_key as persist_auth_key, set_auth_override, start_proxy_with_policy,
         traffic::{RequestEvent, TrafficWindow},
     },
     session_names::{SessionNameCache, SessionNameSnapshot, SessionNameTask},
 };
 
-const DEFAULT_PORT: u16 = 44_175;
+const DESKTOP_PROXY_PORT: u16 = 44_175;
 const TRAFFIC_SAVE_INTERVAL: Duration = Duration::from_secs(30);
 const TRAFFIC_COMPACT_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const CATALOG_SYNC_MIN_INTERVAL_MS: u64 = 5_000;
@@ -122,7 +122,6 @@ struct Preferences {
     autostart_initialized: bool,
     dock_visible: bool,
     dock_initialized: bool,
-    last_port: Option<u16>,
     confirmed_non_ai_cove_upstream: Option<String>,
     upstream_override: Option<String>,
 }
@@ -170,7 +169,6 @@ impl Default for Preferences {
             autostart_initialized: false,
             dock_visible: true,
             dock_initialized: false,
-            last_port: None,
             confirmed_non_ai_cove_upstream: None,
             upstream_override: None,
         }
@@ -330,6 +328,7 @@ impl AppStatus {
 #[derive(Debug)]
 pub(crate) struct AppRuntime {
     paths: RuntimePaths,
+    listen_port: u16,
     preferences: Mutex<Preferences>,
     status: RwLock<AppStatus>,
     catalog: Mutex<CatalogStatus>,
@@ -363,6 +362,11 @@ struct TrafficPersistence {
 
 impl AppRuntime {
     pub(crate) fn new(paths: RuntimePaths) -> Arc<Self> {
+        let listen_port = if cfg!(test) { 0 } else { DESKTOP_PROXY_PORT };
+        Self::with_listen_port(paths, listen_port)
+    }
+
+    fn with_listen_port(paths: RuntimePaths, listen_port: u16) -> Arc<Self> {
         let preferences = load_preferences(&paths.preferences_path());
         let mut status = AppStatus::starting(&preferences);
         let session_names = SessionNameCache::new(codex_database_path(&paths.config_path));
@@ -371,6 +375,7 @@ impl AppRuntime {
         let metrics = Arc::new(Metrics::load_traffic(&paths.traffic_path()));
         let runtime = Arc::new(Self {
             paths,
+            listen_port,
             compression_enabled: Arc::new(AtomicBool::new(preferences.compression_enabled)),
             websocket_enabled: Arc::new(AtomicBool::new(preferences.websocket_enabled)),
             preferences: Mutex::new(preferences),
@@ -497,7 +502,6 @@ impl AppRuntime {
         let endpoint = proxy.endpoint().to_owned();
         let websocket_enabled = self.websocket_enabled.load(Ordering::Relaxed);
 
-        self.remember_port(&endpoint);
         *lock_mutex(&self.managed) = Some(managed);
         self.watch_transport_changes(&proxy);
         *self.proxy.lock().await = Some(proxy);
@@ -1656,14 +1660,22 @@ impl AppRuntime {
                 websocket_enabled: Arc::clone(&self.websocket_enabled),
                 ai_cove_private_websocket_zstd: ai_cove,
                 metrics: Arc::clone(&self.metrics),
-                preferred_ports: self.preferred_ports(),
+                listen_port: self.listen_port,
                 max_request_body_bytes: 128 * 1024 * 1024,
             },
             Some(self.paths.model_policy_path()),
             Some(self.paths.config_path.clone()),
         )
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| match error {
+            ProxyError::Bind(error) if error.kind() == io::ErrorKind::AddrInUse => {
+                format!(
+                    "Turbo 本地端口 {} 已被占用，请释放端口后重试",
+                    self.listen_port
+                )
+            }
+            error => error.to_string(),
+        })?;
         proxy
             .images
             .configure(lock_mutex(&self.preferences).image_compression);
@@ -1761,7 +1773,6 @@ impl AppRuntime {
         };
         let endpoint = proxy.endpoint().to_owned();
         let endpoint_changed = previous_endpoint != "—" && previous_endpoint != endpoint;
-        self.remember_port(&endpoint);
         *lock_mutex(&self.managed) = Some(managed);
         self.watch_transport_changes(&proxy);
         *self.proxy.lock().await = Some(proxy);
@@ -2030,32 +2041,6 @@ impl AppRuntime {
             status.restart_required = false;
             status.ai_cove_upstream_fix_available = false;
         });
-    }
-
-    fn preferred_ports(&self) -> Vec<u16> {
-        let mut ports = Vec::with_capacity(3);
-        let last_port = lock_mutex(&self.preferences).last_port;
-        if let Some(port) = last_port {
-            ports.push(port);
-        }
-        if !ports.contains(&DEFAULT_PORT) {
-            ports.push(DEFAULT_PORT);
-        }
-        ports.push(0);
-        ports
-    }
-
-    fn remember_port(&self, endpoint: &str) {
-        let port = Url::parse(endpoint).ok().and_then(|url| url.port());
-        let Some(port) = port else {
-            return;
-        };
-        let preferences = {
-            let mut preferences = lock_mutex(&self.preferences);
-            preferences.last_port = Some(port);
-            preferences.clone()
-        };
-        let _ = save_preferences(&self.paths.preferences_path(), &preferences);
     }
 
     fn non_ai_cove_confirmed(&self, upstream: &str) -> bool {
@@ -2553,7 +2538,7 @@ mod tests {
                 websocket_enabled: Arc::new(AtomicBool::new(true)),
                 ai_cove_private_websocket_zstd: true,
                 metrics: Arc::clone(&runtime.metrics),
-                preferred_ports: vec![0],
+                listen_port: 0,
                 max_request_body_bytes: 1024,
             },
             Some(root.path().join("policy.json")),
@@ -2622,6 +2607,49 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(read_lock(&runtime.status).config_state, "blocked");
+        runtime.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn occupied_proxy_port_blocks_takeover_until_the_same_port_is_free()
+    -> Result<(), Box<dyn Error>> {
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = occupied.local_addr()?;
+        let root = tempdir()?;
+        let config_path = root.path().join("config.toml");
+        let data_dir = root.path().join("data");
+        let original = r#"model_provider = "custom"
+
+[model_providers.custom]
+base_url = "https://api.ai-cove.com/v1"
+"#;
+        fs::write(&config_path, original)?;
+        fs::create_dir_all(&data_dir)?;
+        fs::write(data_dir.join("preferences.json"), br#"{"lastPort":0}"#)?;
+        let runtime = AppRuntime::with_listen_port(
+            RuntimePaths {
+                config_path: config_path.clone(),
+                data_dir,
+            },
+            address.port(),
+        );
+
+        let failure = runtime.retry_takeover().await.expect_err("端口已被占用");
+        assert!(failure.contains(&format!("端口 {} 已被占用", address.port())));
+        assert_eq!(read_lock(&runtime.status).config_state, "blocked");
+        assert_eq!(fs::read_to_string(&config_path)?, original);
+
+        drop(occupied);
+        runtime.retry_takeover().await?;
+        let status = runtime.status().await;
+        let endpoint = format!("http://{address}/v1");
+        assert!(status.service_healthy);
+        assert_eq!(status.endpoint, endpoint);
+        assert!(fs::read_to_string(&config_path)?.contains(&endpoint));
+        reqwest::get(format!("http://{address}/healthz"))
+            .await?
+            .error_for_status()?;
         runtime.shutdown().await?;
         Ok(())
     }
@@ -2785,10 +2813,15 @@ base_url = "https://api.ai-cove.com/v1"
 supports_websockets = false
 "#,
         )?;
-        let runtime = AppRuntime::new(RuntimePaths {
+        let port = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await?
+            .local_addr()?
+            .port();
+        let paths = RuntimePaths {
             config_path: config_path.clone(),
             data_dir: data_dir.clone(),
-        });
+        };
+        let runtime = AppRuntime::with_listen_port(paths.clone(), port);
 
         runtime.initialize().await;
         let before = runtime.status().await;
@@ -2819,13 +2852,11 @@ supports_websockets = false
         assert!(restored.contains("https://api.ai-cove.com/v1"));
         assert!(!restored.contains("https://gateway.example/v1"));
 
-        let restarted = AppRuntime::new(RuntimePaths {
-            config_path: config_path.clone(),
-            data_dir,
-        });
+        let restarted = AppRuntime::with_listen_port(paths, port);
         restarted.initialize().await;
         let persisted = restarted.status().await;
         assert!(persisted.service_healthy);
+        assert_eq!(persisted.endpoint, before.endpoint);
         assert_eq!(persisted.upstream, "https://gateway.example/v1");
         assert_eq!(persisted.original_upstream, "https://api.ai-cove.com/v1");
         assert!(!fs::read_to_string(&config_path)?.contains("https://gateway.example/v1"));

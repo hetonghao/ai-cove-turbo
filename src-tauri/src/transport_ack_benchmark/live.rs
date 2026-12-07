@@ -260,7 +260,7 @@ async fn live_transport_ack_benchmark() -> AckResult<()> {
         websocket_enabled: Arc::new(AtomicBool::new(false)),
         ai_cove_private_websocket_zstd: false,
         metrics: Arc::clone(&http_metrics),
-        preferred_ports: vec![0],
+        listen_port: 0,
         max_request_body_bytes: 1 << 20,
     })
     .await

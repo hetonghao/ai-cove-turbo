@@ -67,7 +67,7 @@ pub(super) async fn start_standard_proxy(
             websocket_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             ai_cove_private_websocket_zstd: true,
             metrics: Arc::clone(&metrics),
-            preferred_ports: vec![0],
+            listen_port: 0,
             max_request_body_bytes: 1024 * 1024,
         },
         Some(fixture.directory.path().join("policy.json")),

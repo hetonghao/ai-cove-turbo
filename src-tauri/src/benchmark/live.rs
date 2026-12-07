@@ -118,7 +118,7 @@ impl LiveContext<'_> {
                 websocket_enabled: Arc::new(AtomicBool::new(websocket_enabled)),
                 ai_cove_private_websocket_zstd: websocket_enabled,
                 metrics: Arc::clone(&metrics),
-                preferred_ports: vec![0],
+                listen_port: 0,
                 max_request_body_bytes: 128 * 1024 * 1024,
             })
             .await

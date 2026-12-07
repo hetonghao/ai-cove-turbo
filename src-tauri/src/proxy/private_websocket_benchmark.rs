@@ -35,7 +35,7 @@ struct StateData {
 }
 
 pub(crate) async fn start(upstream: Url, metrics: Arc<Metrics>) -> Result<ProxyHandle, ProxyError> {
-    let listener = super::bind_preferred(&[0]).await?;
+    let listener = super::bind_loopback(0).await?;
     let address = listener.local_addr().map_err(ProxyError::Bind)?;
     let endpoint = format!("http://{address}/v1");
     let tls_config = private_tls_config()?;

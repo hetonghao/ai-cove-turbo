@@ -193,7 +193,7 @@ async fn production_ack_tls_session_reuse_has_cold_and_warm_samples() -> Result<
         websocket_enabled: Arc::new(AtomicBool::new(true)),
         ai_cove_private_websocket_zstd: true,
         metrics: Arc::clone(&metrics),
-        preferred_ports: vec![0],
+        listen_port: 0,
         max_request_body_bytes: 1 << 20,
     })
     .await
