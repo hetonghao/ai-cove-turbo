@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "AI Cove Turbo",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "identifier": "com.aicove.turbo",
   "build": {
     "frontendDist": "../src"
@@ -11,6 +11,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "AI Cove Turbo",
         "decorations": true,
         "titleBarStyle": "Overlay",

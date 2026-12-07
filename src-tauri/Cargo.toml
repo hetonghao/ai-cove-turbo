@@ -1,10 +1,10 @@
 [package]
 name = "ai-cove-turbo"
-version = "2.2.0"
+version = "2.2.1"
 description = "AI Cove Turbo desktop shell"
 authors = ["AI Cove"]
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/hetonghao/ai-cove-turbo"
 publish = false
@@ -42,6 +42,9 @@ tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
 toml_edit = "0.22"
 url = "2"
 zstd = "0.13"
+
+[target.'cfg(windows)'.dependencies]
+tauri-plugin-single-instance = "~2.4.5"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

@@ -9,6 +9,8 @@ mod catalog_discovery;
 mod codex_desktop_windows;
 mod codex_thread_title;
 pub(crate) mod config;
+#[cfg(target_os = "macos")]
+mod desktop_instance;
 mod image_processing;
 pub(crate) mod proxy;
 pub(crate) mod runtime;
@@ -52,7 +54,7 @@ mod updater_tests {
 use std::{
     process::Command,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -63,7 +65,7 @@ use runtime::{AppRuntime, AppStatus, RuntimePaths};
 #[cfg(target_os = "macos")]
 use tauri::menu::{IconMenuItem, NativeIcon};
 use tauri::{
-    AppHandle, Emitter, Manager, RunEvent, State, WindowEvent,
+    AppHandle, Emitter, Manager, RunEvent, State, WebviewWindowBuilder, WindowEvent,
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
 };
@@ -102,7 +104,20 @@ pub fn run() -> tauri::Result<()> {
         .map_or_else(tauri_plugin_updater::Builder::new, |public_key| {
             tauri_plugin_updater::Builder::new().pubkey(public_key)
         });
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "windows")]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _| {
+        if !args.iter().any(|arg| arg == "--background") {
+            show_main_window(app);
+        }
+    }));
+    #[cfg(target_os = "macos")]
+    let builder = builder.on_web_content_process_terminate(|webview| {
+        if let Some(window) = webview.app_handle().get_webview_window(webview.label()) {
+            let _close_result = window.destroy();
+        }
+    });
+    let app = builder
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             Some(vec!["--background"]),
@@ -149,6 +164,14 @@ pub fn run() -> tauri::Result<()> {
         .setup(|app| {
             let home = app.path().home_dir()?;
             let data_dir = app.path().app_data_dir()?;
+            #[cfg(target_os = "macos")]
+            {
+                let Some(instance) = desktop_instance::DesktopInstance::try_acquire(&data_dir)?
+                else {
+                    std::process::exit(0);
+                };
+                app.manage(instance);
+            }
             let runtime = AppRuntime::new(RuntimePaths {
                 config_path: home.join(".codex").join("config.toml"),
                 data_dir: data_dir.clone(),
@@ -175,10 +198,6 @@ pub fn run() -> tauri::Result<()> {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
-            }
             if matches!(event, WindowEvent::Focused(true)) {
                 let runtime = Arc::clone(window.state::<Arc<AppRuntime>>().inner());
                 tauri::async_runtime::spawn(async move {
@@ -192,6 +211,10 @@ pub fn run() -> tauri::Result<()> {
     app.run(|app_handle, event| match event {
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => show_main_window(app_handle),
+        // Tauri requests exit when the last window is destroyed. Keep the tray and proxy alive.
+        RunEvent::ExitRequested {
+            code: None, api, ..
+        } => api.prevent_exit(),
         RunEvent::ExitRequested { api, .. } => {
             let runtime = Arc::clone(app_handle.state::<Arc<AppRuntime>>().inner());
             if tauri::async_runtime::block_on(runtime.shutdown()).is_err() {
@@ -316,12 +339,34 @@ fn initialize_desktop_preferences(app: &AppHandle, runtime: &Arc<AppRuntime>) {
 }
 
 fn show_main_window(app: &AppHandle) {
-    let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
-        return;
+    static OPENING_WINDOW: Mutex<()> = Mutex::new(());
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let Ok(_opening) = OPENING_WINDOW.try_lock() else {
+            return;
+        };
+        if let Err(error) = present_main_window(&app) {
+            eprintln!("Turbo 无法打开主界面：{error}");
+        }
+    });
+}
+
+fn present_main_window(app: &AppHandle) -> tauri::Result<()> {
+    let window = if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        window
+    } else {
+        let config = app
+            .config()
+            .app
+            .windows
+            .iter()
+            .find(|window| window.label == MAIN_WINDOW_LABEL)
+            .ok_or(tauri::Error::WindowNotFound)?;
+        WebviewWindowBuilder::from_config(app, config)?.build()?
     };
-    let _ = window.unminimize();
-    let _ = window.show();
-    let _ = window.set_focus();
+    window.unminimize()?;
+    window.show()?;
+    window.set_focus()
 }
 
 fn background_requested() -> bool {
@@ -764,6 +809,9 @@ async fn install_update(
         runtime.resume_after_failed_update().await;
         return Err(error.to_string());
     }
+    #[cfg(target_os = "macos")]
+    app.state::<desktop_instance::DesktopInstance>()
+        .release_for_restart();
     app.restart();
 }
 
