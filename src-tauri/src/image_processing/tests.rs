@@ -161,6 +161,37 @@ async fn lossless_png_shrinks_a_screenshot_without_losing_its_color_or_orientati
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn image_cache_renews_on_hit_and_releases_each_entry_after_its_idle_timeout()
+-> Result<(), Box<dyn std::error::Error>> {
+    let processor = Arc::new(Processor::default());
+    processor.configure(serde_json::from_value(json!({ "cacheTtlMinutes": 1 }))?);
+    let body = fixture()?;
+    processor
+        .prepare(body.clone(), "renewed".into(), true)
+        .await;
+    processor
+        .prepare(body.clone(), "untouched".into(), true)
+        .await;
+    let (bytes, entries) = processor.usage();
+    assert_eq!(entries, 2);
+    assert!(bytes > 0);
+
+    tokio::time::advance(Duration::from_secs(45)).await;
+    let (_, report) = processor
+        .prepare(body.clone(), "renewed".into(), true)
+        .await;
+    assert_eq!(report.ok_or("missing cached report")?.hits, 2);
+    tokio::time::sleep(Duration::from_secs(16)).await;
+    assert_eq!(processor.usage(), (bytes / 2, 1));
+
+    tokio::time::sleep(Duration::from_secs(45)).await;
+    assert_eq!(processor.usage(), (0, 0));
+    let (_, report) = processor.prepare(body, "renewed".into(), true).await;
+    assert_eq!(report.ok_or("missing cold report")?.hits, 1);
+    Ok(())
+}
+
 #[test]
 fn metadata_only_uses_own_decision_and_never_survives_the_http_fallback()
 -> Result<(), Box<dyn std::error::Error>> {

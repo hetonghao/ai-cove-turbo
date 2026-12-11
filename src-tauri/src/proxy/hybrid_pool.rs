@@ -7,7 +7,7 @@ use std::{
 
 use axum::http::HeaderMap;
 use tokio::{
-    sync::{Mutex, Notify},
+    sync::{Mutex, Notify, watch},
     time::Instant,
 };
 use url::Url;
@@ -75,6 +75,7 @@ pub(super) struct HybridPool {
 struct PoolInner {
     state: Mutex<PoolState>,
     ready: Notify,
+    idle_changes: watch::Sender<()>,
     tls_config: PrivateTlsConfig,
     metrics: Arc<Metrics>,
 }
@@ -361,6 +362,7 @@ impl HybridPool {
             inner: Arc::new(PoolInner {
                 state: Mutex::new(PoolState::default()),
                 ready: Notify::new(),
+                idle_changes: watch::channel(()).0,
                 tls_config,
                 metrics,
             }),
@@ -479,6 +481,14 @@ impl HybridPool {
             let Some((connection, needs_preflight)) = ({
                 let mut state = self.inner.state.lock().await;
                 let candidate = take_idle_connection(&mut state, scope, session_id);
+                if candidate.is_some()
+                    && state
+                        .scopes
+                        .get(scope)
+                        .is_some_and(|entry| entry.idle.is_empty())
+                {
+                    self.inner.idle_changes.send_modify(|()| {});
+                }
                 drop(state);
                 candidate
             }) else {

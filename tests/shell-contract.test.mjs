@@ -623,7 +623,6 @@ test("配置主状态用最多五条 Strands 表达验证进度", async () => {
 test("实时 Strands 打开紧凑的非模态 WebSocket 连接检查器", async () => {
   const html = await readFile(new URL("index.html", sourceUrl), "utf8");
   const app = await readFile(new URL("app.js", sourceUrl), "utf8");
-  const rust = await readFile(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
   const livePanel = html.slice(html.indexOf('id="panel-live"'), html.indexOf('id="panel-statistics"'));
 
   assert.match(livePanel, /data-action="toggle-connections"[\s\S]*aria-controls="connection-inspector"/);
@@ -648,8 +647,6 @@ test("实时 Strands 打开紧凑的非模态 WebSocket 连接检查器", async 
   assert.match(app, /const RECENT_CLOSED_LIMIT = 8;/);
   assert.match(app, /const recentClosed = snapshot\.recentClosed\.slice\(0, RECENT_CLOSED_LIMIT\);/);
   assert.match(html, /<script src="\.\/connection-dom\.js"><\/script>/);
-  assert.match(app, /get_connection_snapshot/);
-  assert.match(rust, /async fn get_connection_snapshot/);
 });
 
 test("开机自启动保持后台且发布流程收集真实 updater 包", async () => {

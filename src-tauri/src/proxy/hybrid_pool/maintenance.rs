@@ -51,14 +51,37 @@ impl HybridPool {
 
     pub(super) fn spawn_maintenance(&self) {
         let inner = Arc::downgrade(&self.inner);
+        let mut changes = self.inner.idle_changes.subscribe();
         tokio::spawn(async move {
             let mut cursor = 0usize;
+            let mut deadline = None;
             loop {
-                tokio::time::sleep(super::KEEPALIVE_INTERVAL).await;
-                let Some(inner) = inner.upgrade() else {
-                    return;
-                };
-                Self { inner }.maintain_all(PONG_TIMEOUT, &mut cursor).await;
+                let Some(pool) = inner.upgrade() else { return };
+                let has_idle = pool
+                    .state
+                    .lock()
+                    .await
+                    .scopes
+                    .values()
+                    .any(|entry| !entry.idle.is_empty());
+                drop(pool);
+                if !has_idle {
+                    deadline = None;
+                    if changes.changed().await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                let at = *deadline
+                    .get_or_insert_with(|| tokio::time::Instant::now() + super::KEEPALIVE_INTERVAL);
+                tokio::select! {
+                    result = changes.changed() => if result.is_err() { return },
+                    () = tokio::time::sleep_until(at) => {
+                        let Some(pool) = inner.upgrade() else { return };
+                        Self { inner: pool }.maintain_all(PONG_TIMEOUT, &mut cursor).await;
+                        deadline = None;
+                    },
+                }
             }
         });
     }
@@ -71,24 +94,24 @@ impl HybridPool {
             .lock()
             .await
             .scopes
-            .keys()
-            .cloned()
+            .iter()
+            .filter(|(_, entry)| !entry.idle.is_empty())
+            .map(|(scope, _)| scope.clone())
             .collect::<Vec<_>>();
-        let slow = if scopes.is_empty() {
-            false
-        } else {
-            scopes.sort_unstable();
-            let offset = *cursor % scopes.len();
-            scopes.rotate_left(offset);
-            *cursor = cursor.saturating_add(1) % scopes.len();
-            stream::iter(scopes)
-                .map(|scope| async move { self.maintain_once(&scope, pong_timeout).await })
-                .buffer_unordered(MAINTENANCE_CONCURRENCY)
-                .fold(false, |slow, probe_timed_out| async move {
-                    slow || probe_timed_out
-                })
-                .await
-        };
+        if scopes.is_empty() {
+            return;
+        }
+        scopes.sort_unstable();
+        let offset = *cursor % scopes.len();
+        scopes.rotate_left(offset);
+        *cursor = cursor.saturating_add(1) % scopes.len();
+        let slow = stream::iter(scopes)
+            .map(|scope| async move { self.maintain_once(&scope, pong_timeout).await })
+            .buffer_unordered(MAINTENANCE_CONCURRENCY)
+            .fold(false, |slow, probe_timed_out| async move {
+                slow || probe_timed_out
+            })
+            .await;
         self.inner
             .metrics
             .record_maintenance_cycle(started.elapsed(), slow);
@@ -166,6 +189,9 @@ impl HybridPool {
     }
 
     pub(super) fn close_pool_connections_detached(&self, connections: Vec<PoolConnection>) {
+        if !connections.is_empty() {
+            self.inner.idle_changes.send_modify(|()| {});
+        }
         self.close_detached(
             connections
                 .into_iter()

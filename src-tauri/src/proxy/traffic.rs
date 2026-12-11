@@ -1,7 +1,7 @@
 use std::{
     collections::VecDeque,
-    fs::{self, OpenOptions},
-    io::{self, Write},
+    fs::{self, File, OpenOptions},
+    io::{self, BufRead, BufReader, Write},
     path::Path,
     sync::{Mutex, MutexGuard},
     time::{SystemTime, UNIX_EPOCH},
@@ -9,6 +9,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
+use tokio::sync::Notify;
 
 use super::network_diagnostics::FailureStage;
 
@@ -334,6 +335,8 @@ struct TrafficDelta {
 #[derive(Debug, Default)]
 pub(crate) struct TrafficStore {
     state: Mutex<TrafficState>,
+    write: Mutex<()>,
+    changed: Notify,
 }
 
 impl TrafficStore {
@@ -343,21 +346,47 @@ impl TrafficStore {
 
     fn load_at(path: &Path, now_ms: u64) -> Self {
         let mut state = TrafficState::default();
-        for line in fs::read(path)
-            .unwrap_or_default()
-            .split(|byte| *byte == b'\n')
-        {
-            if let Ok(delta) = serde_json::from_slice(line) {
-                state.apply(delta);
+        if let Ok(file) = File::open(path) {
+            let cutoff = now_ms.saturating_sub(RETENTION_MS);
+            let mut reader = BufReader::new(file);
+            let mut line = Vec::new();
+            while let Ok(1..) = reader.read_until(b'\n', &mut line) {
+                if let Ok(mut delta) = serde_json::from_slice::<TrafficDelta>(&line) {
+                    delta
+                        .buckets
+                        .retain(|bucket| bucket.start_ms.saturating_add(BASE_BUCKET_MS) > cutoff);
+                    state.apply(delta);
+                }
+                line.clear();
             }
         }
         state.trim(now_ms);
         Self {
             state: Mutex::new(state),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) async fn wait_for_changes(&self) {
+        while lock(&self.state).dirty_from_ms.is_none() {
+            self.changed.notified().await;
+        }
+    }
+
+    fn mark_dirty(&self, state: &mut TrafficState, bucket_start_ms: u64) {
+        let was_clean = state.dirty_from_ms.is_none();
+        state.dirty_from_ms = Some(
+            state
+                .dirty_from_ms
+                .map_or(bucket_start_ms, |current| current.min(bucket_start_ms)),
+        );
+        if was_clean {
+            self.changed.notify_one();
         }
     }
 
     pub(crate) fn save(&self, path: &Path) -> io::Result<()> {
+        let _write = lock(&self.write);
         let (dirty_from_ms, delta) = {
             let mut state = lock(&self.state);
             let Some(dirty_from_ms) = state.dirty_from_ms.take() else {
@@ -378,7 +407,7 @@ impl TrafficStore {
             Ok(())
         })();
         if result.is_err() {
-            lock(&self.state).mark_dirty(dirty_from_ms);
+            self.mark_dirty(&mut lock(&self.state), dirty_from_ms);
         }
         result
     }
@@ -388,6 +417,7 @@ impl TrafficStore {
     }
 
     fn compact_at(&self, path: &Path, now_ms: u64) -> io::Result<()> {
+        let _write = lock(&self.write);
         let (pending_from_ms, delta) = {
             let mut state = lock(&self.state);
             state.trim(now_ms);
@@ -407,7 +437,7 @@ impl TrafficStore {
             Ok(())
         })();
         if let (Err(_), Some(dirty_from_ms)) = (&result, pending_from_ms) {
-            lock(&self.state).mark_dirty(dirty_from_ms);
+            self.mark_dirty(&mut lock(&self.state), dirty_from_ms);
         }
         result
     }
@@ -545,7 +575,7 @@ impl TrafficStore {
 
         state.latest_timestamp_ms = state.latest_timestamp_ms.max(record.timestamp_ms);
         let latest_timestamp_ms = state.latest_timestamp_ms;
-        state.mark_dirty(bucket_start);
+        self.mark_dirty(&mut state, bucket_start);
         state.window_cache = None;
         state.trim(latest_timestamp_ms);
     }
@@ -557,7 +587,7 @@ impl TrafficStore {
     pub(crate) fn reset_displayed_route_counts(&self) {
         let mut state = lock(&self.state);
         state.route_counts.reset_displayed();
-        state.mark_dirty(0);
+        self.mark_dirty(&mut state, 0);
     }
 
     pub(crate) fn snapshot(&self) -> TrafficSnapshot {
@@ -622,13 +652,6 @@ impl TrafficState {
                 .copied()
                 .collect(),
         }
-    }
-
-    fn mark_dirty(&mut self, bucket_start_ms: u64) {
-        self.dirty_from_ms = Some(
-            self.dirty_from_ms
-                .map_or(bucket_start_ms, |current| current.min(bucket_start_ms)),
-        );
     }
 
     fn trim(&mut self, now_ms: u64) {

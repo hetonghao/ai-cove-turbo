@@ -61,6 +61,7 @@ pub(super) fn spawn_connection(inner: Arc<PoolInner>, scope: HybridScope, spec: 
             if let Some(connection_id) = connection_id
                 && let Some(upstream) = upstream.take()
             {
+                let was_empty = entry.idle.is_empty();
                 entry.idle.push(PoolConnection {
                     id: connection_id,
                     upstream,
@@ -69,6 +70,9 @@ pub(super) fn spawn_connection(inner: Arc<PoolInner>, scope: HybridScope, spec: 
                     metadata: super::super::ConnectionMetadata::fresh(),
                 });
                 entry.initialized = true;
+                if was_empty {
+                    inner.idle_changes.send_modify(|()| {});
+                }
             }
             drop(state);
             keep

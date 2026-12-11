@@ -237,7 +237,7 @@
   let state = { ...(invoke ? desktopStatus : previewStatus), tab: "live", configView: "settings", nonAiCoveConfirmed: false };
   let pendingAction = "";
   let refreshing = false;
-  let statusTimer = 0;
+  let statusTimer = null;
   let capabilityRefreshPending = false;
   let capabilityUnlisten = null;
   let capabilityListenerClosed = false;
@@ -269,7 +269,6 @@
     ? { currentConnections: 0, prewarm: 0, boundThreads: [], transitions: [], recentClosed: [] }
     : previewConnectionSnapshot;
   let connectionLoading = false;
-  let connectionRefreshing = false;
   let connectionHydrated = !invoke;
   let connectionError = "";
   const sessionNumbers = new Map();
@@ -2309,9 +2308,10 @@
   }
 
   function startStatusPolling() {
-    if (!invoke) return;
-    if (statusTimer && typeof window.clearInterval === "function") window.clearInterval(statusTimer);
-    statusTimer = window.setInterval(refreshStatus, statusRefreshMs());
+    if (statusTimer != null) window.clearInterval?.(statusTimer);
+    statusTimer = invoke && !document.hidden
+      ? window.setInterval(refreshStatus, statusRefreshMs())
+      : null;
   }
 
   function escapeHtml(value) {
@@ -2466,7 +2466,7 @@
   }
 
   function connectionThreadId(item) {
-    return String(item?.threadId || "").trim();
+    return String(item?.threadId || item?.thread_id || "").trim();
   }
 
   function observedConnectionId(item) {
@@ -2478,6 +2478,14 @@
     const items = [...snapshot.boundThreads, ...snapshot.transitions, ...recentClosed];
     const visibleThreadIds = [];
     const visibleThreads = new Set();
+    const requestConnections = new Map();
+    for (const request of displayedRequests) {
+      const threadId = connectionThreadId(request);
+      if (!threadId) continue;
+      if (!requestConnections.has(threadId)) requestConnections.set(threadId, new Set());
+      const connectionId = request.connectionId ?? request.connection_id;
+      if (connectionId) requestConnections.get(threadId).add(observedConnectionKey(connectionId));
+    }
     items.forEach((item) => {
       const threadId = connectionThreadId(item);
       if (!threadId || visibleThreads.has(threadId)) return;
@@ -2486,7 +2494,7 @@
     });
 
     Array.from(sessionNumbers.keys()).forEach((threadId) => {
-      if (visibleThreads.has(threadId)) return;
+      if (visibleThreads.has(threadId) || requestConnections.has(threadId)) return;
       sessionNumbers.delete(threadId);
       connectionNumbers.delete(threadId);
       changed = true;
@@ -2502,10 +2510,13 @@
       changed = true;
     });
 
+    const visibleConnections = new Map();
     items.forEach((item) => {
       const threadId = connectionThreadId(item);
       const connectionId = observedConnectionId(item);
       if (!threadId || !connectionId) return;
+      if (!visibleConnections.has(threadId)) visibleConnections.set(threadId, new Set());
+      visibleConnections.get(threadId).add(connectionId);
       let numbers = connectionNumbers.get(threadId);
       if (!numbers) {
         numbers = { next: 1, byId: new Map() };
@@ -2518,6 +2529,15 @@
         changed = true;
       }
     });
+    for (const [threadId, { byId }] of connectionNumbers) {
+      const visible = visibleConnections.get(threadId);
+      const requested = requestConnections.get(threadId);
+      for (const id of byId.keys()) {
+        if (visible?.has(id) || requested?.has(observedConnectionKey(id))) continue;
+        byId.delete(id);
+        changed = true;
+      }
+    }
     return changed;
   }
 
@@ -2571,7 +2591,6 @@
       const previous = sessionInfos.get(threadId);
       if (JSON.stringify(previous) === JSON.stringify(next) && sessionInfos.has(threadId)) return;
       sessionInfos.set(threadId, next);
-      if (connectionPanelOpen) renderConnectionInspector();
       refreshRequestDetailRows(threadId);
     });
   }
@@ -2780,6 +2799,10 @@
     if (!panel) return;
     const snapshot = normalizeConnectionSnapshot(connectionSnapshot);
     const recentClosed = snapshot.recentClosed.slice(0, RECENT_CLOSED_LIMIT);
+    const closedThreads = new Set(recentClosed.map(connectionThreadId));
+    for (const threadId of closedSessionLayouts.keys()) {
+      if (!closedThreads.has(threadId)) closedSessionLayouts.delete(threadId);
+    }
     const connectionNumbersChanged = reconcileConnectionNumbers(snapshot, recentClosed);
     if (connectionNumbersChanged && state.tab === "live") {
       new Set(displayedRequests.map((request) => String(request?.threadId || request?.thread_id || "").trim()).filter(Boolean))
@@ -3091,31 +3114,6 @@
     setConnectionDockOffset(0);
   }
 
-  async function refreshConnectionSnapshot() {
-    if (state.tab !== "live" || connectionRefreshing || document.hidden) return;
-    if (!invoke) {
-      connectionSnapshot = previewConnectionSnapshot;
-      connectionHydrated = true;
-      connectionError = "";
-      renderConnectionInspector();
-      return;
-    }
-    connectionRefreshing = true;
-    connectionLoading = connectionPanelOpen && !connectionHydrated;
-    connectionError = "";
-    renderConnectionInspector();
-    try {
-      connectionSnapshot = normalizeConnectionSnapshot(await invoke("get_connection_snapshot"));
-      connectionHydrated = true;
-    } catch (error) {
-      connectionError = error instanceof Error ? error.message : String(error);
-    } finally {
-      connectionLoading = false;
-      connectionRefreshing = false;
-      if (state.tab === "live") renderConnectionInspector();
-    }
-  }
-
   function syncLiveRequests() {
     if (streamPaused) return;
     const nextRequests = (Array.isArray(state.recentRequests) ? state.recentRequests : [])
@@ -3333,6 +3331,7 @@
     }
     syncLiveRequests();
     renderState(options);
+    if (!refreshing && state.tab === "live" && connectionPanelOpen) renderConnectionInspector();
   }
 
   function applyPreviewAction(command, args) {
@@ -3430,7 +3429,7 @@
         setConnectionPanelOpen(false);
       } else {
         setConnectionPanelOpen(true, { trigger: control });
-        if (!connectionHydrated) await refreshConnectionSnapshot();
+        if (!connectionHydrated) await refreshStatus();
       }
       return;
     }
@@ -3447,6 +3446,7 @@
       streamPaused = !streamPaused;
       if (!streamPaused) syncLiveRequests();
       renderLiveStream({ animateNew: false });
+      renderConnectionInspector();
       return;
     }
     if (action === "reset-route-metrics") {
@@ -3469,6 +3469,7 @@
       unseenLiveRequests = 0;
       liveStreamChanged = true;
       renderLiveStream();
+      renderConnectionInspector();
       return;
     }
     if (action === "delete-model") {
@@ -3645,11 +3646,22 @@
     if (!invoke || !canRefreshStatus() || refreshing || document.hidden || capabilityListenerClosed) return;
     capabilityRefreshPending = false;
     refreshing = true;
+    const includeConnections = state.tab === "live";
+    if (includeConnections && connectionPanelOpen && !connectionHydrated) {
+      connectionLoading = true;
+      connectionError = "";
+      renderConnectionInspector();
+    }
     // const fastVersion = fastModelUpdateVersion;
     const mutationVersion = catalogMutationVersion;
     try {
-      const status = await invoke("get_app_status");
+      const { connectionSnapshot: connections, ...status } = await invoke("get_app_status", { includeConnections });
       if (canRefreshStatus() && mutationVersion === catalogMutationVersion) {
+        if (connections) {
+          connectionSnapshot = connections;
+          connectionHydrated = true;
+          connectionError = "";
+        }
         const animateNew = statusHydrated;
         statusHydrated = true;
         applyStatus(status, { animateNew /*, fastVersion */ });
@@ -3659,10 +3671,12 @@
       state.serviceHealthy = false;
       state.configMessage = "无法读取 Turbo 状态，请确认应用仍在运行后重试。";
       state.technicalDetail = error instanceof Error ? error.message : String(error);
+      if (includeConnections) connectionError = state.technicalDetail;
       renderState();
     } finally {
       refreshing = false;
-      if (state.tab === "live") await refreshConnectionSnapshot();
+      connectionLoading = false;
+      if (includeConnections && state.tab === "live") renderConnectionInspector();
       if (capabilityRefreshPending) void refreshStatus();
     }
   }
@@ -3900,7 +3914,7 @@
     const fields = form.elements;
     const error = form.querySelector("[role='alert']");
     const cacheButton = form.querySelector("[data-image-cache-clear]");
-    const defaults = { mode: "lossless", minBytes: 0, maxSide: 2048, quality: 85, format: "auto" };
+    const defaults = { mode: "lossless", minBytes: 0, maxSide: 2048, quality: 85, format: "auto", cacheTtlMinutes: 15 };
     function drawCache() {
       const count = state.imageCacheEntries || 0;
       form.querySelector("[data-image-cache-summary]").textContent = "图片缓存：" + count + " 项 · " + telemetry.formatBytes(state.imageCacheBytes || 0);
@@ -3923,8 +3937,8 @@
       finally { drawCache(); }
     });
     opener.addEventListener("click", () => {
-      const settings = state.imageCompression || defaults;
-      for (const name of ["mode", "maxSide", "format", "quality"]) fields[name].value = String(settings[name]);
+      const settings = { ...defaults, ...state.imageCompression };
+      for (const name of ["mode", "maxSide", "format", "quality", "cacheTtlMinutes"]) fields[name].value = String(settings[name]);
       const bytes = settings.minBytes ?? 0;
       const scale = bytes === 0 ? 1000 : [1000000, 1000, 1].find(unit => bytes % unit === 0);
       fields.sizeUnit.value = String(scale);
@@ -3946,7 +3960,14 @@
       const submit = form.querySelector("[type='submit']");
       if (submit.disabled) return;
       const saved = state.imageCompression || defaults;
-      const settings = { mode: fields.mode.value, minBytes, maxSide: fields.maxSide.disabled ? saved.maxSide : fields.maxSide.valueAsNumber, quality: fields.quality.disabled ? saved.quality : Number(fields.quality.value), format: fields.format.value };
+      const settings = {
+        mode: fields.mode.value,
+        minBytes,
+        maxSide: fields.maxSide.disabled ? saved.maxSide : fields.maxSide.valueAsNumber,
+        quality: fields.quality.disabled ? saved.quality : Number(fields.quality.value),
+        format: fields.format.value,
+        cacheTtlMinutes: fields.cacheTtlMinutes.valueAsNumber,
+      };
       submit.disabled = true;
       try {
         if (invoke) applyStatus(await invoke("set_image_compression", { settings }));
@@ -4317,7 +4338,9 @@
       syncSkillsActivation();
     });
     document.addEventListener("visibilitychange", () => {
+      startStatusPolling();
       if (!document.hidden && invoke) {
+        capabilityRefreshPending = true;
         void refreshStatus();
         void checkUpdatesOncePerDay();
       }

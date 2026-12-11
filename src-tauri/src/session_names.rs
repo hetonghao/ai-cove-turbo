@@ -25,7 +25,6 @@ use state::{SESSION_NAME_BATCH_MIN_INTERVAL, SESSION_NAME_MAX_BATCH};
 use state::{SessionNameEntry, SessionNameState, has_name};
 
 pub(crate) const SESSION_NAME_REFRESH_INTERVAL: Duration = Duration::from_secs(20 * 60);
-const SESSION_NAME_TICK: Duration = Duration::from_secs(60);
 const SESSION_NAME_BATCH_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(crate) type SessionNameSnapshot = HashMap<String, Option<CodexThreadInfo>>;
@@ -218,13 +217,18 @@ impl SessionNameCache {
     }
 
     async fn run(&self, mut stop: oneshot::Receiver<()>) {
-        let mut ticker = time::interval(SESSION_NAME_TICK);
-        ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         loop {
+            let deadline = self.state.lock().await.next_deadline();
             tokio::select! {
+                biased;
                 _ = &mut stop => break,
-                _ = ticker.tick() => self.refresh_due().await,
-                () = self.wake.notified() => self.refresh_due().await,
+                () = self.wake.notified() => {},
+                () = async {
+                    match deadline {
+                        Some(at) => time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => self.refresh_due().await,
             }
         }
     }
@@ -252,14 +256,6 @@ impl SessionNameCache {
         let mut state = self.state.lock().await;
         let now = Instant::now();
         state.apply_result(&due, result, now);
-        drop(state);
-        let has_new_due = {
-            let state = self.state.lock().await;
-            state.has_new_due(Instant::now())
-        };
-        if has_new_due {
-            self.wake.notify_one();
-        }
     }
 }
 

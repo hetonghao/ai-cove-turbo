@@ -5,10 +5,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, Once, OnceLock},
     time::{Duration, Instant},
 };
-use tokio::sync::Semaphore;
+use tokio::{
+    sync::{Semaphore, watch},
+    time::Instant as CacheInstant,
+};
 
 mod codec;
 #[cfg(test)]
@@ -62,7 +65,7 @@ pub(crate) fn ws_metadata(payload: Vec<u8>, marker: Option<&str>) -> Vec<u8> {
 const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const WORK_BUDGET: Duration = Duration::from_secs(12);
-const IDLE_TTL: Duration = Duration::from_secs(900);
+const DEFAULT_CACHE_TTL_MINUTES: u16 = 15;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -87,6 +90,7 @@ pub(crate) struct Settings {
     pub(crate) max_side: u32,
     pub(crate) quality: u8,
     pub(crate) format: Format,
+    pub(crate) cache_ttl_minutes: u16,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -96,12 +100,15 @@ impl Default for Settings {
             max_side: 2048,
             quality: 85,
             format: Format::Auto,
+            cache_ttl_minutes: DEFAULT_CACHE_TTL_MINUTES,
         }
     }
 }
 impl Settings {
     pub(crate) fn valid(self) -> bool {
-        (16..=16384).contains(&self.max_side) && (1..=100).contains(&self.quality)
+        (16..=16384).contains(&self.max_side)
+            && (1..=100).contains(&self.quality)
+            && (1..=1440).contains(&self.cache_ttl_minutes)
     }
 }
 
@@ -170,16 +177,27 @@ struct Key {
     webp: bool,
 }
 type Slot = Arc<OnceLock<Option<(Encoded, usize)>>>;
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Cache {
-    entries: HashMap<Key, (Instant, Slot, usize)>,
+    entries: HashMap<Key, (CacheInstant, Slot, usize)>,
+    ttl: Duration,
     bytes: usize,
     generation: u64,
 }
+impl Default for Cache {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            ttl: Duration::from_secs(u64::from(DEFAULT_CACHE_TTL_MINUTES) * 60),
+            bytes: 0,
+            generation: 0,
+        }
+    }
+}
 impl Cache {
-    fn get(&mut self, key: &Key, now: Instant) -> Slot {
+    fn get(&mut self, key: &Key, now: CacheInstant) -> Slot {
         if let Some((last, slot, _)) = self.entries.get_mut(key) {
-            if now.duration_since(*last) < IDLE_TTL {
+            if now.duration_since(*last) < self.ttl {
                 *last = now;
                 return Arc::clone(slot);
             }
@@ -189,6 +207,19 @@ impl Cache {
         self.entries
             .insert(key.clone(), (now, Arc::clone(&slot), 0));
         slot
+    }
+    fn expire(&mut self, now: CacheInstant) -> Option<CacheInstant> {
+        let mut next = None;
+        self.entries.retain(|_, (last, _, weight)| {
+            let expiry = *last + self.ttl;
+            if expiry <= now {
+                self.bytes -= *weight;
+                return false;
+            }
+            next = Some(next.map_or(expiry, |current: CacheInstant| current.min(expiry)));
+            true
+        });
+        next
     }
     fn remove(&mut self, key: &Key) {
         if let Some((_, _, n)) = self.entries.remove(key) {
@@ -226,6 +257,8 @@ impl Cache {
 pub(crate) struct Processor {
     settings: Mutex<Settings>,
     cache: Mutex<Cache>,
+    cleanup_started: Once,
+    cache_changes: watch::Sender<()>,
     workers: Arc<Semaphore>,
 }
 impl Default for Processor {
@@ -233,16 +266,56 @@ impl Default for Processor {
         Self {
             settings: Mutex::default(),
             cache: Mutex::default(),
+            cleanup_started: Once::new(),
+            cache_changes: watch::channel(()).0,
             workers: Arc::new(Semaphore::new(2)),
         }
     }
 }
 impl Processor {
     pub(crate) fn configure(&self, value: Settings) {
-        *self
+        let mut settings = self
             .settings
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = value;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cache = self.lock_cache();
+        let ttl = Duration::from_secs(u64::from(value.cache_ttl_minutes) * 60);
+        if ttl != cache.ttl {
+            let now = CacheInstant::now();
+            cache.expire(now);
+            cache.ttl = ttl;
+            cache.expire(now);
+            self.cache_changes.send_modify(|()| {});
+        }
+        *settings = value;
+    }
+    fn lock_cache(&self) -> std::sync::MutexGuard<'_, Cache> {
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    fn start_cleanup(self: &Arc<Self>) {
+        self.cleanup_started.call_once(|| {
+            let processor = Arc::downgrade(self);
+            let mut changes = self.cache_changes.subscribe();
+            tokio::spawn(async move {
+                loop {
+                    let Some(processor) = processor.upgrade() else {
+                        return;
+                    };
+                    let next = processor.lock_cache().expire(CacheInstant::now());
+                    drop(processor);
+                    if let Some(at) = next {
+                        tokio::select! {
+                            result = changes.changed() => if result.is_err() { return },
+                            () = tokio::time::sleep_until(at) => {},
+                        }
+                    } else if changes.changed().await.is_err() {
+                        return;
+                    }
+                }
+            });
+        });
     }
     #[cfg(test)]
     pub(crate) async fn hold_encoders_for_test(
@@ -252,31 +325,17 @@ impl Processor {
     }
 
     pub(crate) fn usage(&self) -> (usize, usize) {
-        let mut cache = self
-            .cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = Instant::now();
-        let stale: Vec<_> = cache
-            .entries
-            .iter()
-            .filter(|(_, v)| now.duration_since(v.0) >= IDLE_TTL)
-            .map(|(k, _)| k.clone())
-            .collect();
-        for k in stale {
-            cache.remove(&k)
-        }
+        let cache = self.lock_cache();
         (cache.bytes, cache.entries.len())
     }
     pub(crate) fn clear(&self) {
-        let mut cache = self
-            .cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cache = self.lock_cache();
         *cache = Cache {
             generation: cache.generation.wrapping_add(1),
+            ttl: cache.ttl,
             ..Cache::default()
         };
+        self.cache_changes.send_modify(|()| {});
     }
     pub(crate) async fn prepare(
         self: &Arc<Self>,
@@ -284,6 +343,7 @@ impl Processor {
         scope: String,
         webp: bool,
     ) -> (Bytes, Option<Report>) {
+        self.start_cleanup();
         let started = Instant::now();
         let fallback = || {
             Some(Report {
@@ -334,11 +394,7 @@ impl Processor {
         webp: bool,
         start: Instant,
     ) -> Result<(Option<Bytes>, Option<Report>), ()> {
-        let generation = self
-            .cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .generation;
+        let generation = self.lock_cache().generation;
         let mut root: Value = serde_json::from_slice(body).map_err(|_| ())?;
         let mut report = Report::default();
         let mut cold = 0;
@@ -425,12 +481,14 @@ impl Processor {
                         webp,
                     };
                     let slot = {
-                        let mut cache = self
-                            .cache
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let mut cache = self.lock_cache();
                         if cache.generation == generation {
-                            cache.get(&key, Instant::now())
+                            let was_empty = cache.entries.is_empty();
+                            let slot = cache.get(&key, CacheInstant::now());
+                            if was_empty {
+                                self.cache_changes.send_modify(|()| {});
+                            }
+                            slot
                         } else {
                             Arc::new(OnceLock::new())
                         }
@@ -446,10 +504,13 @@ impl Processor {
                         let encoded = codec::encode(&raw, mime, settings, webp).ok()?;
                         Some((encoded, raw.len()))
                     });
-                    self.cache
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .finish(&key, &slot, value.as_ref().map(|(encoded, _)| encoded));
+                    let mut cache = self.lock_cache();
+                    let had_entries = !cache.entries.is_empty();
+                    cache.finish(&key, &slot, value.as_ref().map(|(encoded, _)| encoded));
+                    if had_entries && cache.entries.is_empty() {
+                        self.cache_changes.send_modify(|()| {});
+                    }
+                    drop(cache);
                     let (encoded, before) = value.clone().ok_or(())?;
                     (encoded, before, hit)
                 };

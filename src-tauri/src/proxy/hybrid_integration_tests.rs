@@ -1,6 +1,6 @@
 use std::{io, path::PathBuf, sync::Arc, time::Duration};
 
-use axum::http::{HeaderValue, header};
+use axum::http::{HeaderMap, HeaderValue, header};
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::net::TcpStream;
@@ -12,7 +12,10 @@ use url::Url;
 
 use super::integration_state::{CountsSnapshot, FixtureConfig, FixtureServer, PrivateBehavior};
 use crate::proxy::{
-    CapabilityTransport, Metrics, ProxyHandle, ProxyOptions, start_proxy_with_policy,
+    CapabilityTransport, Metrics, ProxyHandle, ProxyOptions,
+    hybrid_pool::{HybridPool, HybridScope, KEEPALIVE_INTERVAL},
+    private_websocket::PrivateTlsConfig,
+    start_proxy_with_policy,
 };
 
 type ClientWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -38,6 +41,56 @@ mod transport_fallback_tests;
 
 async fn start_test_proxy(server: &FixtureServer) -> io::Result<(ProxyHandle, Arc<Metrics>)> {
     start_test_proxy_with_policy(server, None).await
+}
+
+#[tokio::test]
+async fn idle_pool_resumes_keepalive_when_a_connection_enters()
+-> Result<(), Box<dyn std::error::Error>> {
+    let server = FixtureServer::start(FixtureConfig {
+        private: PrivateBehavior::Persistent,
+        delay_http: false,
+    })
+    .await?;
+    let metrics = Arc::new(Metrics::default());
+    let tls_config = rustls::ClientConfig::builder()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+    let pool = HybridPool::new(
+        PrivateTlsConfig::new(Arc::new(tls_config)),
+        Arc::clone(&metrics),
+    );
+    let target = Url::parse(&format!("{}/responses", server.fixture.upstream))?;
+    let scope = HybridScope::new(&target, &HeaderMap::new());
+    let session = pool.register(&scope, target, HeaderMap::new()).await;
+
+    tokio::time::pause();
+    tokio::time::sleep(KEEPALIVE_INTERVAL * 3).await;
+    tokio::time::resume();
+    assert_eq!(metrics.snapshot().maintenance_cycles, 0);
+
+    pool.request_connection(&scope, session).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while pool.connection_snapshot().await.prewarm == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await?;
+
+    tokio::time::pause();
+    tokio::time::sleep(KEEPALIVE_INTERVAL + Duration::from_millis(1)).await;
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while metrics.snapshot().maintenance_probe_completed == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await?;
+    assert_eq!(metrics.snapshot().maintenance_probe_failed, 0);
+    assert_eq!(pool.connection_snapshot().await.prewarm, 1);
+
+    pool.unregister(&scope, session).await;
+    server.stop().await;
+    Ok(())
 }
 
 #[tokio::test]

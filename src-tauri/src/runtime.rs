@@ -180,6 +180,8 @@ impl Default for Preferences {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AppStatus {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) connection_snapshot: Option<ConnectionSnapshot>,
     pub(crate) image_compression: crate::image_processing::Settings,
     pub(crate) image_cache_bytes: usize,
     pub(crate) image_cache_entries: usize,
@@ -247,6 +249,7 @@ pub(crate) struct ModelSettingsSaveStatus {
 impl AppStatus {
     fn starting(preferences: &Preferences) -> Self {
         Self {
+            connection_snapshot: None,
             service_healthy: false,
             endpoint: "—".to_owned(),
             config_state: "starting".to_owned(),
@@ -564,9 +567,13 @@ impl AppRuntime {
     }
 
     pub(crate) async fn status(&self) -> AppStatus {
+        self.status_with_connections(false).await
+    }
+
+    pub(crate) async fn status_with_connections(&self, include_connections: bool) -> AppStatus {
         self.refresh_ownership().await;
         self.verify_codex_restart().await;
-        let _ = self.connection_snapshot().await;
+        let connections = self.connection_snapshot().await;
         let metrics = self.metrics.snapshot();
         let traffic = self.metrics.traffic_snapshot();
         let catalog_request_verified = {
@@ -620,6 +627,7 @@ impl AppRuntime {
             self.update_status(|status| status.catalog = catalog);
         }
         let mut status = read_lock(&self.status).clone();
+        status.connection_snapshot = include_connections.then_some(connections);
         if let Some(proxy) = self.proxy.lock().await.as_ref() {
             (status.image_cache_bytes, status.image_cache_entries) = proxy.images.usage();
         }
@@ -717,7 +725,7 @@ impl AppRuntime {
         status.transport_capability_reason = transport_capability_reason;
     }
 
-    pub(crate) async fn connection_snapshot(&self) -> ConnectionSnapshot {
+    async fn connection_snapshot(&self) -> ConnectionSnapshot {
         let proxy = self.proxy.lock().await;
         let snapshot = match proxy.as_ref() {
             Some(proxy) => proxy.connection_snapshot().await,
@@ -2317,18 +2325,23 @@ async fn persist_traffic(
     path: PathBuf,
     mut stopped: oneshot::Receiver<()>,
 ) -> io::Result<()> {
-    let mut save_interval = tokio::time::interval(TRAFFIC_SAVE_INTERVAL);
-    let mut compact_interval = tokio::time::interval(TRAFFIC_COMPACT_INTERVAL);
-    save_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    compact_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    save_interval.tick().await;
-    compact_interval.tick().await;
+    let mut compact_at = tokio::time::Instant::now() + TRAFFIC_COMPACT_INTERVAL;
     loop {
-        let compact = tokio::select! {
+        tokio::select! {
+            biased;
             _ = &mut stopped => break,
-            _ = save_interval.tick() => false,
-            _ = compact_interval.tick() => true,
+            () = metrics.wait_for_traffic_changes() => {},
+        }
+        tokio::select! {
+            biased;
+            _ = &mut stopped => break,
+            () = tokio::time::sleep(TRAFFIC_SAVE_INTERVAL) => {},
         };
+        let now = tokio::time::Instant::now();
+        let compact = now >= compact_at;
+        if compact {
+            compact_at = now + TRAFFIC_COMPACT_INTERVAL;
+        }
         let _ = persist_traffic_once(Arc::clone(&metrics), path.clone(), compact).await;
     }
     persist_traffic_once(metrics, path, false).await
@@ -3750,9 +3763,63 @@ supports_websockets = false
         assert!(!codex_restart_observed(Some(42), None));
     }
 
-    #[test]
-    fn traffic_persistence_runs_every_thirty_seconds() {
-        assert_eq!(TRAFFIC_SAVE_INTERVAL, Duration::from_secs(30));
+    #[tokio::test(start_paused = true)]
+    async fn traffic_persistence_waits_when_clean_and_saves_after_first_record()
+    -> Result<(), Box<dyn Error>> {
+        let root = tempdir()?;
+        let path = root.path().join("traffic.jsonl");
+        let metrics = Arc::new(Metrics::default());
+        let (stop, stopped) = oneshot::channel();
+        let worker = tokio::spawn(persist_traffic(Arc::clone(&metrics), path.clone(), stopped));
+
+        tokio::time::sleep(Duration::from_secs(3601)).await;
+        assert!(!path.exists());
+
+        metrics.record_test_traffic();
+        tokio::time::sleep(Duration::from_secs(29)).await;
+        assert!(!path.exists());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !fs::read_to_string(&path).is_ok_and(|data| data.contains("/test")) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+
+        let _ = stop.send(());
+        worker.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn image_cache_ttl_is_saved_and_legacy_preferences_default_to_fifteen_minutes()
+    -> Result<(), Box<dyn Error>> {
+        let root = tempdir()?;
+        let paths = RuntimePaths {
+            config_path: root.path().join("config.toml"),
+            data_dir: root.path().to_owned(),
+        };
+        fs::write(
+            paths.preferences_path(),
+            br#"{"imageCompression":{"maxSide":1024}}"#,
+        )?;
+        let runtime = AppRuntime::new(paths.clone());
+        let settings = runtime.status().await.image_compression;
+        assert_eq!(settings.max_side, 1024);
+        assert_eq!(settings.cache_ttl_minutes, 15);
+
+        runtime
+            .set_image_compression(crate::image_processing::Settings {
+                cache_ttl_minutes: 30,
+                ..settings
+            })
+            .await?;
+        let reloaded = AppRuntime::new(paths);
+        let status = reloaded.status_with_connections(true).await;
+        assert_eq!(status.image_compression.cache_ttl_minutes, 30);
+        assert_eq!(status.image_compression.max_side, 1024);
+        Ok(())
     }
 
     #[test]

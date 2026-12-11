@@ -48,6 +48,10 @@ impl SessionNameEntry {
         self.connection_visible
             || (!self.connection_was_visible && !self.has_success && self.request_visible)
     }
+
+    const fn first_attempt(&self) -> bool {
+        !self.has_success && self.attempts == 0
+    }
 }
 
 #[derive(Debug, Default)]
@@ -57,6 +61,20 @@ pub(super) struct SessionNameState {
 }
 
 impl SessionNameState {
+    pub(super) fn next_deadline(&self) -> Option<Instant> {
+        let batch_allowed_at = self
+            .last_batch_at
+            .map(|last| last + SESSION_NAME_BATCH_MIN_INTERVAL);
+        self.entries
+            .values()
+            .filter(|entry| entry.eligible() && !entry.exhausted)
+            .map(|entry| match batch_allowed_at {
+                Some(at) if !entry.first_attempt() => at.max(entry.next_attempt),
+                _ => entry.next_attempt,
+            })
+            .min()
+    }
+
     pub(super) fn select_due(&mut self, now: Instant) -> Option<Vec<(String, u8)>> {
         let has_new_due = self.has_new_due(now);
         if self.last_batch_at.is_some_and(|last| {
@@ -146,8 +164,7 @@ impl SessionNameState {
         self.entries.values().any(|entry| {
             entry.eligible()
                 && !entry.exhausted
-                && !entry.has_success
-                && entry.attempts == 0
+                && entry.first_attempt()
                 && entry.next_attempt <= now
         })
     }

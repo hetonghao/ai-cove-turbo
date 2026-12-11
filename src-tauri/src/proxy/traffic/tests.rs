@@ -144,6 +144,36 @@ fn persisted_traffic_round_trips() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn traffic_recovery_skips_corrupt_lines_and_accepts_a_final_line_without_newline()
+-> Result<(), Box<dyn Error>> {
+    let root = tempdir()?;
+    let path = root.path().join("traffic.jsonl");
+    let store = TrafficStore::default();
+    store.record(record(21_000, 100));
+    store.save(&path)?;
+    OpenOptions::new()
+        .append(true)
+        .open(&path)?
+        .write_all(b"\xff{\n")?;
+    store.record(record(31_000, 200));
+    store.save(&path)?;
+    let data = fs::read(&path)?;
+    fs::write(&path, data.strip_suffix(b"\n").ok_or("missing newline")?)?;
+
+    let restored = TrafficStore::load_at(&path, 31_000);
+    let recent = restored.snapshot_at(31_000).recent_requests;
+    assert_eq!(
+        recent
+            .iter()
+            .map(|event| event.raw_bytes)
+            .collect::<Vec<_>>(),
+        [100, 200]
+    );
+    assert_eq!(lock(&restored.state).buckets.len(), 2);
+    Ok(())
+}
+
+#[test]
 fn persisted_traffic_ignores_a_damaged_utf8_tail() -> Result<(), Box<dyn Error>> {
     let root = tempdir()?;
     let path = root.path().join("traffic.jsonl");

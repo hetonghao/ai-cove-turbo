@@ -60,7 +60,6 @@ use std::{
     time::Duration,
 };
 
-use proxy::ConnectionSnapshot;
 use runtime::{AppRuntime, AppStatus, RuntimePaths};
 #[cfg(target_os = "macos")]
 use tauri::menu::{IconMenuItem, NativeIcon};
@@ -126,7 +125,6 @@ pub fn run() -> tauri::Result<()> {
         .invoke_handler(tauri::generate_handler![
             get_app_status,
             reset_route_metrics,
-            get_connection_snapshot,
             update_model_policy,
             // Fast 暂停：随平台需求恢复设置指令。
             // set_model_fast,
@@ -386,8 +384,13 @@ fn quit_after_restore(app: &AppHandle) {
 }
 
 #[tauri::command]
-async fn get_app_status(runtime: State<'_, Arc<AppRuntime>>) -> Result<AppStatus, String> {
-    Ok(runtime.status().await)
+async fn get_app_status(
+    runtime: State<'_, Arc<AppRuntime>>,
+    include_connections: Option<bool>,
+) -> Result<AppStatus, String> {
+    Ok(runtime
+        .status_with_connections(include_connections.unwrap_or_default())
+        .await)
 }
 
 #[tauri::command]
@@ -397,13 +400,6 @@ async fn reset_route_metrics(runtime: State<'_, Arc<AppRuntime>>) -> Result<AppS
         .await
         .map_err(|error| error.to_string())?;
     Ok(runtime.status().await)
-}
-
-#[tauri::command]
-async fn get_connection_snapshot(
-    runtime: State<'_, Arc<AppRuntime>>,
-) -> Result<ConnectionSnapshot, String> {
-    Ok(runtime.connection_snapshot().await)
 }
 
 #[tauri::command]

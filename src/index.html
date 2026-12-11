@@ -266,6 +266,10 @@
               <div class="b-image-row" data-image-lossy hidden><div><label for="image-format">输出格式</label><p id="image-format-hint">自动时，有透明部分的图片用 PNG，其余用 JPEG。</p></div><select id="image-format" name="format" aria-describedby="image-format-hint"><option value="auto">自动</option><option value="jpeg">JPEG</option><option value="png">PNG</option></select></div>
               <div class="b-image-row" data-image-quality hidden><div><label for="image-quality">JPEG 质量</label><p id="image-quality-hint">越高越清晰，节省的空间越少。</p></div><div class="b-image-value b-image-value--quality"><input id="image-quality" required name="quality" type="range" min="1" max="100" step="1" aria-describedby="image-quality-hint"/><output for="image-quality" data-image-quality-value></output></div></div>
             </div>
+            <div class="b-image-row">
+              <div><label for="image-cache-ttl">图片缓存过期时间（分钟）</label><p id="image-cache-ttl-hint">每次命中重新计时，过期后自动释放。</p></div>
+              <input id="image-cache-ttl" name="cacheTtlMinutes" type="number" min="1" max="1440" step="1" value="15" required aria-describedby="image-cache-ttl-hint" />
+            </div>
             <div class="b-image-cache"><span data-image-cache-summary></span><button type="button" data-image-cache-clear>清空缓存</button></div>
             <p data-image-settings-error role="alert"></p>
           </div>

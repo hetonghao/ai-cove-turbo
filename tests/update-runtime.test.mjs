@@ -52,7 +52,7 @@ async function updateHarness({ preference = {}, initialState = "available", fail
         if (failCheck) return Promise.reject(new Error("offline"));
         status = { updateState: "current", updateMessage: "Turbo 已是最新", updateProgress: 100 };
       }
-      return Promise.resolve(command === "get_connection_snapshot" ? {} : status);
+      return Promise.resolve(status);
     } } },
     localStorage: {
       getItem() { return JSON.stringify(preference); },

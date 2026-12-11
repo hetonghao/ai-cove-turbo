@@ -1448,7 +1448,7 @@ async function liveTailHarness(overrides = {}) {
   const window = {
     __TAURI__: { core: { invoke: async (command) => command === "get_codex_thread_info"
       ? (overrides.threadInfoPromise ?? status)
-      : command === "get_connection_snapshot" ? (connectionSnapshot ?? status) : status } },
+      : { ...status, connectionSnapshot } } },
     location: { href: "tauri://localhost/?tab=live" },
     innerWidth: 1_280,
     innerHeight: 720,
@@ -2110,33 +2110,45 @@ test("走 HTTP 的请求在 hover 气泡中显示无需长连接且能力降级�
 });
 
 test("请求详情在监控快照到达后使用已建立的会话和连接序号", async () => {
+  const connectionSnapshot = {
+    currentConnections: 1,
+    prewarm: 0,
+    boundThreads: [{ id: "S007", threadId: "thread-child", activity: "down", idleSeconds: 0, reclaimPolicy: "threadEnd" }],
+    transitions: [],
+    recentClosed: [],
+  };
+  const request = {
+    id: 1,
+    timestampMs: 1_000,
+    status: 200,
+    path: "/v1/responses",
+    rawBytes: 100,
+    sentBytes: 50,
+    transport: "WS",
+    route: "hybridWs",
+    result: "success",
+    threadId: "thread-child",
+    connectionId: "7",
+  };
   const live = await liveTailHarness({
     enableTooltipRefresh: true,
-    recentRequests: [{
-      id: 1,
-      timestampMs: 1_000,
-      status: 200,
-      path: "/v1/responses",
-      rawBytes: 100,
-      sentBytes: 50,
-      transport: "WS",
-      route: "hybridWs",
-      result: "success",
-      threadId: "thread-child",
-      connectionId: "7",
-    }],
-    connectionSnapshot: {
-      currentConnections: 1,
-      prewarm: 0,
-      boundThreads: [{ id: "S007", threadId: "thread-child", activity: "down", idleSeconds: 0, reclaimPolicy: "threadEnd" }],
-      transitions: [],
-      recentClosed: [],
-    },
+    recentRequests: [request],
+    connectionSnapshot,
     sessionNames: { "thread-child": { name: "子任务", parentName: "主任务", isSubagent: true } },
   });
   await new Promise((resolve) => setImmediate(resolve));
   await new Promise((resolve) => setImmediate(resolve));
   assert.match(live.tooltipHtml(), /<dt>会话\/连接<\/dt><dd>01 · 01<\/dd>/);
+
+  connectionSnapshot.boundThreads = [{ ...connectionSnapshot.boundThreads[0], id: "S008" }];
+  await live.tick();
+  assert.match(live.tooltipHtml(), /<dt>会话\/连接<\/dt><dd>01 · 01<\/dd>/);
+
+  live.setRequests([]);
+  await live.tick();
+  live.setRequests([request]);
+  await live.tick();
+  assert.match(live.tooltipHtml(), /<dt>会话\/连接<\/dt><dd>01 · —<\/dd>/);
 });
 
 test("网络异常 Hover 和键盘聚焦会把提示定位在视口内", async () => {
@@ -2443,7 +2455,7 @@ test("连接摘要持续刷新且两个入口共享面板状态", async () => {
     ? transitionDetails.filter((item) => item.open)
     : transitionDetails;
   const closed = element({ connectionList: "closed" });
-  const closedDensitySession = element({ autoDensity: "", threadId: "thread-density" });
+  const closedDensitySession = element({ autoDensity: "", threadId: "thread-12345678-alpha" });
   closedDensitySession.dataset.density = "full";
   const measuredPart = (kind, fullWidth, compactWidth = fullWidth) => ({
     kind,
@@ -2545,9 +2557,7 @@ test("连接摘要持续刷新且两个入口共享面板状态", async () => {
   const window = {
     __TAURI__: { core: { invoke: async (command) => {
       invoked.push(command);
-      return command === "get_connection_snapshot"
-        ? snapshot
-        : { serviceHealthy: true, configState: "managed", trafficWindows: [], recentRequests: [], sessionNames };
+      return { serviceHealthy: true, configState: "managed", trafficWindows: [], recentRequests: [], sessionNames, connectionSnapshot: snapshot };
     } } },
     location: { href: "tauri://localhost/?tab=live" },
     history: { replaceState() {} },
@@ -2571,7 +2581,7 @@ test("连接摘要持续刷新且两个入口共享面板状态", async () => {
   await runApp(source, { document, Error, window, URL, Intl, getComputedStyle });
   await new Promise((resolve) => setImmediate(resolve));
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(invoked, ["get_app_status", "get_connection_snapshot"]);
+  assert.deepEqual(invoked, ["get_app_status"]);
   assert.equal(summaryUp.textContent, "2");
   assert.equal(summaryDown.textContent, "2");
   assert.equal(summaryIdle.textContent, "2");
@@ -2762,7 +2772,7 @@ test("连接摘要持续刷新且两个入口共享面板状态", async () => {
   transitionDetails[0].open = true;
   await onTick();
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(invoked.slice(-2), ["get_app_status", "get_connection_snapshot"]);
+  assert.equal(invoked.at(-1), "get_app_status");
   assert.equal(transitionDetails[0].dataset.transitionId, "T003");
   assert.equal(transitionDetails[0].open, true);
 
@@ -3400,35 +3410,32 @@ test("页面隐藏时暂停状态与连接摘要轮询并在恢复可见后立�
     querySelectorAll() { return []; },
   };
   const window = {
-    __TAURI__: { core: { invoke: async (command) => {
-      invokes.push(command);
-      return command === "get_connection_snapshot"
-        ? { currentConnections: 0, prewarm: 0, boundThreads: [], transitions: [], recentClosed: [] }
-        : {};
+    __TAURI__: { core: { invoke: async (command, args) => {
+      invokes.push([command, args?.includeConnections]);
+      return { connectionSnapshot: { currentConnections: 0 } };
     } } },
     location: { href: "tauri://localhost/?tab=live" },
     history: { replaceState() {} },
     addEventListener() {},
-    setInterval(handler) { onTick = handler; },
+    setInterval(handler) { onTick = handler; return 1; },
+    clearInterval(id) { assert.equal(id, 1); onTick = null; },
   };
 
   await runApp(source, { document, window, URL, Intl });
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(invokes, ["get_app_status", "get_connection_snapshot"]);
+  assert.deepEqual(invokes, [["get_app_status", true]]);
+  assert.equal(typeof onTick, "function");
 
   document.hidden = true;
-  await onTick();
-  assert.deepEqual(invokes, ["get_app_status", "get_connection_snapshot"]);
+  onVisibilityChange();
+  assert.equal(onTick, null);
+  assert.deepEqual(invokes, [["get_app_status", true]]);
 
   document.hidden = false;
   onVisibilityChange();
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(invokes, [
-    "get_app_status",
-    "get_connection_snapshot",
-    "get_app_status",
-    "get_connection_snapshot",
-  ]);
+  assert.deepEqual(invokes, [["get_app_status", true], ["get_app_status", true]]);
+  assert.equal(typeof onTick, "function");
 });
 
 test("上游发现列表支持本地筛选并按手动创建默认参数初始化模型能力", async () => {

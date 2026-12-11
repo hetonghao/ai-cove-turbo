@@ -268,6 +268,10 @@ impl Metrics {
         self.traffic.save(path)
     }
 
+    pub(crate) async fn wait_for_traffic_changes(&self) {
+        self.traffic.wait_for_changes().await;
+    }
+
     pub(crate) fn compact_traffic(&self, path: &Path) -> std::io::Result<()> {
         self.traffic.compact(path)
     }
