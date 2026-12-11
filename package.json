@@ -1,6 +1,6 @@
 {
   "name": "ai-cove-turbo",
-  "version": "2.2.2",
+  "version": "2.2.3",
   "private": true,
   "scripts": {
     "desktop:dev": "tauri dev",
