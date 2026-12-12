@@ -47,7 +47,7 @@ mod hybrid;
 mod hybrid_pool;
 #[path = "model_policy.rs"]
 mod model_policy;
-pub(crate) use model_policy::{ModelPolicyStatus, ModelPolicyUpdate};
+pub(crate) use model_policy::{ModelPolicyStatus, ModelPolicyStore, ModelPolicyUpdate};
 pub(crate) use transport_capability::CapabilityModelStatus;
 #[cfg(test)]
 pub(crate) use transport_capability::CapabilityTransport;
@@ -1142,13 +1142,14 @@ impl CapabilityProbe {
 
 #[cfg(test)]
 pub(crate) async fn start_proxy(options: ProxyOptions) -> Result<ProxyHandle, ProxyError> {
-    start_proxy_with_policy(options, None, None).await
+    let policy = ModelPolicyStore::automatic(PathBuf::from("ai_cove_turbo_model_policy.json"));
+    start_proxy_with_policy(options, policy, None).await
 }
 
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn start_proxy_with_policy(
     options: ProxyOptions,
-    model_policy_path: Option<std::path::PathBuf>,
+    model_policy: ModelPolicyStore,
     codex_config_path: Option<std::path::PathBuf>,
 ) -> Result<ProxyHandle, ProxyError> {
     let listener = bind_loopback(options.listen_port).await?;
@@ -1169,13 +1170,11 @@ pub(crate) async fn start_proxy_with_policy(
     let private_tls_config = PrivateTlsConfig::new(Arc::new(private_tls_config));
     let hybrid_pool =
         hybrid_pool::HybridPool::new(private_tls_config.clone(), Arc::clone(&options.metrics));
-    let model_policy_path =
-        model_policy_path.unwrap_or_else(|| PathBuf::from("ai_cove_turbo_model_policy.json"));
-    let capability_snapshot_path = model_policy_path.parent().map_or_else(
+    let capability_snapshot_path = model_policy.path.parent().map_or_else(
         || PathBuf::from(transport_capability::CAPABILITY_SNAPSHOT_FILE),
         |parent| parent.join(transport_capability::CAPABILITY_SNAPSHOT_FILE),
     );
-    let model_policy = Arc::new(model_policy::ModelPolicyStore::new(model_policy_path));
+    let model_policy = Arc::new(model_policy);
     let mut startup_auth_headers = if options.ai_cove_private_websocket_zstd {
         codex_config_path
             .as_deref()
@@ -1461,6 +1460,7 @@ async fn proxy_http_with_control(
         .as_ref()
         .and_then(crate::image_processing::Report::marker);
     metadata.image_compression = report;
+    metadata.body_bytes = Some(raw_body.len());
     let should_compress = state.compression_enabled.load(Ordering::Relaxed) && is_json;
     let (outbound_body, compressed) = if should_compress {
         match CompressionScheduler::shared()
@@ -4033,7 +4033,7 @@ data: {"type":"response.completed"}
                 listen_port: 0,
                 max_request_body_bytes: 1024 * 1024,
             },
-            Some(directory.path().join("policy.json")),
+            ModelPolicyStore::automatic(directory.path().join("policy.json")),
             None,
         )
         .await?;

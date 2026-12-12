@@ -101,6 +101,8 @@ pub(crate) struct RequestEvent {
     status: u16,
     path: String,
     raw_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    body_bytes: Option<usize>,
     sent_bytes: u64,
     transport: TrafficTransport,
     result: TrafficResult,
@@ -120,6 +122,8 @@ pub(crate) struct RequestEvent {
     duration_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -145,9 +149,11 @@ impl RequestEvent {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RequestMetadata {
+    pub(crate) body_bytes: Option<usize>,
     pub(crate) image_compression: Option<crate::image_processing::Report>,
     pub(crate) platform_request_id: Option<String>,
     pub(crate) model: Option<String>,
+    pub(crate) reasoning_effort: Option<String>,
     pub(crate) thread_id: Option<String>,
     pub(crate) session_id: Option<String>,
     pub(crate) connection_id: Option<String>,
@@ -171,8 +177,16 @@ pub(crate) fn request_metadata(headers: &axum::http::HeaderMap, payload: &[u8]) 
     let header_session_id = header_string(headers, "session-id");
 
     RequestMetadata {
-        image_compression: None,
-        platform_request_id: None,
+        reasoning_effort: value
+            .as_ref()
+            .and_then(|body| {
+                body.pointer("/reasoning/effort")
+                    .or_else(|| body.get("reasoning_effort"))
+            })
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|effort| !effort.is_empty())
+            .map(str::to_owned),
         model: object
             .and_then(|object| object.get("model"))
             .and_then(serde_json::Value::as_str)
@@ -202,7 +216,6 @@ pub(crate) fn request_metadata(headers: &axum::http::HeaderMap, payload: &[u8]) 
             .or(header_session_id.as_deref())
             .filter(|value| !value.trim().is_empty())
             .map(str::to_owned),
-        connection_id: None,
         temporary_name: (payload.len() <= 1_048_576)
             .then(|| {
                 value
@@ -210,6 +223,7 @@ pub(crate) fn request_metadata(headers: &axum::http::HeaderMap, payload: &[u8]) 
                     .and_then(super::session_name_hint::from_value)
             })
             .flatten(),
+        ..RequestMetadata::default()
     }
 }
 
@@ -492,6 +506,7 @@ impl TrafficStore {
             status: record.status,
             path: record.path.to_owned(),
             raw_bytes: record.raw_bytes,
+            body_bytes: metadata.as_ref().and_then(|item| item.body_bytes),
             sent_bytes: record.sent_bytes,
             transport: record.transport,
             result: record.result,
@@ -505,6 +520,9 @@ impl TrafficStore {
             first_token_ms,
             duration_ms,
             model: metadata.as_ref().and_then(|item| item.model.clone()),
+            reasoning_effort: metadata
+                .as_ref()
+                .and_then(|item| item.reasoning_effort.clone()),
             thread_id: metadata.as_ref().and_then(|item| item.thread_id.clone()),
             session_id: metadata.as_ref().and_then(|item| item.session_id.clone()),
             connection_id: metadata

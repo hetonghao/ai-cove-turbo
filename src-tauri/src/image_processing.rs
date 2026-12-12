@@ -115,6 +115,8 @@ impl Settings {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ImageDetail {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) quality: Option<u8>,
     pub(crate) from: String,
     pub(crate) to: String,
     pub(crate) before: usize,
@@ -530,16 +532,16 @@ impl Processor {
                 report.hits += usize::from(hit);
                 report.before += before;
                 report.after += after;
-                if report.details.len() < 16 {
-                    report.details.push(ImageDetail {
-                        from: mime.to_owned(),
-                        to: result.mime.to_owned(),
-                        before,
-                        after,
-                        cached: hit,
-                        reason: result.reason.to_owned(),
-                    });
-                }
+                report.details.push(ImageDetail {
+                    quality: (result.mime == "image/jpeg" && after < before)
+                        .then_some(settings.quality),
+                    from: mime.to_owned(),
+                    to: result.mime.to_owned(),
+                    before,
+                    after,
+                    cached: hit,
+                    reason: result.reason.to_owned(),
+                });
             }
         }
         if report.count == 0 {

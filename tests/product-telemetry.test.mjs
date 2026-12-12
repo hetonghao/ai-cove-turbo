@@ -36,6 +36,10 @@ test("流量超过 1000 MB 自动升级到 GB，保留两位小数", async () =>
   assert.equal(window.TurboTelemetry.formatBytes(50_000_000), "50.00 MB");
   assert.equal(window.TurboTelemetry.formatBytes(1_000_000_000), "1.00 GB");
   assert.equal(window.TurboTelemetry.formatBytes(9_830_480_000), "9.83 GB");
+  assert.equal(window.TurboTelemetry.formatBytePair(4_450_000, 923_700), "4.45→0.92 MB");
+  assert.equal(window.TurboTelemetry.formatBytePair(750, 1_500), "0.75→1.50 KB");
+  assert.equal(window.TurboTelemetry.formatBytePair(120, 60), "120→60 B");
+  assert.equal(window.TurboTelemetry.formatBytePair(1_000_000_000, 800), "1.00→<0.01 GB");
 });
 
 test("正式前端用 Tauri 业务数据渲染实时终端，且错误结果覆盖 101 状态", async () => {
@@ -166,11 +170,11 @@ test("正式前端用 Tauri 业务数据渲染实时终端，且错误结果覆�
   const policyRow = requestRows.find((row) => row.includes("/v1/policy")) ?? "";
   assert.match(policyRow, />压缩 HTTP<\/span>/);
   assert.match(policyRow, /<dt>路由<\/dt><dd>策略 → 压缩 HTTP<\/dd>/);
-  assert.match(policyRow, /<dt>会话\/连接<\/dt><dd>— · —（无需长连接）<\/dd>/);
+  assert.doesNotMatch(policyRow, /会话\/连接|无需长连接/);
   const capabilityRow = requestRows.find((row) => row.includes("/v1/capability")) ?? "";
   assert.match(capabilityRow, />压缩 HTTP<\/span>/);
   assert.match(capabilityRow, /<dt>路由<\/dt><dd>自动 → 压缩 HTTP<\/dd>/);
-  assert.match(capabilityRow, /<dt>会话\/连接<\/dt><dd>— · —（无需长连接）<\/dd>/);
+  assert.doesNotMatch(capabilityRow, /会话\/连接|无需长连接/);
   assert.match(requestRows.find((row) => row.includes("/v1/large")) ?? "", />大请求 HTTP<\/span>/);
   assert.match(failedRow, /c-request-status c-request-status--error">101<\/span>/);
   assert.match(failedRow, /c-transport c-transport--error">.*Hybrid WS.*请求失败/);

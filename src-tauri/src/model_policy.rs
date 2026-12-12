@@ -68,8 +68,9 @@ struct StoreState {
 }
 
 #[derive(Debug)]
-pub(super) struct ModelPolicyStore {
-    path: PathBuf,
+pub(crate) struct ModelPolicyStore {
+    pub(super) path: PathBuf,
+    automatic_only: bool,
     state: Mutex<StoreState>,
     // fast_models: Mutex<BTreeSet<String>>,
 }
@@ -158,6 +159,19 @@ impl ModelPolicy {
 }
 
 impl ModelPolicyStore {
+    // 桌面端按模型能力自动选路。旧策略文件可能仍在事务恢复日志中，启动时不改写它。
+    pub(crate) fn automatic(path: PathBuf) -> Self {
+        Self {
+            path,
+            automatic_only: true,
+            state: Mutex::new(StoreState {
+                policy: ModelPolicy::default(),
+                reason: None,
+            }),
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn new(path: PathBuf) -> Self {
         let (policy, reason) = ModelPolicy::load(&path, None);
         /*
@@ -171,6 +185,7 @@ impl ModelPolicyStore {
         */
         Self {
             path,
+            automatic_only: false,
             state: Mutex::new(StoreState { policy, reason }),
             // fast_models: Mutex::new(fast_models),
         }
@@ -244,6 +259,9 @@ impl ModelPolicyStore {
     */
 
     pub(super) fn reload(&self) -> ModelPolicy {
+        if self.automatic_only {
+            return ModelPolicy::default();
+        }
         let mut state = lock(&self.state);
         let (policy, reason) = ModelPolicy::load(&self.path, Some(&state.policy));
         if reason.is_none() {
@@ -268,6 +286,10 @@ impl ModelPolicyStore {
     }
 
     pub(super) fn update(&self, update: ModelPolicyUpdate) -> Result<ModelPolicyStatus, String> {
+        if self.automatic_only && (update.default_transport != "auto" || !update.models.is_empty())
+        {
+            return Err("模型传输方式已统一为自动，请刷新后重试。".to_owned());
+        }
         let source = serde_json::json!({
             "version": POLICY_VERSION,
             "default_transport": update.default_transport,
@@ -367,6 +389,30 @@ mod tests {
         Ok(())
     }
     */
+
+    #[test]
+    fn managed_transport_ignores_legacy_overrides_even_after_reload() -> std::io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("policy.json");
+        let legacy =
+            r#"{"version":1,"default_transport":"http","models":{"test":{"transport":"http"}}}"#;
+        fs::write(&path, legacy)?;
+        let store = ModelPolicyStore::automatic(path.clone());
+        assert_eq!(store.status().default_transport, "auto");
+        assert!(store.status().models.is_empty());
+        assert_eq!(store.reload().transport_for(Some("test")), Transport::Auto);
+        assert_eq!(store.reload().transport_for(None), Transport::Auto);
+        assert!(
+            store
+                .update(ModelPolicyUpdate {
+                    default_transport: "http".to_owned(),
+                    models: Default::default(),
+                })
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(path)?, legacy);
+        Ok(())
+    }
 
     #[test]
     fn exact_model_match_defaults_to_auto() {

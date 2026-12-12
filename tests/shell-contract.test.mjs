@@ -285,7 +285,7 @@ test("模型目录页面保留 Codex 可见性语义并提供稳定拖拽保存"
   assert.match(configPanel, /b-model-catalog b-model-catalog--wide/);
   assert.doesNotMatch(globalSettings, /data-model-catalog-list/);
   assert.match(configPanel, /data-model-catalog-info/);
-  assert.match(configPanel, /选择显示给 Codex 的模型，并设置每个模型的传输方式。/);
+  assert.match(configPanel, /选择显示给 Codex 的模型，拖动调整优先级。/);
   assert.match(configPanel, /data-action="save-model-settings"[^>]*disabled/);
   assert.match(configPanel, /data-action="undo-model-settings"[^>]*disabled/);
   assert.match(configPanel, /data-model-catalog-restart/);
@@ -321,10 +321,8 @@ test("模型目录页面保留 Codex 可见性语义并提供稳定拖拽保存"
   assert.match(app, /rootUnavailableAt/);
   assert.doesNotMatch(configPanel, /data-action="sync-model-catalog"|同步根目录/);
   assert.match(app, /class="b-model-row" draggable="false"/);
-  assert.match(app, /class="b-transport-toggle" role="group"/);
-  assert.match(app, /data-model-transport="auto"/);
-  assert.match(app, /data-model-transport="http"/);
-  assert.match(app, /aria-pressed="\$\{String\(transport === "auto"\)\}"/);
+  assert.doesNotMatch(app, /b-transport-toggle|data-model-transport|update_model_policy|modelPolicyDraft/);
+  assert.match(app, /automaticPolicy = \{ defaultTransport: "auto", models: \{\} \}/);
   assert.doesNotMatch(app, /data-model-visibility[^-]/);
   assert.match(app, /document\.addEventListener\("drop"/);
   assert.match(app, /document\.addEventListener\("pointerdown"/);
@@ -375,14 +373,13 @@ test("模型目录页面保留 Codex 可见性语义并提供稳定拖拽保存"
   assert.match(css, /\.b-model-row\.is-dragging::after[\s\S]*?border:\s*1px dashed/);
   assert.match(css, /\.b-model-row\.is-drop-target::after[\s\S]*?border:\s*2px dashed var\(--b-accent\)/);
   assert.doesNotMatch(css, /\.b-model-catalog__list\s*\{[^}]*overflow:\s*visible;/);
-  assert.match(css, /\.b-model-editor__efforts\s*\{[\s\S]*?grid-template-columns:\s*repeat\(6, max-content\);[\s\S]*?justify-content:\s*space-between;/);
-  assert.match(css, /\.b-model-editor__efforts label\s*\{[\s\S]*?font-size:\s*0\.62rem;[\s\S]*?white-space:\s*nowrap;/);
-  assert.match(css, /\.b-model-editor__efforts label\s*\{[\s\S]*?min-width:\s*max-content;/);
+  assert.match(css, /\.b-model-editor__efforts\s*\{[^}]*grid-template-columns:\s*repeat\(6, minmax\(0, 1fr\)\)/);
+  assert.match(css, /\.b-model-editor__efforts\s*\{[^}]*grid-template-columns:\s*repeat\(3, minmax\(0, 1fr\)\)/);
+  assert.match(css, /\.b-model-editor__efforts label:has\(:focus-visible\)/);
   assert.match(css, /\.b-model-dialog__surface\s*\{[\s\S]*?block-size:\s*min\(760px, calc\(100dvh - 28px\)\);[\s\S]*?grid-template-rows:\s*auto minmax\(0, 1fr\) auto auto;/);
   assert.match(css, /\.b-model-discovery__list\s*\{[\s\S]*?min-height:\s*0;[\s\S]*?max-height:\s*none;[\s\S]*?overflow-y:\s*auto;/);
-  assert.match(css, /\.b-transport-toggle\s*\{[\s\S]*?border:\s*1px solid var\(--b-line\);/);
-  assert.match(css, /\.b-transport-toggle__option\[aria-pressed="true"\]\s*\{[\s\S]*?color:\s*var\(--b-accent\);[\s\S]*?background:\s*var\(--b-accent-soft\);/);
-  assert.match(css, /\.b-transport-toggle__option:focus-visible\s*\{[\s\S]*?outline:\s*2px solid var\(--b-accent\);/);
+  assert.doesNotMatch(css, /b-transport-toggle|turbo-model-transport/);
+  assert.match(css, /grid-template-areas: "identity details capability"/);
   assert.match(rust, /get_model_catalog/);
   assert.match(rust, /update_model_catalog/);
 });
@@ -404,7 +401,7 @@ test("模型目录支持上游发现、编辑向导与完整能力字段", async
   assert.match(html, /data-model-field="context-window"/);
   assert.doesNotMatch(html, /data-model-field="max-context-window"/);
   assert.match(html, /data-model-field="reasoning-effort"/);
-  assert.match(html, /<legend>思考<\/legend>/);
+  assert.match(html, /支持的思考强度/);
   assert.match(html, /data-model-efforts/);
   assert.match(html, /data-model-editor-action="save">保存/);
   assert.match(html, /data-model-editor-action="undo">撤销修改/);
@@ -441,12 +438,13 @@ test("模型发现支持单项导入并保护已存在模型", async () => {
   const html = await readFile(new URL("index.html", sourceUrl), "utf8");
   const app = await readFile(new URL("app.js", sourceUrl), "utf8");
 
-  assert.match(app, /importDiscoveredModel\(/);
+  assert.match(app, /importDiscoveredModels\(importButton\.dataset\.modelImport\)/);
   assert.match(app, /data-model-import=/);
   assert.match(app, /escapeHtml\(model\.slug\)/);
-  assert.match(app, /disabled data-existing="true"/);
-  assert.match(app, /importableCount/);
-  assert.match(html, /disabled hidden aria-disabled="true" data-action="import-all-models"/);
+  assert.match(app, /data-existing="true"/);
+  assert.match(app, /!existing\.has\(slug\)/);
+  assert.match(html, /disabled data-action="import-all-models"/);
+  assert.match(html, /data-model-select-all/);
   assert.match(app, /editorTouchedFields/);
   assert.match(app, /result\.fieldSources\[field\] = changed/);
 });
@@ -466,10 +464,10 @@ test("模型编辑器收敛为必需字段与高级配置", async () => {
   assert.doesNotMatch(html, /data-model-field="context-window-number"/);
   assert.match(html, /data-model-efforts/);
   assert.match(html, /data-model-field="description"/);
-  assert.match(html, /data-model-field="transport"/);
+  assert.doesNotMatch(html, /data-model-field="transport"/);
   assert.match(app, /data-model-context-preset/);
   assert.match(css, /\.b-model-editor__value-row\s*\{[\s\S]*?display:\s*flex;[\s\S]*?align-items:\s*center;/);
-  assert.match(css, /\.b-model-editor__value-row > input\s*\{[\s\S]*?width:\s*auto;[\s\S]*?flex:\s*1 1 0;/);
+  assert.match(css, /\.b-model-editor__value-row > input:not\(\[type="checkbox"\]\)\s*\{[^}]*width:\s*auto;[^}]*flex:\s*1 1 0;/);
   assert.match(css, /\.b-model-editor__presets\s*\{[\s\S]*?display:\s*flex;[\s\S]*?flex:\s*0 0 auto;[\s\S]*?white-space:\s*nowrap;/);
 });
 
@@ -590,12 +588,13 @@ test("窄屏版本栏仍显示完整更新结果", async () => {
 });
 
 test("顶部 Tab 使用单一滑动指示器表达当前位置", async () => {
+  const html = await readFile(new URL("index.html", sourceUrl), "utf8");
   const css = await readFile(new URL("styles.css", sourceUrl), "utf8");
 
-  assert.match(css, /\.turbo-tabs::before/);
-  assert.match(css, /body\[data-active-tab="statistics"\] \.turbo-tabs::before/);
-  assert.match(css, /body\[data-active-tab="config"\] \.turbo-tabs::before/);
-  assert.match(css, /transform var\(--speed-standard\) var\(--ease-out\)/);
+  assert.equal(html.match(/class="turbo-tab-indicator" aria-hidden="true"/g)?.length, 1);
+  assert.equal(html.match(/class="turbo-tab-label"/g)?.length, 3);
+  assert.doesNotMatch(css, /\.turbo-tabs::before/);
+  assert.match(css, /\.turbo-tab-indicator\s*\{\s*background-color: var\(--turbo-accent\)/);
   assert.match(css, /@media \(prefers-reduced-motion: reduce\)/);
 });
 

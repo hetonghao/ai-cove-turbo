@@ -301,6 +301,7 @@ fn record_websocket_outcome(session: &mut Session, status: u16, failure_reason: 
         None => (TrafficResult::Success, None),
     };
     let metadata = session.request_metadata.clone().map(|mut metadata| {
+        metadata.body_bytes = Some(receipt.body_bytes);
         metadata.connection_id.clone_from(&session.connection_id);
         metadata
     });

@@ -167,7 +167,8 @@ async fn start_test_proxy_with_policy(
         max_request_body_bytes: 64 * 1024 * 1024,
     };
     let policy_path = policy_path.unwrap_or_else(|| server.directory.path().join("policy.json"));
-    let proxy = start_proxy_with_policy(options, Some(policy_path), None)
+    let policy = crate::proxy::ModelPolicyStore::new(policy_path);
+    let proxy = start_proxy_with_policy(options, policy, None)
         .await
         .map_err(io::Error::other)?;
     Ok((proxy, metrics))

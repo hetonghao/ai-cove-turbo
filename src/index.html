@@ -50,9 +50,12 @@
         </div>
 
         <nav class="turbo-tabs" role="tablist" aria-label="Turbo 页面">
-          <button id="tab-live" class="turbo-tab" type="button" role="tab" aria-selected="true" aria-controls="panel-live" tabindex="0" data-tab="live">实时</button>
-          <button id="tab-statistics" class="turbo-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-statistics" tabindex="-1" data-tab="statistics">统计</button>
-          <button id="tab-config" class="turbo-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-config" tabindex="-1" data-tab="config">配置</button>
+          <button id="tab-live" class="turbo-tab" type="button" role="tab" aria-selected="true" aria-controls="panel-live" tabindex="0" data-tab="live">
+            <span class="turbo-tab-label">实时</span>
+            <span class="turbo-tab-indicator" aria-hidden="true"></span>
+          </button>
+          <button id="tab-statistics" class="turbo-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-statistics" tabindex="-1" data-tab="statistics"><span class="turbo-tab-label">统计</span></button>
+          <button id="tab-config" class="turbo-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-config" tabindex="-1" data-tab="config"><span class="turbo-tab-label">配置</span></button>
         </nav>
 
         <span class="turbo-shell__meta turbo-shell__background-note">关闭窗口仍在后台运行</span>
@@ -121,7 +124,7 @@
                   <div class="c-terminal__body">
                     <div class="c-terminal__window" role="region" aria-label="实时请求列表" tabindex="0">
                       <table class="c-terminal-table">
-                        <thead><tr><th scope="col">时间</th><th scope="col">状态</th><th scope="col">请求</th><th scope="col">原始 → 发送</th><th scope="col">传输方式</th><th scope="col">节省率</th></tr></thead>
+                        <thead><tr><th scope="col">时间</th><th scope="col">状态</th><th scope="col">模型</th><th scope="col">原始 → 发送</th><th scope="col">传输方式</th><th scope="col">节省率</th></tr></thead>
                         <tbody data-request-stream></tbody>
                       </table>
                       <p class="c-terminal__empty" data-stream-empty>等待第一条真实请求。</p>
@@ -199,7 +202,7 @@
 
         <section id="panel-config" class="tab-panel variant variant--b" role="tabpanel" aria-labelledby="tab-config" data-panel="config" hidden>
           <header class="b-version-bar" aria-labelledby="b-version-title">
-            <div class="c-product"><span class="c-prompt" aria-hidden="true">//</span><strong id="b-version-title">AI COVE TURBO</strong><span class="c-prompt">/ SETTING</span><span class="c-version">v2.2.3</span></div>
+            <div class="c-product"><span class="c-prompt" aria-hidden="true">//</span><strong id="b-version-title">AI COVE TURBO</strong><span class="c-prompt">/ SETTING</span><span class="c-version">v2.3.0</span></div>
             <div class="c-topbar__right">
               <span class="b-version-bar__status"><strong data-state="update-state">尚未检查</strong><span data-state="update-message" aria-live="polite">尚未检查更新</span><span class="b-version-bar__current-mark" data-update-current-mark aria-hidden="true" hidden><svg viewBox="0 0 16 16" focusable="false"><path pathLength="1" d="m2.5 8.4 3.2 3.1 7.3-7" /></svg></span><b class="b-version-bar__percent is-conditional" data-state="update-progress" data-visible="update-progress" hidden>0%</b></span>
               <div class="b-version-bar__actions"><button type="button" data-action="check-for-updates">检查更新</button><button class="is-conditional" type="button" data-action="install-update" data-visible="install-update" hidden>安装更新</button></div>
@@ -210,7 +213,10 @@
             <div class="b-config-page">
               <header class="b-config-page__header">
                 <div class="b-config-view-tabs" role="tablist" aria-label="配置工作区">
-                  <button id="config-view-settings" type="button" role="tab" aria-selected="true" aria-controls="config-view-panel-settings" data-config-view="settings" tabindex="0"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="8" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="10" cy="18" r="2"/></svg><span>运行偏好</span></button>
+                  <button id="config-view-settings" type="button" role="tab" aria-selected="true" aria-controls="config-view-panel-settings" data-config-view="settings" tabindex="0">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="8" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="10" cy="18" r="2"/></svg><span>运行偏好</span>
+                    <span class="b-config-view-indicator" aria-hidden="true"></span>
+                  </button>
                   <button id="config-view-catalog" type="button" role="tab" aria-selected="false" aria-controls="config-view-panel-catalog" data-config-view="catalog" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 12 9 5 9-5M3 16l9 5 9-5"/></svg><span>模型候选</span><b data-model-catalog-count>0</b></button>
                   <button id="config-view-skills" type="button" role="tab" aria-selected="false" aria-controls="config-view-panel-skills" data-config-view="skills" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4V3a3 3 0 0 1 6 0v1h4a1 1 0 0 1 1 1v4h1a3 3 0 0 1 0 6h-1v4a1 1 0 0 1-1 1h-4v-1a3 3 0 0 0-6 0v1H5a1 1 0 0 1-1-1v-4h1a3 3 0 0 0 0-6H4V5a1 1 0 0 1 1-1Z" transform="translate(1 1) scale(.9)"/></svg><span>Skills</span><b data-skills-count>0</b></button>
                 </div>
@@ -295,10 +301,17 @@
               </div>
               <div id="config-view-panel-catalog" class="b-config-view" data-config-view-panel="catalog" role="tabpanel" aria-labelledby="config-view-catalog" hidden>
                 <section class="b-model-catalog b-model-catalog--wide turbo-tilt-bubble" data-tilt-only aria-labelledby="b-model-catalog-title">
-                  <header class="b-config-heading b-config-heading--catalog"><div><p class="eyebrow">MODEL CATALOG</p><h2 id="b-model-catalog-title">模型候选</h2><p>选择显示给 Codex 的模型，并设置每个模型的传输方式。</p><!-- Fast 暂停：平台再次需要时恢复说明。
+                  <header class="b-config-heading b-config-heading--catalog"><div><p class="eyebrow">MODEL CATALOG</p><h2 id="b-model-catalog-title">模型候选</h2><p>选择显示给 Codex 的模型，拖动调整优先级。</p><!-- Fast 暂停：平台再次需要时恢复说明。
                     <p id="model-fast-description" class="b-model-catalog__fast-note">启用 Fast 模式，速度提升约1.5倍至2.5倍（因模型而异），价格也会成倍提升，具体数据请参考官方口径或 AI Cove 平台实际请求倍率。<span data-model-fast-unavailable hidden>当前上游不是 AI Cove，Fast 模式不可用。</span></p>
                   --></div><div class="b-catalog-review-actions"><button type="button" class="b-catalog-review-open" data-model-differences="" aria-haspopup="dialog" aria-controls="catalog-differences-dialog">查看差异 <span data-catalog-difference-total>0</span></button><button class="b-model-catalog__info" type="button" data-model-catalog-info aria-label="查看模型候选源文件及根目录同步状态" data-tooltip="模型候选源文件：正在读取">!</button></div></header>
-                  <div class="b-model-catalog__toolbar"><span><strong data-model-catalog-visible-count>0</strong> / <span data-model-catalog-total-count>0</span> 个候选显示给 Codex</span><span class="b-model-catalog__meta" data-model-catalog-meta></span><div class="b-model-catalog__toolbar-actions"><button type="button" data-action="discover-models">从上游发现</button><button type="button" data-action="create-model">添加模型</button></div></div>
+                  <div class="b-model-catalog__toolbar">
+                    <span><strong data-model-catalog-visible-count>0</strong> / <span data-model-catalog-total-count>0</span> 个候选显示给 Codex</span>
+                    <span class="b-model-catalog__meta" data-model-catalog-meta></span>
+                    <div class="b-model-catalog__toolbar-actions">
+                      <button type="button" data-action="discover-models" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m12 12 6-6M12 7a5 5 0 1 0 5 5"/></svg>从上游发现</button>
+                      <button type="button" data-action="create-model" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>添加模型</button>
+                    </div>
+                  </div>
                   <div class="b-model-catalog__list" data-model-catalog-list aria-live="polite"></div>
                   <p id="model-catalog-status" class="b-model-catalog__message" data-model-catalog-message role="status" aria-live="polite"></p>
                   <div class="b-model-catalog__actions" data-model-catalog-actions hidden>
@@ -318,25 +331,74 @@
                     <footer><div><span data-review-selection role="status">未选择项目</span></div><button type="button" data-review-reload hidden>重新读取</button><button type="button" class="b-differences__save" data-review-save disabled>保存选择</button></footer>
                   </div>
                 </dialog>
-                <dialog class="b-model-dialog" data-model-discovery aria-labelledby="b-model-discovery-title">
-                  <form method="dialog" class="b-model-dialog__surface">
-                    <header><div><p class="eyebrow">UPSTREAM DISCOVERY</p><h2 id="b-model-discovery-title">当前密钥可用模型</h2><p data-model-discovery-summary>只读取当前受管 Provider 返回的模型，不显示 API Key。</p></div><button type="button" class="b-model-dialog__close" data-model-dialog-close="discovery" aria-label="关闭模型发现">×</button></header>
-                    <div class="b-model-discovery__filter"><input type="search" data-model-discovery-filter placeholder="筛选模型（ID 或名称）..." autocomplete="off" spellcheck="false" /></div>
-                    <div class="b-model-discovery__list" data-model-discovery-list></div>
-                    <footer><button type="button" disabled hidden aria-disabled="true" data-action="import-all-models">全部已在目录</button><button type="button" data-model-dialog-close="discovery">关闭</button></footer>
-                  </form>
-                </dialog>
-                <dialog class="b-model-dialog" data-model-editor aria-labelledby="b-model-editor-title">
-                  <form method="dialog" class="b-model-dialog__surface" data-model-editor-form>
-                    <header><div><p class="eyebrow">MODEL ENTRY</p><h2 id="b-model-editor-title">配置模型</h2><p data-model-editor-summary>字段来源会随目录一起保留在 Turbo 元数据中。</p></div><button type="button" class="b-model-dialog__close" data-model-dialog-close="editor" aria-label="关闭模型编辑">×</button></header>
-                    <div class="b-model-editor__body">
-                      <fieldset><legend>身份</legend><div class="b-model-editor__identity"><label class="b-model-editor__field"><span>模型 ID</span><input data-model-field="slug" required pattern="\\S+" autocomplete="off" /><small data-model-source-for="slug"></small></label><label class="b-model-editor__field"><span>显示名称</span><input data-model-field="displayName" required autocomplete="off" /><small data-model-source-for="displayName"></small></label></div></fieldset>
-                      <fieldset><legend>上下文</legend><div class="b-model-editor__field"><label for="model-context-window">上下文窗口</label><div class="b-model-editor__value-row"><input id="model-context-window" data-model-field="context-window" type="number" min="125000" step="1" required inputmode="numeric" aria-describedby="model-context-help" /><div class="b-model-editor__presets" role="group" aria-label="上下文窗口快捷预设"><span aria-hidden="true">快速填写</span><button type="button" data-model-context-preset="256000" aria-label="设置上下文窗口为 256k">256k</button><button type="button" data-model-context-preset="512000" aria-label="设置上下文窗口为 512k">512k</button><button type="button" data-model-context-preset="1000000" aria-label="设置上下文窗口为 1M">1M</button><button type="button" data-model-context-preset="2000000" aria-label="设置上下文窗口为 2M">2M</button></div></div><small data-model-source-for="contextWindow"></small></div><p class="b-model-editor__hint" id="model-context-help" role="status">单位：tokens。修改此值时，上下文窗口和最大上下文会一起更新。</p><p class="b-model-editor__hint" data-model-compact-hint aria-live="polite"></p></fieldset>
-                      <fieldset><legend>思考</legend><div class="b-model-editor__efforts" data-model-efforts role="group" aria-label="支持的思考强度"></div><small class="b-model-editor__section-source" data-model-source-for="supportedReasoningLevels"></small><label class="b-model-editor__field b-model-editor__field--select"><span>默认 effort</span><select data-model-field="reasoning-effort"></select><small data-model-source-for="defaultReasoningLevel"></small></label></fieldset>
-                      <details class="b-model-editor__advanced"><summary>高级配置</summary><div class="b-model-editor__advanced-body"><label class="b-model-editor__field"><span>描述（可选）</span><textarea data-model-field="description" rows="2" placeholder="留空自动生成"></textarea><small data-model-source-for="description"></small></label><fieldset><legend>传输</legend><label class="b-model-editor__field b-model-editor__field--select"><span>模型策略</span><select data-model-field="transport"><option value="auto">自动（按能力）</option><option value="http">仅 HTTP</option></select></label><p class="b-model-editor__hint">默认自动；Responses wire API 由 Provider 配置决定。</p></fieldset></div></details>
+                <dialog class="b-model-dialog b-catalog-dialog" data-model-discovery aria-labelledby="b-model-discovery-title">
+                  <div class="b-model-dialog__surface">
+                    <header>
+                      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m12 12 6-6M12 7a5 5 0 1 0 5 5"/></svg>
+                      <div><h2 id="b-model-discovery-title">从上游发现</h2><p data-model-discovery-summary role="status"></p></div>
+                      <button type="button" class="b-model-dialog__close" data-model-dialog-close="discovery" aria-label="关闭模型发现"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button>
+                    </header>
+                    <div class="b-model-discovery__filter">
+                      <label><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></svg>
+                        <input type="search" data-model-discovery-filter placeholder="搜索模型 ID 或名称" aria-label="搜索模型 ID 或名称" autocomplete="off" spellcheck="false" autofocus />
+                      </label>
+                      <label><input type="checkbox" data-model-select-all /><span>全选新模型</span></label>
                     </div>
-                    <p class="b-model-dialog__error" data-model-editor-error role="alert"></p>
-                    <footer><button type="button" data-model-editor-action="save">保存</button><button type="button" data-model-editor-action="undo">撤销修改</button><button type="button" data-model-dialog-close="editor">取消</button></footer>
+                    <div class="b-model-discovery__list" data-model-discovery-list></div>
+                    <div class="b-model-dialog__error" data-model-discovery-error role="alert"></div>
+                    <footer>
+                      <button type="button" data-model-clear-selection hidden>清空选择</button>
+                      <button type="button" data-model-dialog-close="discovery">关闭</button>
+                      <button type="button" class="b-catalog-dialog__primary" disabled data-action="import-all-models">导入所选</button>
+                    </footer>
+                  </div>
+                </dialog>
+                <dialog class="b-model-dialog b-catalog-dialog" data-model-editor aria-labelledby="b-model-editor-title">
+                  <form class="b-model-dialog__surface" data-model-editor-form novalidate>
+                    <header>
+                      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5ZM3 12l9 5 9-5M3 16l9 5 9-5"/></svg>
+                      <div><h2 id="b-model-editor-title">添加模型</h2><p data-model-editor-summary></p></div>
+                      <button type="button" class="b-model-dialog__close" data-model-dialog-close="editor" aria-label="关闭模型编辑"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button>
+                    </header>
+                    <div class="b-model-editor__body">
+                      <div class="b-model-editor__identity">
+                        <label class="b-model-editor__field"><span>模型 ID <small data-model-source-for="slug"></small></span>
+                          <input data-model-field="slug" required placeholder="例如 gpt-5.4" spellcheck="false" autocomplete="off" autocapitalize="off" />
+                        </label>
+                        <label class="b-model-editor__field"><span>显示名称 <small data-model-source-for="displayName"></small></span>
+                          <input data-model-field="displayName" autocomplete="off" placeholder="默认使用模型 ID" />
+                        </label>
+                      </div>
+                      <div class="b-model-editor__field">
+                        <span><label for="model-context-window">上下文窗口</label> <small data-model-source-for="contextWindow"></small></span>
+                        <div class="b-model-editor__value-row">
+                          <input id="model-context-window" data-model-field="context-window" type="number" min="125000" step="1" required inputmode="numeric" aria-describedby="model-context-help model-compact-hint" />
+                          <div class="b-model-editor__presets" role="group" aria-label="上下文窗口快捷预设">
+                            <button type="button" data-model-context-preset="256000" aria-label="设置上下文窗口为 256k">256k</button>
+                            <button type="button" data-model-context-preset="512000" aria-label="设置上下文窗口为 512k">512k</button>
+                            <button type="button" data-model-context-preset="1000000" aria-label="设置上下文窗口为 1M">1M</button>
+                            <button type="button" data-model-context-preset="2000000" aria-label="设置上下文窗口为 2M">2M</button>
+                          </div>
+                        </div>
+                        <p class="b-model-editor__hint" id="model-context-help" role="status"></p>
+                        <p class="b-model-editor__hint" id="model-compact-hint" data-model-compact-hint aria-live="polite"></p>
+                      </div>
+                      <div class="b-model-editor__field">
+                        <span>支持的思考强度 <small data-model-source-for="supportedReasoningLevels"></small></span>
+                        <div class="b-model-editor__efforts" data-model-efforts role="group" aria-label="支持的思考强度"></div>
+                        <label class="b-model-editor__default"><span>默认思考强度 <small data-model-source-for="defaultReasoningLevel"></small></span><select data-model-field="reasoning-effort"></select></label>
+                      </div>
+                      <details class="b-model-editor__advanced">
+                        <summary>模型描述（可选）<small data-model-source-for="description"></small></summary>
+                        <textarea aria-label="模型描述" data-model-field="description" rows="2" placeholder="留空自动生成"></textarea>
+                      </details>
+                    </div>
+                    <div class="b-model-dialog__error" id="model-editor-error" data-model-editor-error role="alert"></div>
+                    <footer>
+                      <button type="button" data-model-editor-action="undo">撤销修改</button>
+                      <button type="button" data-model-dialog-close="editor">取消</button>
+                      <button type="submit" class="b-catalog-dialog__primary" data-model-editor-action="save">保存</button>
+                    </footer>
                   </form>
                 </dialog>
               </div>

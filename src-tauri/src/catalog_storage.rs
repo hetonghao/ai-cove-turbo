@@ -7,7 +7,7 @@ use std::{
 
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
-use toml_edit::{DocumentMut, Item, value};
+use toml_edit::{DocumentMut, value};
 
 use super::catalog_diff::{diff_models, models_document};
 use super::catalog_types::OwnershipRecord;

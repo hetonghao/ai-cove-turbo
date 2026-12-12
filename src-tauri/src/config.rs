@@ -27,7 +27,6 @@ pub(crate) struct Preflight {
     pub(crate) provider: String,
     pub(crate) upstream: Url,
     pub(crate) supports_websockets: Option<bool>,
-    pub(crate) compatibility: UpstreamCompatibility,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -47,7 +46,6 @@ pub(crate) struct ManagedConfig {
 impl ManagedConfig {
     pub(crate) fn original_preflight(&self) -> Result<Preflight, ConfigError> {
         let upstream = Url::parse(&self.original_base_url).map_err(ConfigError::InvalidBaseUrl)?;
-        let compatibility = upstream_compatibility(&upstream);
         Ok(Preflight {
             config_path: self.config_path.clone(),
             effective_config_digest: self
@@ -63,7 +61,6 @@ impl ManagedConfig {
             provider: self.provider.clone(),
             upstream,
             supports_websockets: self.original_supports_websockets,
-            compatibility,
         })
     }
 }
@@ -228,15 +225,12 @@ pub(crate) fn preflight(path: &Path) -> Result<Preflight, ConfigError> {
     let effective_config_digest =
         digest_effective_config(&provider, &upstream, supports_websockets);
 
-    let compatibility = upstream_compatibility(&upstream);
-
     Ok(Preflight {
         config_path: path.to_path_buf(),
         effective_config_digest,
         provider,
         upstream,
         supports_websockets,
-        compatibility,
     })
 }
 
@@ -659,7 +653,10 @@ base_url = "https://example.com/v1"
 
         assert_eq!(result.provider, "custom");
         assert_eq!(result.upstream.as_str(), "https://api.ai-cove.com/v1");
-        assert_eq!(result.compatibility, UpstreamCompatibility::AiCove);
+        assert_eq!(
+            upstream_compatibility(&result.upstream),
+            UpstreamCompatibility::AiCove
+        );
         Ok(())
     }
 
@@ -688,7 +685,8 @@ base_url = "https://example.com/v1"
                     "model_provider = \"custom\"\n\n[model_providers.custom]\nbase_url = \"{base_url}\"\n"
                 ),
             )?;
-            assert_eq!(preflight(&path)?.compatibility, expected, "{base_url}");
+            let compatibility = upstream_compatibility(&preflight(&path)?.upstream);
+            assert_eq!(compatibility, expected, "{base_url}");
         }
         Ok(())
     }
@@ -810,7 +808,10 @@ base_url = "https://example.com/v1"
 
         let check = managed.original_preflight()?;
         assert_eq!(check.upstream.as_str(), "https://api.ai-cove.com/v1");
-        assert_eq!(check.compatibility, UpstreamCompatibility::AiCove);
+        assert_eq!(
+            upstream_compatibility(&check.upstream),
+            UpstreamCompatibility::AiCove
+        );
         Ok(())
     }
 

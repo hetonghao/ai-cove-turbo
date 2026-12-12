@@ -17,6 +17,21 @@ fn fixture() -> Result<Bytes, Box<dyn std::error::Error>> {
     )?))
 }
 #[tokio::test]
+async fn image_report_includes_details_beyond_the_first_sixteen()
+-> Result<(), Box<dyn std::error::Error>> {
+    let processor = Arc::new(Processor::default());
+    let mut request: Value = serde_json::from_slice(&fixture()?)?;
+    let image = request["input"][0]["content"][0].clone();
+    request["input"] = json!([{ "role": "user", "content": vec![image; 20] }]);
+    let body = Bytes::from(serde_json::to_vec(&request)?);
+    let (_, report) = processor.prepare(body, "a".into(), true).await;
+    let report = report.ok_or("missing report")?;
+    assert_eq!(report.count, 20);
+    assert_eq!(report.details.len(), report.count);
+    Ok(())
+}
+
+#[tokio::test]
 async fn client_images_reuse_results_across_turns_and_roll_back_as_one_request()
 -> Result<(), Box<dyn std::error::Error>> {
     let processor = Arc::new(Processor::default());
@@ -99,6 +114,16 @@ async fn client_images_reuse_results_across_turns_and_roll_back_as_one_request()
     processor.configure(lossy);
     let (_, scaled) = processor.prepare(raw.clone(), "c".into(), true).await;
     assert_eq!(scaled.ok_or("missing resized")?.changed, 2);
+    processor.configure(Settings {
+        format: Format::Jpeg,
+        quality: 60,
+        ..lossy
+    });
+    let (_, jpeg) = processor.prepare(raw.clone(), "c".into(), true).await;
+    let jpeg = jpeg.ok_or("missing jpeg")?;
+    assert_eq!(jpeg.changed, 2);
+    assert_eq!(jpeg.hits, 1);
+    assert!(jpeg.details.iter().all(|item| item.quality == Some(60)));
     processor.clear();
     assert_eq!(processor.usage(), (0, 0));
     Ok(())

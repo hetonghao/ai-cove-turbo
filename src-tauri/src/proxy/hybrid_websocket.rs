@@ -109,7 +109,7 @@ async fn run_websocket_worker(
     let mut waiting = Vec::new();
     let mut waiting_bytes = 0usize;
     let image_work = context.state.may_prepare_images(&payload);
-    let (frame, report) = {
+    let (frame, report, body_bytes) = {
         let readied = async {
             let (body, report) = if image_work {
                 context
@@ -123,6 +123,7 @@ async fn run_websocket_worker(
                 .as_ref()
                 .and_then(crate::image_processing::Report::marker);
             let payload = crate::image_processing::ws_metadata(body.into(), marker.as_deref());
+            let body_bytes = payload.len();
             let frame = private_websocket::encode_outbound(
                 payload,
                 original_binary,
@@ -132,7 +133,7 @@ async fn run_websocket_worker(
                     .load(std::sync::atomic::Ordering::Relaxed),
             )
             .await;
-            (frame, report)
+            (frame, report, body_bytes)
         };
         tokio::pin!(readied);
         if !image_work {
@@ -154,6 +155,7 @@ async fn run_websocket_worker(
         return;
     };
     let receipt = WebSocketSendReceipt {
+        body_bytes,
         raw_bytes: context.original.1 as u64,
         sent_bytes: frame.bytes.len() as u64,
         compressed: frame.compressed,
@@ -576,7 +578,8 @@ async fn send_private_application(
     compression: bool,
 ) -> Result<WebSocketSendReceipt, SendFailure> {
     let started_at = StdInstant::now();
-    let raw_bytes = u64::try_from(payload.len()).map_err(|_| SendFailure::PayloadSize)?;
+    let body_bytes = payload.len();
+    let raw_bytes = u64::try_from(body_bytes).map_err(|_| SendFailure::PayloadSize)?;
     let encoded = private_websocket::encode_outbound(payload, original_binary, compression)
         .await
         .map_err(|_| SendFailure::Encoding)?;
@@ -587,6 +590,7 @@ async fn send_private_application(
         .await
         .map_err(|error| SendFailure::WebSocket(private_websocket::websocket_error_kind(&error)))?;
     Ok(WebSocketSendReceipt {
+        body_bytes,
         raw_bytes,
         sent_bytes,
         compressed,

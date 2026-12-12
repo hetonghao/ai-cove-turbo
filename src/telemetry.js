@@ -10,22 +10,52 @@
     websocketCompleteSavedMs: 274,
   });
 
-  function formatBytes(value) {
-    const bytes = Number(value) || 0;
-    if (bytes >= 1_000_000_000) return `${(bytes / 1_000_000_000).toFixed(2)} GB`;
-    if (bytes >= 1_000_000) return `${(bytes / 1_000_000).toFixed(2)} MB`;
-    if (bytes >= 1_000) {
-      const kilobytes = bytes / 1_000;
-      return `${kilobytes.toFixed(Number.isInteger(kilobytes) ? 0 : 1)} KB`;
-    }
-    return `${numberFormatter.format(bytes)} B`;
+  const byteUnits = [
+    { scale: 1_000_000_000, unit: "GB" },
+    { scale: 1_000_000, unit: "MB" },
+    { scale: 1_000, unit: "KB" },
+    { scale: 1, unit: "B" },
+  ];
+
+  function byteUnit(bytes) {
+    return byteUnits.find(({ scale }) => bytes >= scale) ?? byteUnits.at(-1);
   }
 
-  function formatRate(rawValue, sentValue) {
+  function formatBytes(value) {
+    const bytes = Number(value) || 0;
+    const { scale, unit } = byteUnit(bytes);
+    if (unit === "B") return `${numberFormatter.format(bytes)} B`;
+    const size = bytes / scale;
+    if (unit === "KB") return `${size.toFixed(Number.isInteger(size) ? 0 : 1)} KB`;
+    return `${size.toFixed(2)} ${unit}`;
+  }
+
+  function scaledSize(bytes, scale) {
+    const value = bytes / scale;
+    if (value > 0 && value < 0.005) return "<0.01";
+    return value.toFixed(scale === 1 ? 0 : 2);
+  }
+
+  function formatBytePair(before, after) {
+    const largest = Math.max(before, after);
+    if (!Number.isFinite(largest)) return "—";
+    const { scale, unit } = byteUnit(largest);
+    return `${scaledSize(before, scale)}→${scaledSize(after, scale)} ${unit}`;
+  }
+
+  function formatByteSavings(before, after) {
+    const { scale, unit } = byteUnit(Math.max(before, after));
+    const saved = before - after;
+    const size = scaledSize(Math.abs(saved), scale);
+    return `${saved < 0 ? "−" : ""}${size} ${unit}`;
+  }
+
+  function formatRate(rawValue, sentValue, { signed = false } = {}) {
     const raw = Number(rawValue) || 0;
     const sent = Number(sentValue) || 0;
     if (!raw) return "—";
-    return `${Math.max(0, (1 - sent / raw) * 100).toFixed(1)}%`;
+    const rate = (1 - sent / raw) * 100;
+    return `${(signed ? rate : Math.max(0, rate)).toFixed(1)}%`;
   }
 
   function formatDuration(value) {
@@ -125,6 +155,8 @@
     bucketTotals,
     estimateSpeed,
     formatBytes,
+    formatBytePair,
+    formatByteSavings,
     formatChartTime,
     formatClock,
     formatDuration,

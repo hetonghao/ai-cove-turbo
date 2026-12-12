@@ -1671,7 +1671,7 @@ impl AppRuntime {
                 listen_port: self.listen_port,
                 max_request_body_bytes: 128 * 1024 * 1024,
             },
-            Some(self.paths.model_policy_path()),
+            crate::proxy::ModelPolicyStore::automatic(self.paths.model_policy_path()),
             Some(self.paths.config_path.clone()),
         )
         .await
@@ -2554,7 +2554,7 @@ mod tests {
                 listen_port: 0,
                 max_request_body_bytes: 1024,
             },
-            Some(root.path().join("policy.json")),
+            crate::proxy::ModelPolicyStore::automatic(root.path().join("policy.json")),
             None,
         )
         .await?;

@@ -35,6 +35,7 @@ function motionElement(dataset = {}, hidden = false) {
     const animation = {
       keyframes,
       options,
+      id: options.id,
       cancelled: false,
       cancel() { this.cancelled = true; },
     };
@@ -141,6 +142,7 @@ async function catalogHarness({ failSave = false, failDiscovery = false, policyR
   const draftActions = element({ modelCatalogDraftActions: "" });
   draftActions.hidden = true;
   const editorError = element({ modelEditorError: "" });
+  const editorForm = { addEventListener: (event, handler) => listeners.set(`editor-${event}`, handler) };
   const editorFields = new Map();
   const editorSources = new Map();
   const editorActions = new Map();
@@ -169,7 +171,7 @@ async function catalogHarness({ failSave = false, failDiscovery = false, policyR
   };
   editorRoot.showModal = () => { editorRoot.open = true; };
   editorRoot.close = () => { editorRoot.open = false; };
-  ["slug", "displayName", "description", "context-window", "reasoning-effort", "transport"].forEach((name) => {
+  ["slug", "displayName", "description", "context-window", "reasoning-effort"].forEach((name) => {
     const field = element({ modelField: name });
     field.type = name === "context-window" ? "number" : "text";
     field.matches = (selector) => selector.includes(`[data-model-field="${name}"]`);
@@ -212,7 +214,16 @@ async function catalogHarness({ failSave = false, failDiscovery = false, policyR
     target.closest = (selector) => selector === '[data-config-view][role="tab"]' || selector === "[data-config-view]" ? target : null;
     return target;
   });
-  const configViewPanels = ["settings", "catalog", "skills"].map((configView) => element({ configViewPanel: configView }));
+  const configViewPanels = ["settings", "catalog", "skills"].map((configView) => {
+    const panel = motionElement({ configViewPanel: configView });
+    const rows = Array.from({ length: 8 }, () => motionElement());
+    panel.clientWidth = 980;
+    panel.querySelectorAll = () => rows;
+    panel.getAnimations = (options) => options?.subtree
+      ? panel.animations.concat(rows.flatMap((row) => row.animations))
+      : panel.animations;
+    return panel;
+  });
   const actions = ["save-model-settings", "undo-model-settings", "open-config"].map((action) => {
     const target = element({ action });
     target.closest = (selector) => selector === "[data-config-view]" ? documentBody : selector === "[data-action]" ? target : null;
@@ -237,6 +248,7 @@ async function catalogHarness({ failSave = false, failDiscovery = false, policyR
     ["[data-model-catalog-actions]", catalogActions],
     ["[data-model-catalog-draft-actions]", draftActions],
     ["[data-model-editor]", editorRoot],
+    ["[data-model-editor-form]", editorForm],
     ["[data-model-editor] h2", element()],
     ["[data-model-editor-summary]", element()],
     ["[data-model-editor-error]", editorError],
@@ -292,6 +304,7 @@ async function catalogHarness({ failSave = false, failDiscovery = false, policyR
       if (args.models.some((model) => !model.contextWindow || !model.maxContextWindow || !model.supportedReasoningLevels?.length || Number(model.autoCompactTokenLimit) > Number(model.contextWindow) * 0.9)) throw new Error("invalid context settings rejected");
       const removed = new Set(args.removeSlugs || []);
       const models = status.catalog.models.filter((model) => !removed.has(model.slug)).map((model) => args.models.find((candidate) => candidate.slug === model.slug) || model);
+      models.push(...args.models.filter(({ slug }) => !models.some((model) => model.slug === slug)));
       return { catalog: { ...status.catalog, models, restartRequired: true, loaded: false, revision: "revision-2" }, modelPolicy: args.policy };
     }
     if (command === "update_model_policy") {
@@ -310,7 +323,7 @@ async function catalogHarness({ failSave = false, failDiscovery = false, policyR
       if (selector === "[data-state]") return [activationSummary];
       if (selector === "[data-visible]") return [httpOnlyBadge, websocketVerification];
       if (selector === "[data-action]") return actions;
-      if (selector === "[data-config-view]") return configViewButtons;
+      if (selector === '[data-config-view][role="tab"]') return configViewButtons;
       if (selector === "[data-config-view-panel]") return configViewPanels;
       if (selector === "[data-model-slug]") return domOrder.map(domRow);
       return [];
@@ -395,7 +408,7 @@ async function catalogHarness({ failSave = false, failDiscovery = false, policyR
       listeners.get("click")?.({ target: editorClose });
     },
     async saveEditor() {
-      listeners.get("click")?.({ target: editorActions.get("save") });
+      listeners.get("editor-submit")({ preventDefault() {} });
       await new Promise((resolve) => setImmediate(resolve));
     },
     clickEditorUndo() {
@@ -424,12 +437,12 @@ async function catalogHarness({ failSave = false, failDiscovery = false, policyR
   configView() { return configViewButtons.find((target) => target.getAttribute("aria-selected") === "true")?.dataset.configView; },
     bodyConfigView() { return document.body.dataset.configView; },
     configPanelHidden(view) { return configViewPanels.find((target) => target.dataset.configViewPanel === view)?.hidden; },
-    url() { return window.location.href; },
-    change(slug, value) {
-      const button = element({ modelTransport: value });
-      button.closest = (selector) => selector === "[data-config-view]" ? documentBody : selector === "[data-model-transport]" ? button : selector === "[data-model-slug]" ? row(slug) : null;
-      listeners.get("click")?.({ target: button });
+    configPanelAnimations(view) { return configViewPanels.find((panel) => panel.dataset.configViewPanel === view).animations; },
+    configRowAnimations(view) {
+      return configViewPanels.find((panel) => panel.dataset.configViewPanel === view)
+        .getAnimations({ subtree: true }).filter((animation) => animation.options.delay > 0);
     },
+    url() { return window.location.href; },
     drag(from, to) {
       const handle = { closest: (selector) => selector === "[data-model-slug]" ? row(from) : null };
       listeners.get("dragstart")?.({ target: { closest: (selector) => selector === "[data-model-drag-handle]" ? handle : null }, dataTransfer: { setData() {}, effectAllowed: "" } });
@@ -490,10 +503,17 @@ async function catalogHarness({ failSave = false, failDiscovery = false, policyR
       discoveryFilter.value = value;
       listeners.get("input")?.({ target: discoveryFilter });
     },
+    selectDiscovered(slug) {
+      const target = element({ modelChoice: slug });
+      target.checked = true;
+      target.matches = (selector) => selector.includes("[data-model-choice]");
+      listeners.get("change")({ target });
+    },
     async importDiscovered(slug) {
       const button = element({ modelImport: slug });
       button.closest = (selector) => selector === "[data-model-import]" ? button : null;
-      await listeners.get("click")?.({ target: button });
+      listeners.get("click")?.({ target: button });
+      await new Promise((resolve) => setImmediate(resolve));
     },
   };
 }
@@ -534,6 +554,29 @@ test("配置工作区通过顶部 Tab 切换并同步 URL 与键盘状态", asyn
   assert.equal(harness.configView(), "skills");
   harness.keydownConfig("ArrowLeft");
   assert.equal(harness.configView(), "catalog");
+});
+
+test("配置面板切换可中断，同一标签和状态刷新不重播动画", async () => {
+  const harness = await catalogHarness({ initialConfigView: "catalog" });
+  const catalog = harness.configPanelAnimations("catalog");
+  const skills = harness.configPanelAnimations("skills");
+  assert.equal(catalog.length, 0);
+
+  harness.selectConfigView("skills");
+  assert.match(skills[0].keyframes[0].transform, /translate3d\(76px, 0, -64px\) rotateY\(5deg\)/);
+  const rows = harness.configRowAnimations("skills");
+  assert.deepEqual(rows.map((animation) => animation.options.delay), [24, 48, 72, 96, 120, 144]);
+  assert.ok(rows.every(({ keyframes }) => parseFloat(keyframes[0].translate) <= 16), "Skills 进场位移应落在窄窗口的列表留白内");
+  harness.keydownConfig("ArrowLeft");
+  assert.equal(skills[0].cancelled, true);
+  assert.ok(rows.every((animation) => animation.cancelled));
+  assert.match(catalog[0].keyframes[0].transform, /translate3d\(-76px, 0, -64px\) rotateY\(-5deg\)/);
+
+  harness.selectConfigView("catalog");
+  await harness.setCapabilities({});
+  assert.equal(catalog.length, 1);
+  assert.equal(catalog[0].cancelled, false);
+  assert.equal(harness.configRowAnimations("catalog").length, 6);
 });
 
 test("查看配置始终打开运行偏好工作区", async () => {
@@ -689,12 +732,9 @@ test("模型候选区将根目录来源和读取生命周期收进信息提示",
 test("模型弹窗保存独立于列表草稿并保留原上下文", async () => {
   const harness = await catalogHarness();
   harness.toggleVisibility("alpha");
-  harness.change("alpha", "http");
-  harness.change("beta", "auto");
   harness.editModel();
-  assert.equal(harness.editorField("transport").value, "http");
   assert.equal(harness.editorField("context-window").value, "200000");
-  harness.editorField("displayName").value = "Alpha updated";
+  harness.inputEditor("displayName", "Alpha updated");
   harness.closeEditor();
   harness.editModel();
   assert.equal(harness.editorField("displayName").value, "Alpha updated");
@@ -709,8 +749,7 @@ test("模型弹窗保存独立于列表草稿并保留原上下文", async () =>
   assert.equal(savedAlpha.displayName, "Alpha updated");
   assert.equal(savedAlpha.contextWindow, 200000);
   assert.equal(savedAlpha.visibility, "list");
-  assert.equal(save.args.policy.models.alpha, "http");
-  assert.equal(Object.hasOwn(save.args.policy.models, "beta"), false);
+  assert.deepEqual(JSON.parse(JSON.stringify(save.args.policy)), { defaultTransport: "auto", models: {} });
   assert.equal(harness.disabled("save-model-settings"), false);
   await harness.click("save-model-settings");
   const listSave = harness.calls.find((call) => call.command === "update_model_catalog");
@@ -736,7 +775,6 @@ test("旧的不完整模型只改展示字段时保留兼容保存路径", async
 test("状态轮询不重建模型目录控件或覆盖未保存编辑", async () => {
   const harness = await catalogHarness({ freshStatus: true });
   harness.toggleVisibility("alpha");
-  harness.change("alpha", "http");
   harness.drag("alpha", "beta");
   const renders = harness.catalogRenders();
 
@@ -750,8 +788,7 @@ test("状态轮询不重建模型目录控件或覆盖未保存编辑", async ()
     { slug: "alpha", visibility: "hide" },
   ]);
 
-  const policySave = harness.calls.find((call) => call.command === "update_model_policy");
-  assert.equal(policySave.args.update.models.alpha, "http");
+  assert.equal(harness.calls.some((call) => call.command === "update_model_policy"), false);
 });
 
 test("自动同步到达时保留模型列表草稿，撤销后应用最新目录", async () => {
@@ -812,27 +849,16 @@ test("拖拽源卡片内凹、目标高亮并在松手后替换模型目录位�
   assert.deepEqual(pointerResult.after, ["beta", "alpha"]);
 });
 
-test("模型传输策略编辑保存并显示能力摘要", async () => {
+test("模型按能力自动选路，旧 HTTP 偏好不会遮蔽新的 WS 能力", async () => {
   const harness = await catalogHarness();
   assert.match(harness.list.innerHTML, /WS 可用/);
   assert.match(harness.list.innerHTML, /压缩 HTTP/);
-  assert.match(harness.list.innerHTML, /来自于 AI Cove 的模型能力：支持 压缩 HTTP，建议配置传输方式：HTTP。/);
-  assert.match(harness.list.innerHTML, /b-transport-toggle/);
-  assert.match(harness.list.innerHTML, /data-model-transport="auto" aria-pressed="true"/);
-  assert.match(harness.list.innerHTML, /data-model-transport="http" aria-pressed="false"/);
-  harness.change("alpha", "http");
-  harness.change("beta", "auto");
-  assert.match(harness.list.innerHTML, /data-model-transport="http" aria-pressed="true"/);
-  await harness.click("save-model-settings");
-  const save = harness.calls.find((call) => call.command === "update_model_policy");
-  assert.equal(JSON.stringify(save.args.update), JSON.stringify({ defaultTransport: "auto", models: { alpha: "http" } }));
+  assert.doesNotMatch(harness.list.innerHTML, /b-transport-toggle|data-model-transport|建议配置传输方式/);
+  await harness.setCapabilities({ beta: { transport: "websocket", reasonCode: "ok" } });
+  assert.match(harness.list.innerHTML, /data-model-slug="beta".*WS 可用/);
+  assert.equal(harness.disabled("save-model-settings"), true);
   assert.equal(harness.restartVisible(), false);
   assert.equal(harness.restartRequired(), false);
-
-  const failed = await catalogHarness({ failSave: true });
-  failed.change("alpha", "http");
-  await failed.click("save-model-settings");
-  assert.match(failed.list.innerHTML, /WS 可用/);
 });
 
 test("model_not_allowed 使用面向用户的 AI Cove 提示", async () => {
@@ -912,7 +938,7 @@ test("能力变化事件不等待轮询tick即更新现有候选徽标", async (
   assert.match(harness.list.innerHTML, /WS 可用/);
   await harness.emitCapabilities({ alpha: { allowed: true, transport: "http", reasonCode: "responses_websocket_unavailable" } });
   assert.doesNotMatch(harness.list.innerHTML, /WS 可用/);
-  assert.match(harness.list.innerHTML, /自动 → 压缩 HTTP/);
+  assert.match(harness.list.innerHTML, /model-capability-tooltip-alpha">压缩 HTTP/);
   assert.equal(harness.calls.filter((call) => call.command === "get_app_status").length, 1);
   assert.deepEqual(harness.intervalDelays(), [5000]);
   await harness.emitCapabilities({ alpha: { allowed: true, transport: "websocket", reasonCode: "ok" } });
@@ -968,7 +994,8 @@ test("上游发现失败不应把模型目录标记为保存错误", async () =>
   await harness.click("discover-models");
   assert.equal(harness.catalogState(), "owned");
   assert.doesNotMatch(harness.message.textContent, /模型候选目录未能保存/);
-  assert.match(harness.message.textContent, /模型发现未完成：discovery failed/);
+  assert.match(harness.discoverySummary().textContent, /模型发现未完成/);
+  assert.match(harness.discoveryList().innerHTML, /discovery failed.*重新发现/);
 });
 
 test("空目录的修复按钮恢复候选，并提示重启 Codex", async () => {
@@ -1004,6 +1031,22 @@ test("模型上下文来源待确认时不展示冗余来源标签", async () =>
   });
   assert.doesNotMatch(harness.catalogMarkup(), /data-model-source="待确认"/);
   assert.match(harness.catalogMarkup(), /data-model-source="用户">用户/);
+});
+
+test("新建模型只填 ID 即可保存，重复 ID 在弹窗中拦截", async () => {
+  const harness = await catalogHarness();
+  await harness.click("create-model");
+  harness.inputEditor("slug", "alpha");
+  await harness.saveEditor();
+  assert.match(harness.editorError(), /ID 已存在/);
+  assert.equal(harness.editorField("slug").getAttribute("aria-invalid"), "true");
+  assert.equal(harness.calls.some((call) => call.command === "save_model_settings"), false);
+  harness.inputEditor("slug", "gamma");
+  await harness.saveEditor();
+  const saved = harness.calls.find((call) => call.command === "save_model_settings");
+  assert.equal(saved.args.models.find(({ slug }) => slug === "gamma").displayName, "gamma");
+  assert.deepEqual(JSON.parse(JSON.stringify(saved.args.policy)), { defaultTransport: "auto", models: {} });
+  assert.match(harness.list.innerHTML, /data-model-slug="gamma"/);
 });
 
 test("新建模型默认模板可直接通过完整性校验", async () => {
@@ -1377,8 +1420,10 @@ async function liveTailHarness(overrides = {}) {
   let requestTooltip;
   if (overrides.enableTooltipRefresh) {
     requestRow = { dataset: { requestId: "1" } };
+    requestRow.appendChild = (child) => { child.parentElement = requestRow; };
     requestTooltip = {
       parentElement: requestRow,
+      querySelector: (selector) => selector === ".c-detail-context" ? requestTooltip : null,
       classList: { add() {}, remove() {} },
       style: { setProperty() {} },
       getBoundingClientRect: () => ({ width: 240, height: 80 }),
@@ -1392,7 +1437,10 @@ async function liveTailHarness(overrides = {}) {
       removeAttribute() {},
       contains: () => false,
       getBoundingClientRect: () => ({ top: 120, right: 320, bottom: 140 }),
-      closest: (selector) => selector === ".c-transport__detail" ? requestTrigger : null,
+      closest: (selector) => {
+        if (selector === "[data-request-id]") return requestRow;
+        return selector === ".c-transport__detail" ? requestTrigger : null;
+      },
     };
     tooltipById.set("request-detail-1", requestTooltip);
     Object.defineProperty(requestStream, "innerHTML", {
@@ -2081,10 +2129,10 @@ test("策略走 HTTP 的请求在 hover 气泡中显示策略归入压缩 HTTP",
   const html = requestStream.innerHTML;
   assert.match(html, /<span class="c-transport__detail"[^>]*>压缩 HTTP<\/span>/);
   assert.match(html, /<dt>路由<\/dt><dd>策略 → 压缩 HTTP<\/dd>/);
-  assert.match(html, /<dt>会话\/连接<\/dt><dd>— · —（无需长连接）<\/dd>/);
+  assert.doesNotMatch(html, /会话\/连接|无需长连接/);
 });
 
-test("走 HTTP 的请求在 hover 气泡中显示无需长连接且能力降级归入压缩 HTTP", async () => {
+test("能力降级归入压缩 HTTP，详情省略会话和连接序号", async () => {
   const { requestStream } = await liveTailHarness({
     recentRequests: [{
       id: 1,
@@ -2105,8 +2153,33 @@ test("走 HTTP 的请求在 hover 气泡中显示无需长连接且能力降级�
   assert.match(html, /<span class="c-transport__detail"[^>]*>压缩 HTTP<\/span>/);
   // hover 气泡中显示 自动 → 压缩 HTTP
   assert.match(html, /<dt>路由<\/dt><dd>自动 → 压缩 HTTP<\/dd>/);
-  // 连接序号优化显示为无需长连接
-  assert.match(html, /<dt>会话\/连接<\/dt><dd>— · —（无需长连接）<\/dd>/);
+  assert.doesNotMatch(html, /会话\/连接|无需长连接/);
+});
+
+test("请求列表和详情共享整体字节数，两个压缩阶段首尾相接，图片文件单独计量", async () => {
+  const { requestStream } = await liveTailHarness({
+    recentRequests: [{
+      id: 7, timestampMs: 2_000, status: 200, path: "/v1/responses", transport: "WS",
+      model: "gpt-6.3-astra", reasoningEffort: "high", platformRequestId: "private-id-7",
+      rawBytes: 10_210_000, bodyBytes: 5_220_000, sentBytes: 2_610_000,
+      imageCompression: {
+        count: 1, changed: 1, hits: 1, before: 4_000_000, after: 250_000, jsonAfter: 5_219_950,
+        details: [{ from: "image/png", to: "image/jpeg", before: 4_000_000, after: 250_000, reason: "lossy", quality: 60, cached: true }],
+      },
+    }],
+  });
+  const html = requestStream.innerHTML;
+  assert.match(html, /aria-describedby="request-detail-7">gpt-6.3-astra · high<\/code>/);
+  assert.match(html, /<dt>请求端点<\/dt><dd>\/v1\/responses<\/dd>/);
+  assert.match(html, /<dt>思考强度<\/dt><dd>high<\/dd>/);
+  assert.equal(html.split("10.21→2.61 MB").length - 1, 2);
+  assert.equal(html.split("74.4%").length - 1, 2);
+  assert.match(html, /整体请求.*7\.60 MB.*74\.4%/);
+  assert.match(html, /1\. 附图压缩.*10\.21→5\.22 MB.*4\.99 MB.*48\.9%.*2\. 请求体压缩.*5\.22→2\.61 MB.*2\.61 MB.*50\.0%/);
+  assert.match(html, /附图文件.*4\.00→0\.25 MB.*93\.8%/);
+  assert.match(html, /有损\^60.*缓存/);
+  assert.match(html, /data-copy-request="7".*复制平台请求号/);
+  assert.doesNotMatch(html, /private-id-7/);
 });
 
 test("请求详情在监控快照到达后使用已建立的会话和连接序号", async () => {
@@ -2215,6 +2288,22 @@ test("请求详情 hover 时移出滚动容器并使用可见状态", async () =
   });
 });
 
+test("实时列表追加和轮换请求时保留已打开的详情，清空时关闭", async () => {
+  const first = { id: 1, timestampMs: 1_000, path: "/v1/responses", transport: "HTTP", model: "original" };
+  const second = { ...first, id: 2, model: "next" };
+  const live = await liveTailHarness({ enableTooltipRefresh: true, recentRequests: [first] });
+  live.hoverFirstDetail();
+  live.setRequests([first, second]);
+  await live.tick();
+  assert.equal(live.tooltipParent(), "BODY");
+  assert.match(live.requestStream.innerHTML, /data-request-id="2"/);
+  live.setRequests([second]);
+  await live.tick();
+  assert.equal(live.tooltipParent(), "BODY");
+  await live.click("clear-stream");
+  assert.notEqual(live.tooltipParent(), "BODY");
+});
+
 test("已打开详情只通过状态轮询更新会话名称", async () => {
   const live = await liveTailHarness({
     enableTooltipRefresh: true,
@@ -2268,7 +2357,7 @@ test("状态轮询收到后端会话名称更新时恢复请求详情", async ()
   assert.match(live.tooltipHtml(), /<dt>会话名称<\/dt><dd>排查 Turbo 与 New API 耗时差距<\/dd>/);
 });
 
-test("只有传输方式文本是请求详情 hover/focus 入口", async () => {
+test("模型和传输方式文本共用请求详情 hover/focus 入口", async () => {
   const { requestStream } = await liveTailHarness({
     recentRequests: [{
       id: 1,
@@ -2284,11 +2373,12 @@ test("只有传输方式文本是请求详情 hover/focus 入口", async () => {
   });
   assert.match(requestStream.innerHTML, /<tr class="c-request-row"[^>]*data-request-id="1"/);
   assert.doesNotMatch(requestStream.innerHTML, /<tr class="c-request-row"[^>]*tabindex="0"/);
+  assert.match(requestStream.innerHTML, /<code class="c-transport__detail c-request-model" tabindex="0" aria-describedby="request-detail-1">/);
   assert.match(requestStream.innerHTML, /<span class="c-transport__detail"[^>]*tabindex="0" aria-describedby="request-detail-1">/);
   assert.match(requestStream.innerHTML, /id="request-detail-1" role="tooltip"><strong>请求详情<\/strong>/);
 });
 
-test("请求行其它单元格 hover 不显示详情，传输方式文本 hover 才显示", async () => {
+test("请求行空白处 hover 不显示详情，详情入口 hover 才显示", async () => {
   const { positionNetworkTooltip } = await liveTailHarness();
   const tooltip = { width: 240, height: 48 };
   const trigger = { top: 120, right: 320, bottom: 140 };
@@ -2988,19 +3078,50 @@ test("本机回环上游显示 AI Cove 修复入口而不是通用重试", async
 test("页面切换按方向进入、实时页固定连接摘要不参与变换且保留面板状态", async () => {
   const source = await readFile(new URL("../src/app.js", import.meta.url), "utf8");
   const tabs = [element({ tab: "live" }), element({ tab: "statistics" }), element({ tab: "config" })];
+  const indicator = motionElement();
+  indicator.parentElement = tabs[0];
+  indicator.getBoundingClientRect = () => indicator.parentElement.getBoundingClientRect();
+  const labels = tabs.map(() => motionElement());
+  const strip = {
+    getAnimations: () => indicator.animations.concat(labels.flatMap((label) => label.animations)),
+    querySelectorAll: (selector) => selector === ".turbo-tab-label" ? labels : [],
+  };
+  tabs.forEach((tab, index) => {
+    tab.parentElement = strip;
+    tab.append = (child) => { child.parentElement = tab; };
+    tab.getBoundingClientRect = () => ({ left: index * 67, right: index * 67 + 64, width: 64 });
+    labels[index].getBoundingClientRect = tab.getBoundingClientRect;
+  });
   const liveSurface = motionElement();
+  const arrivingRow = element({ requestId: "42" });
+  arrivingRow.classList.add("is-new");
   const panels = [
     motionElement({ panel: "live" }),
     motionElement({ panel: "statistics" }, true),
     motionElement({ panel: "config" }, true),
   ];
-  panels[0].querySelector = (selector) => selector === ".c-console" ? liveSurface : null;
+  for (const surface of [liveSurface, ...panels]) {
+    surface.clientWidth = 1180;
+    surface.querySelectorAll = () => [];
+  }
+  Object.defineProperty(liveSurface, "clientWidth", {
+    get() { assert.fail("切回实时页时不应同步测量刚显示的请求表格"); },
+  });
+  panels[0].querySelector = (selector) => selector.includes(".c-console--live") ? liveSurface : null;
+  const metric = motionElement();
+  panels[1].clientWidth = 360;
+  panels[1].querySelectorAll = (selector) => selector.includes(".c-metric") ? [metric] : [];
+  panels[1].getAnimations = ({ subtree } = {}) => subtree
+    ? panels[1].animations.concat(metric.animations)
+    : panels[1].animations;
   const connectionSummary = motionElement({ action: "toggle-connections", connectionSummaryTrigger: "" });
   connectionSummary.closest = (selector) => selector === "[data-action]" ? connectionSummary : null;
   const connectionTrigger = element({ action: "toggle-connections" });
   const connectionPanel = motionElement({ connectionPanel: "" }, true);
   const connectionDock = element({ connectionDock: "" });
   const connectionSelectors = new Map([
+    [".turbo-tab-indicator", indicator],
+    [".turbo-panels", { clientWidth: 1180, querySelector: () => null }],
     ["[data-connection-summary-trigger]", connectionSummary],
     ["[data-connection-panel]", connectionPanel],
     ["[data-connection-dock]", connectionDock],
@@ -3014,6 +3135,7 @@ test("页面切换按方向进入、实时页固定连接摘要不参与变换�
     querySelectorAll(selector) {
       if (selector === "[data-tab]") return tabs;
       if (selector === "[data-panel]") return panels;
+      if (selector === ".c-request-row.is-new") return [arrivingRow];
       if (selector === '[data-action="toggle-connections"]') return [connectionSummary, connectionTrigger];
       return [];
     },
@@ -3034,10 +3156,24 @@ test("页面切换按方向进入、实时页固定连接摘要不参与变换�
   assert.equal(connectionSummary.attributes.get("aria-expanded"), "true");
   assert.equal(connectionTrigger.attributes.get("aria-expanded"), "true");
 
+  clickTab(tabs[0]);
+  assert.equal(arrivingRow.classList.contains("is-new"), true);
   clickTab(tabs[1]);
+  assert.equal(arrivingRow.classList.contains("is-new"), false, "中断入场的请求行不应在切回时重播");
+  assert.equal(indicator.parentElement, tabs[1]);
+  assert.equal(indicator.animations[0].options.duration, 420);
+  const frames = indicator.animations[0].keyframes;
+  assert.equal(frames[0].transform, "translateX(-67px) scaleX(1)");
+  assert.match(frames[1].transform, /scaleX\(1\.[0-9]+\)/);
+  assert.equal(frames[2].transform, "translateX(0px) scaleX(1)");
+  assert.equal(labels[1].animations[0].keyframes[0].backgroundPosition, "-67px 50%");
+  clickTab(tabs[1]);
+  assert.equal(indicator.animations.length, 1);
   assert.equal(connectionSummary.attributes.get("aria-expanded"), "true");
   assert.equal(connectionTrigger.attributes.get("aria-expanded"), "true");
   clickTab(tabs[2]);
+  assert.equal(indicator.animations[0].cancelled, true);
+  assert.ok(labels.every((label) => label.animations[0].cancelled));
   assert.equal(connectionSummary.attributes.get("aria-expanded"), "true");
   assert.equal(connectionTrigger.attributes.get("aria-expanded"), "true");
   clickTab(tabs[1]);
@@ -3045,18 +3181,21 @@ test("页面切换按方向进入、实时页固定连接摘要不参与变换�
   assert.equal(panels[0].hidden, true);
   assert.equal(panels[1].hidden, false);
   assert.equal(panels[1].animations.length, 2);
-  assert.equal(panels[1].animations[0].keyframes[0].transform, "translate3d(10px, 0, 0)");
-  assert.equal(panels[1].animations[0].options.duration, 180);
+  assert.match(panels[1].animations[0].keyframes[0].transform, /translate3d\(36px, 0, -64px\) rotateY\(5deg\)/);
+  assert.equal(panels[1].animations[0].options.duration, 390);
   assert.equal(panels[1].animations[0].cancelled, true);
-  assert.equal(panels[1].animations[1].keyframes[0].transform, "translate3d(-10px, 0, 0)");
-  assert.equal(panels[1].animations[1].keyframes[0].filter, "blur(3px)");
+  assert.equal(metric.animations[0].cancelled, true);
+  const metricShift = parseFloat(metric.animations[0].keyframes[0].translate);
+  assert.ok(metricShift > 0 && metricShift <= 18, "窄屏指标卡进入位移应在统计页边距内");
+  assert.match(panels[1].animations[1].keyframes[0].transform, /translate3d\(-36px, 0, -64px\) rotateY\(-5deg\)/);
+  assert.equal(panels[1].animations[1].keyframes.at(-1).opacity, 1);
 
   clickTab(tabs[0]);
   assert.equal(connectionSummary.attributes.get("aria-expanded"), "true");
   assert.equal(connectionTrigger.attributes.get("aria-expanded"), "true");
   assert.equal(panels[0].animations.length, 0);
   assert.equal(liveSurface.animations.length, 1);
-  assert.equal(liveSurface.animations[0].keyframes[0].transform, "translate3d(-10px, 0, 0)");
+  assert.match(liveSurface.animations[0].keyframes[0].transform, /translate3d\(-76px, 0, -64px\) rotateY\(-5deg\)/);
 });
 
 test("减少动态效果时页面切换不播放动画", async () => {
@@ -3273,7 +3412,11 @@ test("实时终端只增量追加新请求并同步触发传输脉冲", async ()
     markup += value;
     appends.push(value);
   };
-  const terminal = { scrollHeight: 100, scrollTop: 0, clientHeight: 100, addEventListener() {} };
+  let onAnimationEnd;
+  const terminal = {
+    scrollHeight: 100, scrollTop: 0, clientHeight: 100,
+    addEventListener(type, handler) { if (type === "animationend") onAnimationEnd = handler; },
+  };
   const selectors = new Map([
     ["[data-request-stream]", requestStream],
     [".c-terminal__window", terminal],
@@ -3324,6 +3467,11 @@ test("实时终端只增量追加新请求并同步触发传输脉冲", async ()
   assert.match(appends[0], /<dt>会话\/连接<\/dt><dd>— · —<\/dd>/);
   assert.equal(pulses.length, 1);
   assert.equal(pulses[0], 0.5);
+
+  const row = element({ requestId: "2" });
+  row.classList.add("is-new");
+  onAnimationEnd({ target: row, animationName: "c-request-arrival" });
+  assert.equal(row.classList.contains("is-new"), false, "请求高亮结束后释放动画标记");
 });
 
 test("相同状态轮询不改变实时终端的滚动位置", async () => {
@@ -3438,6 +3586,27 @@ test("页面隐藏时暂停状态与连接摘要轮询并在恢复可见后立�
   assert.equal(typeof onTick, "function");
 });
 
+test("跨搜索导入只保存勾选的新模型，并遵守当前模型的上下文上限", async () => {
+  const harness = await catalogHarness({
+    discoveredModels: ["alpha", "gamma", "delta", "epsilon"].map((slug) => ({ slug })),
+    codexContextLimits: { gamma: 128000 },
+  });
+  await harness.click("discover-models");
+  assert.doesNotMatch(harness.discoveryList().innerHTML, /data-model-choice="alpha"/);
+  await harness.inputDiscoveryFilter("GAMMA");
+  harness.selectDiscovered("gamma");
+  await harness.inputDiscoveryFilter("delta");
+  harness.selectDiscovered("delta");
+  await harness.click("import-all-models");
+  const saves = harness.calls.filter((call) => call.command === "save_model_settings");
+  assert.equal(saves.length, 1);
+  const saved = JSON.parse(JSON.stringify(saves[0].args));
+  assert.deepEqual(saved.policy, { defaultTransport: "auto", models: {} });
+  assert.deepEqual(saved.models.map(({ slug }) => slug), ["alpha", "gamma", "delta"]);
+  assert.equal(saved.models[1].contextWindow, 128000);
+  assert.equal(saved.models[2].contextWindow, 275000);
+});
+
 test("上游发现列表支持本地筛选并按手动创建默认参数初始化模型能力", async () => {
   const discoveredModels = [
     { slug: "deepseek-chat", displayName: "DeepSeek Chat" },
@@ -3490,6 +3659,8 @@ test("上游发现列表支持本地筛选并按手动创建默认参数初始�
   assert.equal(importedModel.fieldSources.defaultReasoningLevel, "模板");
   assert.equal(importedModel.fieldSources.inputModalities, "模板");
 
+  await harness.click("discover-models");
+  assert.doesNotMatch(harness.discoveryList().innerHTML, /data-model-import="deepseek-chat"/);
   await harness.importDiscovered("grok-4.6");
   const grokSave = harness.calls.filter((call) => call.command === "save_model_settings").at(-1);
   assert.ok(grokSave, "save_model_settings was called on grok import");

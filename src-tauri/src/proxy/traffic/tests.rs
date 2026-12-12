@@ -354,6 +354,8 @@ fn request_details_preserve_model_and_connection_context() -> Result<(), Box<dyn
         Some(1_800),
         Some(RequestMetadata {
             model: Some("gpt-5.3-codex".to_owned()),
+            reasoning_effort: Some("high".to_owned()),
+            body_bytes: Some(80),
             thread_id: Some("thread-123".to_owned()),
             session_id: Some("7".to_owned()),
             connection_id: Some("42".to_owned()),
@@ -369,6 +371,11 @@ fn request_details_preserve_model_and_connection_context() -> Result<(), Box<dyn
             .next()
             .ok_or("request detail event missing")?,
     )?;
+    assert_eq!(
+        event.get("reasoningEffort"),
+        Some(&serde_json::json!("high"))
+    );
+    assert_eq!(event.get("bodyBytes"), Some(&serde_json::json!(80)));
     assert_eq!(
         event.get("model"),
         Some(&serde_json::json!("gpt-5.3-codex"))
@@ -408,6 +415,7 @@ fn request_metadata_reads_model_and_codex_ids() {
     headers.insert("session-id", HeaderValue::from_static("session-header"));
     let payload = serde_json::json!({
         "model": "gpt-5.3-codex",
+        "reasoning": { "effort": "xhigh" },
         "client_metadata": {
             "session_id": "session-body",
             "thread_id": "thread-flat",
@@ -418,6 +426,9 @@ fn request_metadata_reads_model_and_codex_ids() {
     let metadata = request_metadata(&headers, payload.to_string().as_bytes());
 
     assert_eq!(metadata.model.as_deref(), Some("gpt-5.3-codex"));
+    assert_eq!(metadata.reasoning_effort.as_deref(), Some("xhigh"));
+    let flat = request_metadata(&headers, br#"{"reasoning_effort":"low"}"#);
+    assert_eq!(flat.reasoning_effort.as_deref(), Some("low"));
     assert_eq!(metadata.thread_id.as_deref(), Some("thread-canonical"));
     assert_eq!(metadata.session_id.as_deref(), Some("session-turn"));
 }

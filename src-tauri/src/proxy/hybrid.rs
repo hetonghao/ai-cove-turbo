@@ -127,6 +127,7 @@ enum ResponseTransport {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct WebSocketSendReceipt {
+    body_bytes: usize,
     raw_bytes: u64,
     sent_bytes: u64,
     compressed: bool,

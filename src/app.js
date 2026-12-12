@@ -51,6 +51,7 @@
     unknown: "未知网络阶段",
   });
   const IMAGE_RESULT_LABELS = { policy: "按策略保留", threshold: "低于阈值", preserve: "保留原图", notSmaller: "原图更小", lossless: "无损", lossy: "有损", resized: "已缩放" };
+  const VISIBLE_IMAGE_DETAILS = 5;
   const REQUEST_FAILURE_LABELS = Object.freeze({
     499: "请求已取消",
     401: "认证失败",
@@ -67,7 +68,15 @@
   const telemetry = window.TurboTelemetry;
   const connectionDom = window.TurboConnectionDOM;
   const numberFormatter = new Intl.NumberFormat("zh-CN");
-  const motion = { pageMs: 180, revealMs: 140, shiftPx: 10, blurPx: 3, easing: "cubic-bezier(0.16, 1, 0.3, 1)" };
+  const motion = { pageMs: 180, revealMs: 140, easing: "cubic-bezier(0.16, 1, 0.3, 1)" };
+  const tabMotion = {
+    id: "tab-entry",
+    indicatorMs: 420,
+    panelMs: 390,
+    rowMs: 310,
+    staggerMs: 24,
+    easing: "cubic-bezier(0.22, 0.72, 0.22, 1)",
+  };
   const UPDATE_PREFERENCE_KEY = "ai-cove-turbo.update-check.v1";
   const $ = (selector) => document.querySelector?.(selector) ?? null;
   const all = (selector) => document.querySelectorAll?.(selector) ?? [];
@@ -195,7 +204,6 @@
     compressionRatio: 42.4,
     updateState: "available",
     updateMessage: "Preview：发现可安装的新版本",
-    modelPolicy: { defaultTransport: "auto", models: { "ox-alpha": "http" }, reason: null },
     transportCapabilities: {
       "gpt-5.3-codex": { transport: "websocket", reasonCode: "ok" },
       "gpt-5.4": { transport: "websocket", reasonCode: "ok" },
@@ -290,7 +298,7 @@
     "install-update": ["install_update"],
   };
   let catalogDraft = null;
-  let modelPolicyDraft = null;
+  const automaticPolicy = { defaultTransport: "auto", models: {} };
   let renderedModelCatalogMarkup = "";
   let modelCatalogActionMessage = "";
   let catalogRepairError = "";
@@ -302,6 +310,8 @@
   let draggedCatalogTargetSlug = "";
   let catalogPointerDrag = null;
   let discoveredModels = [];
+  let discoveryRequest = 0;
+  const selectedModelIds = new Set();
   let discoveryQuery = "";
   let editorDraft = null;
   let editorMode = "create";
@@ -658,8 +668,7 @@
         ?? Array.from(numbers.entries()).find(([id]) => observedConnectionKey(id) === observedConnectionKey(text))?.[1];
       if (mapped) return sequenceNumber(mapped);
     }
-    const isHttp = request?.transport === "HTTP" || (Boolean(request?.route) && request.route !== "hybridWs");
-    return isHttp ? "—（无需长连接）" : "—";
+    return "—";
   }
 
   function detailField(label, value, className = "") {
@@ -667,38 +676,76 @@
     return `<div${attr}><dt>${label}</dt><dd>${escapeHtml(value).replaceAll("\n", "<br>")}</dd></div>`;
   }
 
-  function detailBytes(before, after, noteUnchanged = false) {
-    if (!(before > 0 && after > 0)) return "—";
-    const size = (bytes) => `<span class="c-detail-size">${telemetry.formatBytes(bytes)}</span>`;
-    if (before === after) return size(after) + (noteUnchanged ? ' <span class="c-detail-note">未变</span>' : "");
-    return `${size(before)} <span class="c-detail-size"><span class="c-detail-note">→</span> ${telemetry.formatBytes(after)}</span>`;
+  function requestModel(request) {
+    return request.model || request.modelSlug || "—";
   }
 
-  function detailSaving(before, after) {
-    const rate = telemetry.formatRate(before, after);
-    return `<span class="c-detail-saving${after < before ? " is-reduced" : ""}">节省 <b>${rate}</b></span>`;
+  function compressionSummary(request) {
+    const { rawBytes, sentBytes, bodyBytes, imageCompression: images } = request;
+    if (!(rawBytes > 0 && sentBytes > 0)) return "";
+    const row = (label, before, after) => {
+      const measured = before > 0 && after > 0;
+      const size = measured ? escapeHtml(telemetry.formatBytePair(before, after)) : "—";
+      const saved = measured ? escapeHtml(telemetry.formatByteSavings(before, after)) : "—";
+      const rate = measured ? telemetry.formatRate(before, after, { signed: true }) : "—";
+      return `<div><dt>${label}</dt><dd>${size}</dd><dd>${saved}</dd><dd>${rate}</dd></div>`;
+    };
+    const rows = [row("整体请求", rawBytes, sentBytes)];
+    if (images?.count && !images.fallback) {
+      const intermediate = bodyBytes || images.jsonAfter;
+      rows.push(row("1. 附图压缩", rawBytes, intermediate));
+      rows.push(row("2. 请求体压缩", intermediate, sentBytes));
+    }
+    return `<section class="c-detail-compression" aria-label="压缩信息"><div class="c-detail-columns"><span>压缩阶段</span><span>压缩前 → 后</span><span>节省体积</span><span>节省率</span></div><dl>${rows.join("")}</dl></section>`;
+  }
+
+  function imageRows(details, offset = 0) {
+    const format = (mime) => String(mime || "—").replace(/^image\//, "").toUpperCase();
+    return details.map((item, index) => {
+      const from = format(item.from), to = format(item.to);
+      const formats = escapeHtml(from === to ? from : `${from} → ${to}`);
+      let reason = Object.hasOwn(IMAGE_RESULT_LABELS, item.reason) ? IMAGE_RESULT_LABELS[item.reason] : "保留原图";
+      if (["lossy", "resized"].includes(item.reason) && Number.isInteger(item.quality) && item.quality > 0 && item.quality <= 100) {
+        const lossy = `有损^${item.quality}`;
+        reason = item.reason === "resized" ? `已缩放 · ${lossy}` : lossy;
+      }
+      const size = item.before === item.after ? telemetry.formatBytes(item.before) : telemetry.formatBytePair(item.before, item.after);
+      return `<tr><th scope="row">图 ${offset + index + 1} <span class="c-detail-format">${formats}</span></th><td class="c-detail-size">${escapeHtml(size)}</td><td>${reason}${item.cached ? ' <span class="c-detail-note">· 缓存</span>' : ""}</td></tr>`;
+    }).join("");
   }
 
   function requestImagesMarkup(images) {
     if (images?.fallback) return '<dl class="c-detail-fallback">' + detailField("附图", "保留原图，本机未完成处理") + '</dl>';
     if (!images?.count) return "";
     const details = images.details || [];
-    const format = (mime) => String(mime || "—").replace(/^image\//, "").toUpperCase();
-    const rows = details.map((item, index) => {
-      const from = format(item.from), to = format(item.to);
-      const formats = escapeHtml(from === to ? from : `${from} → ${to}`);
-      const reason = Object.hasOwn(IMAGE_RESULT_LABELS, item.reason) ? IMAGE_RESULT_LABELS[item.reason] : "保留原图";
-      return `<tr><th scope="row">图 ${index + 1} <span class="c-detail-format">${formats}</span></th><td>${detailBytes(item.before, item.after)}</td><td>${reason}${item.cached ? ' <span class="c-detail-note">· 缓存</span>' : ""}</td></tr>`;
-    }).join("");
+    const rows = imageRows(details.slice(0, VISIBLE_IMAGE_DETAILS));
     const table = rows ? `<table class="c-detail-images" aria-label="逐图处理明细"><thead><tr><th scope="col">图片 / 格式</th><th scope="col">大小（前 → 后）</th><th scope="col">处理结果</th></tr></thead><tbody>${rows}</tbody></table>` : "";
-    const other = images.count > details.length ? `<p class="c-detail-note">其他附图 ${numberFormatter.format(images.count - details.length)} 张</p>` : "";
-    return `<section class="c-detail-attachments"><div class="c-detail-line"><h3>附图压缩</h3>${detailSaving(images.before, images.after)}</div>
+    const remaining = details.length - VISIBLE_IMAGE_DETAILS;
+    const toggle = remaining > 0 ? `<button type="button" class="c-detail-toggle" aria-expanded="false">展开其余 ${remaining} 张附图</button>` : "";
+    const other = images.count > details.length ? `<p class="c-detail-note">另有 ${numberFormatter.format(images.count - details.length)} 张附图未记录明细</p>` : "";
+    const sizes = escapeHtml(telemetry.formatBytePair(images.before, images.after));
+    return `<section class="c-detail-attachments">
+      <div class="c-detail-files"><strong>附图文件</strong><span class="c-detail-size">${sizes}</span><span>节省 ${telemetry.formatRate(images.before, images.after)}</span></div>
       <p class="c-detail-counts"><span>已压缩 <b>${numberFormatter.format(images.changed)} / ${numberFormatter.format(images.count)}</b> 张</span><span>缓存命中 ${numberFormatter.format(images.hits)} 张</span><span>本机处理 ${telemetry.formatDuration(images.elapsedMs)}</span></p>
-      <dl class="c-detail-totals"><div><dt>图片大小</dt><dd>${detailBytes(images.before, images.after, true)}</dd></div><div><dt>请求体（压图前后）</dt><dd>${detailBytes(images.jsonBefore, images.jsonAfter, true)}</dd></div></dl>
-      ${table}${other}</section>`;
+      ${table}${toggle}${other}</section>`;
   }
 
-  function requestDetailContentMarkup(request, exception) {
+  function toggleImageRows(button) {
+    const { tooltip, request } = activeNetworkTooltip;
+    const details = request.imageCompression.details;
+    const expanded = button.getAttribute("aria-expanded") === "true";
+    const table = tooltip.querySelector(".c-detail-images");
+    if (expanded) {
+      table.tBodies[1].remove();
+      button.textContent = `展开其余 ${details.length - VISIBLE_IMAGE_DETAILS} 张附图`;
+    } else {
+      table.createTBody().innerHTML = imageRows(details.slice(VISIBLE_IMAGE_DETAILS), VISIBLE_IMAGE_DETAILS);
+      button.textContent = "收起其余附图";
+    }
+    button.setAttribute("aria-expanded", String(!expanded));
+  }
+
+  function requestContextMarkup(request) {
     const threadId = String(request?.threadId || request?.thread_id || "").trim();
     const info = threadId ? sessionInfos.get(String(threadId)) : null;
     const suppliedSessionName = request?.sessionName || request?.session_name;
@@ -714,24 +761,46 @@
         : null;
     const identity = (isSubagent ? detailField("所属父会话", parentName, "c-detail-parent") : "")
       + detailField("会话名称", sessionName, "c-detail-name");
+    const isWebSocket = request.transport !== "HTTP" && (request.route ? request.route === "hybridWs" : request.transport === "WS");
     const meta = [
-      detailField("模型", request?.model || request?.modelSlug || "—"),
-      detailField("会话/连接", `${requestSessionSequence(threadId)} · ${requestConnectionSequence(request, threadId)}`),
+      detailField("模型", requestModel(request)),
+      detailField("思考强度", request.reasoningEffort || "—"),
+      detailField("请求端点", request.path || "—"),
       detailField("首帧/耗时", `${telemetry.formatDuration(request?.firstFrameMs ?? request?.first_frame_ms)} / ${telemetry.formatDuration(request?.durationMs ?? request?.duration_ms)}`),
+      isWebSocket ? detailField("会话/连接", `${requestSessionSequence(threadId)} · ${requestConnectionSequence(request, threadId)}`) : "",
       routeName ? detailField("路由", routeName) : "",
     ].join("");
-    const { rawBytes, sentBytes } = request;
-    const wire = rawBytes > 0 && sentBytes > 0 ? `<div class="c-detail-wire c-detail-line"><h3>请求传输</h3><span class="c-detail-wire-size">${detailBytes(rawBytes, sentBytes, true)}</span>${detailSaving(rawBytes, sentBytes)}</div>` : "";
-    return `<strong>请求详情</strong><dl class="c-detail-identity">${identity}</dl><dl class="c-detail-meta">${meta}</dl>${exception ? '<dl class="c-detail-error">' + detailField("异常", exception) + '</dl>' : ""}${wire}${requestImagesMarkup(request?.imageCompression)}${request?.platformRequestId ? '<dl class="c-detail-trace">' + detailField("平台请求号", request.platformRequestId) + '</dl>' : ""}`;
+    return `<dl class="c-detail-identity">${identity}</dl><dl class="c-detail-meta">${meta}</dl>`;
   }
 
+  function requestDetailContentMarkup(request, exception) {
+    const copy = request.platformRequestId
+      ? `<button type="button" class="c-detail-copy" data-copy-request="${escapeHtml(request.id)}" aria-live="polite">复制平台请求号</button>`
+      : "";
+    const error = exception ? `<dl class="c-detail-error">${detailField("异常", exception)}</dl>` : "";
+    return `<strong>请求详情</strong>${copy}<div class="c-detail-context">${requestContextMarkup(request)}</div>${error}${compressionSummary(request)}${requestImagesMarkup(request.imageCompression)}`;
+  }
+
+  async function copyPlatformRequestId(button) {
+    const request = activeNetworkTooltip?.request;
+    if (!request?.platformRequestId) return;
+    try {
+      await navigator.clipboard.writeText(request.platformRequestId);
+      button.textContent = "已复制请求号";
+    } catch {
+      button.textContent = "复制失败，重试";
+    }
+    window.setTimeout(() => { button.textContent = "复制平台请求号"; }, 1800);
+  }
 
   function requestDetailTooltipId(requestId) {
     return `request-detail-${String(requestId).replace(/[^a-zA-Z0-9_-]/g, "-")}`;
   }
 
   function requestDetailMarkup(request, exception, tooltipId, label = requestFailureLabel(request)) {
-    return `<span class="c-transport__detail" tabindex="0" aria-describedby="${tooltipId}">${escapeHtml(label)}</span><div class="c-transport__tooltip c-request-detail" id="${tooltipId}" role="tooltip">${requestDetailContentMarkup(request, exception)}</div>`;
+    const interactive = request.platformRequestId || request.imageCompression?.details?.length > VISIBLE_IMAGE_DETAILS;
+    const role = interactive ? 'role="dialog" aria-label="请求详情"' : 'role="tooltip"';
+    return `<span class="c-transport__detail" tabindex="0" aria-describedby="${tooltipId}">${escapeHtml(label)}</span><div class="c-transport__tooltip c-request-detail" id="${tooltipId}" ${role}>${requestDetailContentMarkup(request, exception)}</div>`;
   }
 
   function refreshRequestDetailRows(threadId) {
@@ -745,9 +814,9 @@
         const tooltip = document.getElementById?.(requestDetailTooltipId(request.id))
           || row?.querySelector?.(".c-transport__tooltip");
         if (!tooltip) return;
-        const recovering = request.failurePhase === "hybridIdle";
-        const releaseRebuild = recovering && Number(request.status) === 1012 && request.failureReason === "service restarting";
-        tooltip.innerHTML = requestDetailContentMarkup(request, requestFailureDetail(request, { releaseRebuild, recovering }));
+        const context = tooltip.querySelector(".c-detail-context");
+        if (!context) return;
+        context.innerHTML = requestContextMarkup(request);
         if (activeNetworkTooltip?.tooltip === tooltip) positionNetworkTooltip(activeNetworkTooltip.trigger);
       });
   }
@@ -1032,7 +1101,7 @@
   function renderControls() {
     const updateState = String(state.updateState).toLowerCase();
     const updateBusy = ["downloading", "installing"].includes(updateState);
-    const dirtyModelSettings = modelSettingsDirty();
+    const dirtyModelSettings = catalogListDirty();
     const modelSettingsBusy = Boolean(pendingAction);
     const catalogProblem = state.catalog?.problem;
     const pressed = {
@@ -1111,11 +1180,6 @@
     return JSON.stringify((models || []).map(({ slug, visibility, priority }) => ({ slug, visibility, priority })));
   }
 
-  function policySignature(policy) {
-    const models = Object.entries(policy?.models || {}).sort(([left], [right]) => left.localeCompare(right));
-    return JSON.stringify({ defaultTransport: policy?.defaultTransport || "auto", models });
-  }
-
   function catalogListDirty() {
     return Boolean(catalogDraft) && catalogListSignature(catalogDraft) !== catalogListSignature(state.catalog?.models);
   }
@@ -1143,14 +1207,6 @@
       && levels.some((level) => level.effort === model?.defaultReasoningLevel);
   }
 
-  function policyDraftDirty() {
-    return Boolean(modelPolicyDraft) && policySignature({ defaultTransport: state.modelPolicy?.defaultTransport, models: modelPolicyDraft }) !== policySignature(state.modelPolicy);
-  }
-
-  function modelSettingsDirty() {
-    return catalogListDirty() || policyDraftDirty();
-  }
-
   function editorDraftDirty() {
     return Boolean(editorDraft && editorTouchedFields.size);
   }
@@ -1170,36 +1226,21 @@
     button.title = label;
   }
 
-  function syncTransportButtons(row, transport) {
-    row?.querySelectorAll?.("[data-model-transport]")?.forEach((button) => {
-      button.setAttribute("aria-pressed", String(button.dataset.modelTransport === transport));
-    });
-  }
-
   function catalogModels() {
     if (!catalogDraft) catalogDraft = (state.catalog?.models ?? []).map((model) => ({ ...model }));
     return catalogDraft;
   }
 
-  function policyModels() {
-    if (!modelPolicyDraft) modelPolicyDraft = { ...(state.modelPolicy?.models || {}) };
-    return modelPolicyDraft;
-  }
-
   function capabilityBadge(slug) {
     const capability = state.transportCapabilities?.[slug];
-    const autoPolicy = (state.modelPolicy?.models?.[slug] || state.modelPolicy?.defaultTransport || "auto") === "auto";
-    const wsTooltip = "来自于 AI Cove 的模型能力：支持 Hybrid WebSocket 加速，建议配置传输方式：自动。";
-    const httpTooltip = "来自于 AI Cove 的模型能力：支持 压缩 HTTP，建议配置传输方式：HTTP。无需 WS 预热。";
+    const wsTooltip = "此模型支持 Hybrid WebSocket 加速。";
+    const httpLabel = state.compressionEnabled ? "压缩 HTTP" : "HTTP";
+    const httpTooltip = `Turbo 自动使用${httpLabel}，无需 WebSocket 预热。`;
     const unavailableTooltip = "来自于 AI Cove 的提示：当前密钥或分组下此模型暂不可用";
     const unavailable = modelCapabilityUnavailable(capability);
-    const isWs = state.websocketEnabled && autoPolicy && capability?.transport === "websocket";
     const pending = !capability || capability.reasonCode === "capability_expired";
-    const label = !capability
-      ? autoPolicy ? "自动 → 压缩 HTTP" : "压缩 HTTP"
-      : unavailable
-      ? "不可用"
-      : isWs ? "WS 可用" : autoPolicy ? "自动 → 压缩 HTTP" : "压缩 HTTP";
+    const isWs = !pending && state.websocketEnabled && capability.transport === "websocket";
+    const label = unavailable ? "不可用" : isWs ? "WS 可用" : httpLabel;
     const tooltip = pending
       ? (!capability ? "能力尚未确认，暂用 HTTP；无需 WS 预热" : "能力已过期，暂用 HTTP；无需 WS 预热")
       : unavailable
@@ -1299,10 +1340,7 @@
   }
 
   function modelCatalogMarkup() {
-    const policies = policyModels();
-    // aria-pressed="${String(transport === "auto")}" remains the transport DOM contract.
     return catalogModels().map((model) => {
-      const transport = policies[model.slug] || "auto";
       const modelLabel = model.displayName || model.slug;
       const confirmationClass = modelIsComplete(model) ? "" : " b-model-row__confirm";
       const context = modelContextLabel(model);
@@ -1331,7 +1369,7 @@
         : '';
       const sourceMarkup = !differenceCount && source && source !== "上游" && source !== "冲突"
         ? '<span data-model-source="' + escapeHtml(source) + '">' + escapeHtml(source) + '</span>' : '';
-      return '<article class="b-model-row" draggable="false" data-model-slug="' + escapeHtml(model.slug) + '"><button class="b-model-row__drag" type="button" draggable="true" data-model-drag-handle aria-label="拖动 ' + escapeHtml(modelLabel) + ' 调整优先级" title="拖动调整优先级"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="6" r="1.5"/><circle cx="16" cy="6" r="1.5"/><circle cx="8" cy="12" r="1.5"/><circle cx="16" cy="12" r="1.5"/><circle cx="8" cy="18" r="1.5"/><circle cx="16" cy="18" r="1.5"/></svg></button><span class="b-model-row__copy"><span class="b-model-row__identity">' + rootModelStatusMarkup(model) + '<strong>' + escapeHtml(modelLabel) + '</strong>' + modelSlugMarkup(model, modelLabel) + '</span><span class="b-model-row__details' + confirmationClass + '"><span>' + escapeHtml(context) + '</span>' + sourceMarkup + '</span>' + capabilityBadge(model.slug) + '<div class="b-transport-toggle" role="group" aria-label="传输方式：' + escapeHtml(modelLabel) + '"><button class="b-transport-toggle__option" type="button" data-model-transport="auto" aria-pressed="' + String(transport === "auto") + '">自动</button><button class="b-transport-toggle__option" type="button" data-model-transport="http" aria-pressed="' + String(transport === "http") + '">HTTP</button></div></span><span class="b-model-row__actions">' + /* fastMarkup + */ differenceMarkup + '<button class="b-model-row__edit" type="button" data-model-edit aria-label="编辑 ' + escapeHtml(modelLabel) + '">编辑</button><button class="b-model-row__copy-action" type="button" data-model-copy aria-label="复制 ' + escapeHtml(modelLabel) + '">复制</button><button class="b-model-row__visibility" type="button" data-model-visibility-toggle aria-pressed="' + String(visible) + '" aria-label="' + escapeHtml(visibilityLabel) + '" title="' + escapeHtml(visibilityLabel) + '">' + visibilityIcon(visible) + '</button>' + deleteMarkup + '</span></article>';
+      return '<article class="b-model-row" draggable="false" data-model-slug="' + escapeHtml(model.slug) + '"><button class="b-model-row__drag" type="button" draggable="true" data-model-drag-handle aria-label="拖动 ' + escapeHtml(modelLabel) + ' 调整优先级" title="拖动调整优先级"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="6" r="1.5"/><circle cx="16" cy="6" r="1.5"/><circle cx="8" cy="12" r="1.5"/><circle cx="16" cy="12" r="1.5"/><circle cx="8" cy="18" r="1.5"/><circle cx="16" cy="18" r="1.5"/></svg></button><span class="b-model-row__copy"><span class="b-model-row__identity">' + rootModelStatusMarkup(model) + '<strong>' + escapeHtml(modelLabel) + '</strong>' + modelSlugMarkup(model, modelLabel) + '</span><span class="b-model-row__details' + confirmationClass + '"><span>' + escapeHtml(context) + '</span>' + sourceMarkup + '</span>' + capabilityBadge(model.slug) + '</span><span class="b-model-row__actions">' + /* fastMarkup + */ differenceMarkup + '<button class="b-model-row__edit" type="button" data-model-edit aria-label="编辑 ' + escapeHtml(modelLabel) + '">编辑</button><button class="b-model-row__copy-action" type="button" data-model-copy aria-label="复制 ' + escapeHtml(modelLabel) + '">复制</button><button class="b-model-row__visibility" type="button" data-model-visibility-toggle aria-pressed="' + String(visible) + '" aria-label="' + escapeHtml(visibilityLabel) + '" title="' + escapeHtml(visibilityLabel) + '">' + visibilityIcon(visible) + '</button>' + deleteMarkup + '</span></article>';
     }).join("");
   }
   function catalogRows() {
@@ -1420,7 +1458,7 @@
       list.scrollTop = scrollTop;
       renderedModelCatalogMarkup = markup;
     }
-    all("[data-model-drag-handle], [data-model-transport], [data-model-visibility-toggle], [data-model-edit], [data-model-copy]").forEach((control) => {
+    all("[data-model-drag-handle], [data-model-visibility-toggle], [data-model-edit], [data-model-copy]").forEach((control) => {
       control.disabled = catalogReadOnly;
       if (Object.hasOwn(control.dataset, "modelDragHandle")) control.draggable = !catalogReadOnly;
     });
@@ -1482,7 +1520,29 @@
   function markEditorFieldTouched(target) {
     const key = target?.dataset?.modelField;
     const field = editorFieldSourceKeys[key] || key || (target?.dataset?.modelEffort ? "supportedReasoningLevels" : null);
-    if (field) editorTouchedFields.add(field);
+    if (!field) return;
+    editorTouchedFields.add(field);
+    clearEditorError();
+    const source = modelEditorElement(`[data-model-source-for="${field}"]`);
+    if (source) {
+      source.textContent = "来源：用户";
+      source.dataset.source = "用户";
+    }
+    if (key === "slug") syncEditorName();
+  }
+
+  function syncEditorName() {
+    const name = modelEditorElement('[data-model-field="displayName"]');
+    const id = modelEditorElement('[data-model-field="slug"]');
+    if (name) name.placeholder = id?.value.trim() || "默认使用模型 ID";
+  }
+
+  function clearEditorError() {
+    const error = $("[data-model-editor-error]");
+    if (error) error.textContent = "";
+    const invalid = modelEditorElement('[aria-invalid="true"]');
+    invalid?.removeAttribute("aria-invalid");
+    invalid?.removeAttribute("aria-errormessage");
   }
 
   function defaultModelCapabilities() {
@@ -1570,9 +1630,12 @@
     if (capped) editorCappedAt = cap;
     else if (newInput || editorCappedAt !== cap) editorCappedAt = null;
     const adjusted = editorCappedAt !== null;
+    all("[data-model-context-preset]").forEach((button) => {
+      button.setAttribute("aria-pressed", String(Number(button.dataset.modelContextPreset) === contextWindow));
+    });
     const help = modelEditorElement("#model-context-help");
     if (help) {
-      let message = "单位：tokens。修改此值时，上下文窗口和最大上下文会一起更新。";
+      let message = editorMode === "edit" ? "修改窗口会同步更新本地上限。" : "";
       if (cap !== null) {
         const max = numberFormatter.format(cap);
         message = adjusted ? `${contextWindow === cap ? "窗口" : "本地上限"}已调至 Codex 允许的最大值 ${max} tokens。点击「保存调整」应用。`
@@ -1582,15 +1645,16 @@
       help.dataset.adjusted = String(adjusted);
     }
     const save = modelEditorElement('[data-model-editor-action="save"]');
-    if (save) save.textContent = adjusted ? "保存调整" : "保存";
+    if (save) save.textContent = adjusted ? "保存调整" : editorMode === "edit" ? "保存修改" : "添加模型";
     const hint = modelEditorElement("[data-model-compact-hint]");
     if (!hint) return;
     if (contextWindow === null) {
-      hint.textContent = `请输入不小于 ${numberFormatter.format(minimum)} 的整数。`;
+      hint.textContent = editorMode === "edit" && !editorTouchedFields.has("contextWindow")
+        ? "此模型尚未声明上下文窗口。" : `请输入不小于 ${numberFormatter.format(minimum)} 的整数。`;
     } else {
       const threshold = autoCompactTokenLimit == null ? Math.floor(contextWindow * 0.9)
         : Math.min(autoCompactTokenLimit, Math.floor(contextWindow * 0.9));
-      hint.textContent = "较早的对话内容约在 " + numberFormatter.format(threshold) + " tokens 时开始自动压缩。";
+      hint.textContent = `对话达到约 ${numberFormatter.format(threshold)} tokens 时自动压缩。`;
     }
   }
 
@@ -1618,7 +1682,7 @@
     const selected = new Set((editorDraft?.supportedReasoningLevels || []).map((level) => level.effort));
     const custom = [...selected].filter((effort) => !MODEL_REASONING_OPTIONS.includes(effort));
     const options = MODEL_REASONING_OPTIONS.map((effort) => '<label><input type="checkbox" data-model-field="model-effort" data-model-effort="' + escapeHtml(effort) + '"' + (selected.has(effort) ? " checked" : "") + ' /> <span>' + escapeHtml(effort) + "</span></label>").join("");
-    const preserved = custom.length ? '<small class="b-model-editor__preserved-efforts">已保留上游 effort：' + escapeHtml(custom.join("、")) + "</small>" : "";
+    const preserved = custom.length ? '<small class="b-model-editor__preserved-efforts">同时保留上游提供的 ' + escapeHtml(custom.join("、")) + "</small>" : "";
     container.innerHTML = options + preserved;
   }
 
@@ -1630,9 +1694,9 @@
     if (undoButton) undoButton.disabled = false;
     setEditorField("slug", editorDraft.slug);
     setEditorField("displayName", editorDraft.displayName || editorDraft.slug);
+    syncEditorName();
     setEditorField("description", editorDraft.description || "");
     setEditorField("context-window", editorDraft.contextWindow);
-    setEditorField("transport", policyModels()[editorDraft.slug] || "auto");
     renderEditorEffortOptions();
     syncEditorReasoningOptions();
     const slugField = modelEditorElement('[data-model-field="slug"]');
@@ -1655,7 +1719,7 @@
   }
 
   function openModelDialog(dialog) {
-    if (!dialog) return;
+    if (!dialog || dialog.open) return;
     dialog.hidden = false;
     if (dialog.showModal) dialog.showModal();
     else dialog.open = true;
@@ -1663,9 +1727,42 @@
 
   function closeModelDialog(dialog) {
     if (!dialog) return;
-    if (dialog === $("[data-model-editor]") && editorDraft) editorDraft = readModelEditor();
+    if (dialog === $("[data-model-discovery]")) discoveryRequest += 1;
     if (dialog.open && dialog.close) dialog.close();
     dialog.hidden = true;
+  }
+
+  function setModelDialogBusy(dialog, busy) {
+    dialog.setAttribute("aria-busy", String(busy));
+    const fields = busy ? "input:enabled, select:enabled, textarea:enabled, button:enabled" : "[data-busy-field]";
+    dialog.querySelectorAll?.(fields).forEach((field) => {
+      field.toggleAttribute("data-busy-field", busy);
+      field.disabled = busy;
+    });
+    if (busy) catalogMutationVersion += 1;
+    renderControls();
+  }
+
+  function showModelSaveError(target, message, error) {
+    if (!target) return;
+    const detail = error instanceof Error ? error.message : String(error);
+    target.textContent = message;
+    if (target.insertAdjacentHTML && detail) {
+      target.insertAdjacentHTML("beforeend", `<details><summary>技术详情</summary><code>${escapeHtml(detail)}</code></details>`);
+    }
+  }
+
+  function revealSavedModel(slug, message) {
+    modelCatalogActionMessage = message;
+    renderState({ forceCatalog: true });
+    const row = catalogRows().find((item) => item.dataset.modelSlug === slug);
+    row?.scrollIntoView?.({ block: "nearest" });
+    row?.querySelector?.("[data-model-edit]")?.focus?.({ preventScroll: true });
+    playMotion(row, [
+      { backgroundColor: "var(--turbo-accent-ring)", transform: "translateY(8px)" },
+      { backgroundColor: "var(--turbo-accent-soft)", transform: "translateY(0)", offset: 0.55 },
+      { transform: "translateY(0)" },
+    ], 680);
   }
 
   function upstreamCandidates() {
@@ -1765,7 +1862,7 @@
 
   function openModelEditor(model, mode, sourceSlug = "") {
     const draftKey = `${mode}:${sourceSlug || model?.slug || "new"}`;
-    const reuseDraft = Boolean(editorDraft && editorDraftKey === draftKey);
+    const reuseDraft = editorDraftKey === draftKey && editorDraftDirty();
     editorMode = mode;
     if (!reuseDraft) {
       editorCappedAt = null;
@@ -1778,12 +1875,21 @@
     const title = $("[data-model-editor] h2");
     if (title) title.textContent = mode === "copy" ? "复制模型" : mode === "edit" ? "编辑模型" : "添加模型";
     const summary = $("[data-model-editor-summary]");
-    if (summary) summary.textContent = mode === "copy" ? "复制后模型 ID 可修改，原模型的传输策略和历史关联保持不变。" : "字段来源会随目录一起保留在 Turbo 元数据中。";
-    renderModelEditor();
-    const error = $("[data-model-editor-error]");
-    if (error) error.textContent = "";
-    openModelDialog($("[data-model-editor]"));
-    modelEditorElement('[data-model-field="slug"]')?.focus?.();
+    if (summary) summary.textContent = mode === "copy" ? "填写新的模型 ID，其余设置沿用原模型。"
+      : mode === "edit" ? "模型 ID 固定。需要更换 ID 时，可以复制模型。" : "只需填写上游的模型 ID，其他设置可稍后调整。";
+    const dialog = $("[data-model-editor]");
+    dialog.dataset.mode = mode;
+    if (!reuseDraft) {
+      renderModelEditor();
+      clearEditorError();
+      const advanced = modelEditorElement(".b-model-editor__advanced");
+      if (advanced) advanced.open = false;
+    }
+    openModelDialog(dialog);
+    const field = mode === "edit" ? "displayName" : "slug";
+    modelEditorElement(`[data-model-field="${field}"]`)?.focus?.();
+    const body = modelEditorElement(".b-model-editor__body");
+    if (body) body.scrollTop = 0;
   }
 
   function readModelEditor() {
@@ -1804,7 +1910,7 @@
     const result = {
       ...editorDraft,
       slug,
-      displayName: String(read("displayName")?.value || "").trim(),
+      displayName: String(read("displayName")?.value || "").trim() || slug,
       description: String(read("description")?.value || "").trim() || (editorMode === "edit" ? "" : `Codex 模型 ${slug}`),
       visibility: editorMode === "edit" ? editorOriginal?.visibility || "list" : "list",
       ...editorContext().values,
@@ -1829,23 +1935,25 @@
   }
 
   function validateModelEditor(model) {
-    if (!model.slug) return "模型 ID 不能为空。";
-    if (editorMode !== "edit" && catalogModels().some((candidate) => candidate.slug === model.slug)) return "模型 ID 已存在，请修改后再保存。";
-    if (!model.displayName) return "显示名称不能为空。";
+    if (!model.slug) return { field: "slug", message: "请填写上游提供的模型 ID。" };
+    if (editorMode !== "edit" && /\s/.test(model.slug)) return { field: "slug", message: "请去掉模型 ID 中的空格。" };
+    if (editorMode !== "edit" && state.catalog.models.some((candidate) => candidate.slug === model.slug)) {
+      return { field: "slug", message: "模型 ID 已存在，请换一个 ID 或在列表中编辑该模型。" };
+    }
     const original = editorMode === "edit" ? catalogModels().find((candidate) => candidate.slug === editorDraft.slug) : null;
     const legacyPresentationOnly = original && !modelIsComplete(original) && model.maxContextWindow === null && model.contextWindow === null;
     if (legacyPresentationOnly) {
       const changedAdvancedField = ["contextWindow", "maxContextWindow", "supportedReasoningLevels", "defaultReasoningLevel"]
         .some((field) => editorTouchedFields.has(field));
-      return changedAdvancedField ? "该旧目录尚未声明完整能力；请先补充上下文窗口后再修改能力字段。" : "";
+      return changedAdvancedField ? { field: "context-window", message: "请先补充上下文窗口，再修改思考强度。" } : null;
     }
     const minimum = contextMinimum(codexContextLimit(model.slug));
     if (!Number.isSafeInteger(model.contextWindow) || model.contextWindow < minimum
       || !Number.isSafeInteger(model.maxContextWindow) || model.contextWindow > model.maxContextWindow)
-      return `请输入不小于 ${numberFormatter.format(minimum)} 的上下文窗口整数。`;
-    if (!model.supportedReasoningLevels?.length) return "请填写至少一个 reasoning effort（不支持推理时填写 none）。";
-    if (model.defaultReasoningLevel && !model.supportedReasoningLevels.some((level) => level.effort === model.defaultReasoningLevel)) return "默认 reasoning effort 必须来自支持列表。";
-    if (model.defaultServiceTier && !model.serviceTiers?.some((tier) => tier.id === model.defaultServiceTier)) return "默认服务层必须来自服务层列表。";
+      return { field: "context-window", message: `请输入不小于 ${numberFormatter.format(minimum)} 的上下文窗口整数。` };
+    if (!model.supportedReasoningLevels?.length) return { field: "model-effort", message: "请至少选择一个思考强度。" };
+    if (!model.supportedReasoningLevels.some((level) => level.effort === model.defaultReasoningLevel)) return { field: "reasoning-effort", message: "请选择一个已勾选的强度作为默认值。" };
+    if (model.defaultServiceTier && !model.serviceTiers?.some((tier) => tier.id === model.defaultServiceTier)) return { message: "默认服务层必须来自服务层列表。" };
     if (editorMode !== "edit" && model.supportsReasoningSummaryParameter === false) model.defaultReasoningSummary = "none";
     return "";
   }
@@ -1864,43 +1972,23 @@
     return result;
   }
 
-  function mergeSavedPolicyIntoDraft(savedPolicy, previousDraft, previousPolicy) {
-    if (!previousDraft || policySignature(previousPolicy) === policySignature({ ...previousPolicy, models: previousDraft })) return null;
-    const result = {};
-    const slugs = new Set([...Object.keys(savedPolicy?.models || {}), ...Object.keys(previousDraft)]);
-    slugs.forEach((slug) => {
-      if (Object.hasOwn(previousDraft, slug)) result[slug] = previousDraft[slug];
-      else if (Object.hasOwn(savedPolicy?.models || {}, slug)) result[slug] = savedPolicy.models[slug];
-    });
-    return result;
-  }
-
-  async function persistModelEntry(model, transport) {
+  async function persistModelEntry(model) {
     const previousDraft = catalogDraft || [];
     const previousStateModels = state.catalog?.models || [];
-    const previousPolicyDraft = modelPolicyDraft;
-    const previousPolicy = { defaultTransport: state.modelPolicy?.defaultTransport || "auto", models: { ...(state.modelPolicy?.models || {}) } };
     const source = editorMode === "edit" ? previousStateModels.find((candidate) => candidate.slug === editorOriginal?.slug) : null;
     const persisted = { ...model, visibility: source?.visibility || "list", priority: source?.priority || Math.max(0, ...previousStateModels.map((candidate) => Number(candidate.priority) || 0)) + 1 };
     const legacyPresentationOnly = Boolean(source && !modelIsComplete(source) && !modelIsComplete(persisted));
-    const nextPolicyModels = { ...policyModels() };
-    if (transport === "http") nextPolicyModels[persisted.slug] = "http";
-    else delete nextPolicyModels[persisted.slug];
-    const policyUpdate = { defaultTransport: state.modelPolicy?.defaultTransport || "auto", models: nextPolicyModels };
     if (invoke) {
       if (legacyPresentationOnly) {
         state.catalog = await invoke("update_model_catalog", {
           updates: [{ slug: persisted.slug, displayName: persisted.displayName, description: persisted.description }],
           expectedRevision: state.catalog.revision,
         });
-        if (policySignature(policyUpdate) !== policySignature(state.modelPolicy)) {
-          state.modelPolicy = await invoke("update_model_policy", { update: policyUpdate });
-        }
       } else {
         const models = previousStateModels
           .filter((candidate) => candidate.slug !== persisted.slug && modelIsComplete(candidate))
           .concat(persisted);
-        const saved = await invoke("save_model_settings", { models, expectedRevision: state.catalog.revision, policy: policyUpdate });
+        const saved = await invoke("save_model_settings", { models, expectedRevision: state.catalog.revision, policy: automaticPolicy });
         if (saved?.catalog) state.catalog = saved.catalog;
         state.modelPolicy = saved.modelPolicy || state.modelPolicy;
         if (saved?.error) {
@@ -1914,10 +2002,8 @@
         : [...previousStateModels.filter((candidate) => candidate.slug !== persisted.slug), persisted]
           .sort((left, right) => (Number(left.priority) || 0) - (Number(right.priority) || 0));
       state.catalog = { ...state.catalog, models, restartRequired: true, loaded: false, requestVerified: false, state: "owned" };
-      state.modelPolicy = { ...state.modelPolicy, models: nextPolicyModels };
     }
     catalogDraft = mergeSavedModelIntoListDraft(state.catalog.models, previousDraft, previousStateModels);
-    modelPolicyDraft = mergeSavedPolicyIntoDraft(state.modelPolicy, previousPolicyDraft, previousPolicy);
   }
 
   async function deleteModelEntry(slug) {
@@ -1937,23 +2023,19 @@
     const nextModels = models
       .filter((model) => model.slug !== slug)
       .map((model, priority) => ({ ...model, priority: priority + 1 }));
-    const nextPolicy = { defaultTransport: state.modelPolicy?.defaultTransport || "auto", models: { ...policyModels() } };
-    delete nextPolicy.models[slug];
     pendingAction = "delete-model";
     modelCatalogActionMessage = "";
     renderControls();
     try {
       if (invoke) {
-        const saved = await invoke("save_model_settings", { models: nextModels, expectedRevision: state.catalog.revision, policy: nextPolicy, removeSlugs: [slug] });
+        const saved = await invoke("save_model_settings", { models: nextModels, expectedRevision: state.catalog.revision, policy: automaticPolicy, removeSlugs: [slug] });
         if (saved?.catalog) state.catalog = saved.catalog;
         state.modelPolicy = saved?.modelPolicy || state.modelPolicy;
         if (saved?.error) throw new Error(saved.error);
       } else {
         state.catalog = { ...state.catalog, models: nextModels, restartRequired: true, loaded: false, requestVerified: false, state: "owned" };
-        state.modelPolicy = nextPolicy;
       }
       catalogDraft = null;
-      modelPolicyDraft = null;
       renderedModelCatalogMarkup = "";
       modelCatalogActionMessage = "";
     } catch (error) {
@@ -1966,40 +2048,41 @@
   }
 
   async function saveModelEditor() {
+    if (pendingAction || !editorDraft) return;
+    clearEditorError();
     renderEditorContextHint();
     const model = readModelEditor();
     const error = $("[data-model-editor-error]");
     const validation = validateModelEditor(model);
     if (validation) {
-      if (error) error.textContent = validation;
+      if (error) error.textContent = validation.message;
+      const field = modelEditorElement(`[data-model-field="${validation.field}"]`);
+      field?.setAttribute("aria-invalid", "true");
+      field?.setAttribute("aria-errormessage", "model-editor-error");
+      field?.focus?.();
       return;
     }
-    const transport = modelEditorElement('[data-model-field="transport"]')?.value;
+    const dialog = $("[data-model-editor]");
     pendingAction = "save-model-editor";
-    renderControls();
+    setModelDialogBusy(dialog, true);
     const saveButton = modelEditorElement('[data-model-editor-action="save"]');
-    const undoButton = modelEditorElement('[data-model-editor-action="undo"]');
-    if (saveButton) saveButton.disabled = true;
-    if (undoButton) undoButton.disabled = true;
+    if (saveButton) saveButton.textContent = "正在保存…";
     try {
-      await persistModelEntry(model, transport);
+      await persistModelEntry(model);
     } catch (saveError) {
-      if (error) error.textContent = saveError instanceof Error ? saveError.message : String(saveError);
-      state.technicalDetail = saveError instanceof Error ? saveError.message : String(saveError);
+      showModelSaveError(error, "模型未能保存，请检查设置后重试。", saveError);
       return;
     } finally {
       pendingAction = "";
-      if (saveButton) saveButton.disabled = false;
-      if (undoButton) undoButton.disabled = false;
-      renderControls();
+      setModelDialogBusy(dialog, false);
+      renderEditorContextHint();
     }
-    closeModelDialog($("[data-model-editor]"));
+    closeModelDialog(dialog);
     editorDraft = null;
     editorOriginal = null;
     editorTouchedFields = new Set();
     editorDraftKey = "";
-    renderedModelCatalogMarkup = "";
-    renderState();
+    revealSavedModel(model.slug, `${editorMode === "edit" ? "已保存" : "已添加"} ${model.displayName}。`);
   }
 
   function undoModelEditor() {
@@ -2007,57 +2090,119 @@
     editorDraft = cloneModel(editorOriginal || createModelDraft());
     editorTouchedFields = new Set();
     renderModelEditor();
-    const error = $("[data-model-editor-error]");
-    if (error) error.textContent = "";
+    clearEditorError();
   }
 
-  function renderDiscoveredModels() {
+  async function discoverModels() {
+    if (pendingAction || state.catalog?.problem) return;
+    const request = ++discoveryRequest;
+    const dialog = $("[data-model-discovery]");
     const list = $("[data-model-discovery-list]");
-    if (!list) return;
-    const existing = new Map(catalogModels().map((model) => [model.slug, model]));
-    const query = discoveryQuery.trim().toLowerCase();
-    const filtered = query
-      ? discoveredModels.filter((model) =>
-          (model.slug && model.slug.toLowerCase().includes(query)) ||
-          (model.displayName && model.displayName.toLowerCase().includes(query))
-        )
-      : discoveredModels;
-    list.innerHTML = discoveredModels.length
-      ? (filtered.length
-        ? filtered.map((model) => {
-          const current = existing.get(model.slug);
-          const conflict = current?.maxContextWindow && model.maxContextWindow && current.maxContextWindow !== model.maxContextWindow;
-          const status = conflict ? "上下文上限冲突" : current ? "已在目录" : "可导入";
-          const action = current
-            ? '<button type="button" disabled data-existing="true" aria-label="' + escapeHtml(model.slug) + ' 已存在">已存在</button>'
-            : '<button type="button" data-model-import="' + escapeHtml(model.slug) + '" data-existing="false">导入</button>';
-          return '<article class="b-model-discovery__item"><strong>' + escapeHtml(model.displayName || model.slug) + '</strong><code>' + escapeHtml(model.slug) + '</code><small>' + escapeHtml(modelIsComplete(model) ? modelContextLabel(model) + " · " + modelReasoningLabel(model) : "能力待确认") + '</small><span data-existing="' + String(Boolean(current)) + '" data-conflict="' + String(Boolean(conflict)) + '">' + status + '</span>' + action + '</article>';
-        }).join("")
-        : '<p class="b-model-catalog__message">未找到匹配的模型。</p>')
-      : '<p class="b-model-catalog__message">尚未发现模型。</p>';
+    const filter = $("[data-model-discovery-filter]");
     const summary = $("[data-model-discovery-summary]");
-    if (summary) {
-      summary.textContent = query
-        ? `匹配 ${filtered.length} / ${discoveredModels.length} 个模型 · 当前密钥可用 · API Key 不会进入界面或目录`
-        : `${discoveredModels.length} 个模型 · 当前密钥可用 · API Key 不会进入界面或目录`;
+    discoveredModels = [];
+    selectedModelIds.clear();
+    discoveryQuery = "";
+    filter.value = "";
+    filter.disabled = true;
+    summary.textContent = "正在读取当前密钥可用的模型…";
+    list.setAttribute("aria-busy", "true");
+    list.innerHTML = '<div class="b-model-discovery__skeleton" aria-hidden="true"></div>'.repeat(4);
+    list.scrollTop = 0;
+    syncDiscoverySelection();
+    openModelDialog(dialog);
+    try {
+      const result = invoke ? await invoke("discover_model_catalog") : {
+        models: [...previewStatus.catalog.models, { slug: "deepseek-chat" }, { slug: "deepseek-reasoner" }],
+      };
+      if (request !== discoveryRequest) return;
+      discoveredModels = result.models || [];
+      filter.disabled = !discoveredModels.length;
+      renderDiscoveredModels();
+      if (discoveredModels.length) filter.focus?.();
+    } catch (error) {
+      if (request !== discoveryRequest) return;
+      const detail = error instanceof Error ? error.message : String(error);
+      summary.textContent = "模型发现未完成";
+      list.innerHTML = `<div class="b-model-discovery__empty" role="alert"><p>${escapeHtml(detail)}</p><button type="button" data-model-retry>重新发现</button></div>`;
+      list.querySelector?.("[data-model-retry]")?.focus();
+    } finally {
+      if (request === discoveryRequest) list.setAttribute("aria-busy", "false");
     }
-    const importAll = $("[data-action=\"import-all-models\"]");
-    const importablePool = query ? filtered : discoveredModels;
-    const importableCount = importablePool.filter((model) => !existing.has(model.slug)).length;
-    if (importAll) {
-      importAll.disabled = importableCount === 0;
-      importAll.setAttribute("aria-disabled", String(importableCount === 0));
-      importAll.textContent = importableCount ? `导入全部新模型（${importableCount}）` : "全部已在目录";
+  }
+
+  function syncDiscoverySelection() {
+    const choices = Array.from(all("[data-model-choice]"));
+    const selectAll = $("[data-model-select-all]");
+    const clear = $("[data-model-clear-selection]");
+    const submit = $('[data-action="import-all-models"]');
+    const error = $("[data-model-discovery-error]");
+    if (error) error.textContent = "";
+    let visibleSelected = 0;
+    choices.forEach((choice) => {
+      choice.checked = selectedModelIds.has(choice.dataset.modelChoice);
+      if (choice.checked) visibleSelected += 1;
+    });
+    if (selectAll) {
+      selectAll.disabled = choices.length === 0;
+      selectAll.checked = choices.length > 0 && visibleSelected === choices.length;
+      selectAll.indeterminate = visibleSelected > 0 && !selectAll.checked;
     }
+    const count = selectedModelIds.size;
+    $("[data-model-discovery]").classList.toggle("has-selection", count > 0);
+    if (clear) clear.hidden = !count;
+    if (submit) {
+      submit.disabled = !count;
+      submit.textContent = count ? `导入所选（${count}）` : "导入所选";
+    }
+  }
+
+  function renderDiscoveredModels(scrollTop = 0) {
+    const list = $("[data-model-discovery-list]");
+    const existing = new Map(state.catalog.models.map((model) => [model.slug, model]));
+    const filtered = discoveredModels.filter(({ slug, displayName }) =>
+      !discoveryQuery || slug.toLowerCase().includes(discoveryQuery) || displayName?.toLowerCase().includes(discoveryQuery));
+    const importable = filtered.filter(({ slug }) => !existing.has(slug));
+    const current = filtered.filter(({ slug }) => existing.has(slug));
+    const total = discoveredModels.length;
+    const result = discoveryQuery ? `匹配 ${filtered.length} / ${total} 个模型` : `当前密钥可用 ${total} 个模型`;
+    $("[data-model-discovery-summary]").textContent = `${result} · ${importable.length} 个可导入`;
+    if (!filtered.length) {
+      list.innerHTML = total
+        ? '<div class="b-model-discovery__empty"><p>未找到匹配的模型。</p><button type="button" data-model-clear-search>清空搜索</button></div>'
+        : '<div class="b-model-discovery__empty"><p>当前密钥下没有可用模型。</p><button type="button" data-model-retry>重新发现</button></div>';
+    } else {
+      list.innerHTML = [...importable, ...current].map((model) => {
+        const local = existing.get(model.slug);
+        const conflict = model.fieldSources?.maxContextWindow === "冲突"
+          || (local?.maxContextWindow && model.maxContextWindow && local.maxContextWindow !== model.maxContextWindow);
+        const slug = escapeHtml(model.slug);
+        const name = escapeHtml(model.displayName || model.slug);
+        const meta = modelIsComplete(model) ? `${modelContextLabel(model)} · ${modelReasoningLabel(model)}`
+          : local ? "上游未提供完整参数" : "缺失的参数将使用默认值";
+        const identity = `<span class="b-model-discovery__identity"><strong>${name}</strong>${name === slug ? "" : `<code>${slug}</code>`}<small>${escapeHtml(meta)}</small></span>`;
+        if (local) {
+          const status = conflict ? "上下文上限冲突" : "已在目录";
+          return `<div class="b-model-discovery__item" data-existing="true"><span class="b-model-discovery__check" aria-hidden="true"></span>${identity}<span data-conflict="${Boolean(conflict)}">${status}</span></div>`;
+        }
+        return `<div class="b-model-discovery__item"><label><input type="checkbox" data-model-choice="${slug}" aria-label="选择 ${slug}" />${identity}</label><button type="button" data-model-import="${slug}" aria-label="导入 ${slug}">导入</button></div>`;
+      }).join("");
+    }
+    syncDiscoverySelection();
+    list.scrollTop = scrollTop;
   }
 
   function normalizeDiscoveredModel(model) {
     const normalized = cloneModel(model);
+    normalized.displayName ||= normalized.slug;
+    normalized.description ||= `Codex 模型 ${normalized.slug}`;
     const maximum = Number(normalized.maxContextWindow);
     const current = Number(normalized.contextWindow);
-    const hasValidMax = Number.isFinite(maximum) && maximum >= MODEL_CONTEXT_MIN;
-    const hasValidCurrent = Number.isFinite(current) && current >= MODEL_CONTEXT_MIN;
-    normalized.maxContextWindow = hasValidMax ? maximum : MODEL_CONTEXT_DEFAULT;
+    const cap = codexContextLimit(model.slug);
+    const minimum = contextMinimum(cap);
+    const hasValidMax = Number.isSafeInteger(maximum) && maximum >= minimum;
+    const hasValidCurrent = Number.isSafeInteger(current) && current >= minimum;
+    normalized.maxContextWindow = Math.min(hasValidMax ? maximum : MODEL_CONTEXT_DEFAULT, cap ?? Infinity);
     normalized.contextWindow = hasValidCurrent
       ? Math.min(current, normalized.maxContextWindow)
       : Math.min(MODEL_CONTEXT_DEFAULT, normalized.maxContextWindow);
@@ -2102,26 +2247,38 @@
     return normalized;
   }
 
-  async function importDiscoveredModel(slug) {
-    const models = catalogModels();
-    if (models.some((model) => model.slug === slug)) return false;
-    const model = discoveredModels.find((candidate) => candidate.slug === slug);
-    if (!model) return false;
-    pendingAction = "import-model";
-    renderControls();
+  async function importDiscoveredModels(singleSlug) {
+    if (pendingAction) return;
+    const dialog = $("[data-model-discovery]");
+    const existing = new Set(state.catalog.models.map((model) => model.slug));
+    const selected = discoveredModels.filter(({ slug }) =>
+      !existing.has(slug) && (singleSlug ? slug === singleSlug : selectedModelIds.has(slug)));
+    if (!selected.length) {
+      selectedModelIds.clear();
+      renderDiscoveredModels();
+      return;
+    }
+    const submit = $('[data-action="import-all-models"]');
+    pendingAction = "import-all-models";
+    setModelDialogBusy(dialog, true);
+    if (submit) submit.textContent = `正在导入（${selected.length}）…`;
+    let failure;
     try {
-      await persistDiscoveredModels([model]);
-      closeModelDialog($("[data-model-discovery]"));
+      await persistDiscoveredModels(selected);
     } catch (error) {
-      state.catalog = { ...state.catalog, state: "error" };
-      state.configMessage = "模型导入未完成，请重试。";
-      state.technicalDetail = error instanceof Error ? error.message : String(error);
+      failure = String(error instanceof Error ? error.message : error);
     } finally {
       pendingAction = "";
-      renderedModelCatalogMarkup = "";
-      renderState();
+      setModelDialogBusy(dialog, false);
     }
-    return true;
+    if (failure !== undefined) {
+      state.catalog.models.forEach(({ slug }) => selectedModelIds.delete(slug));
+      renderDiscoveredModels($("[data-model-discovery-list]").scrollTop);
+      showModelSaveError($("[data-model-discovery-error]"), "导入未完成，请检查所选模型后重试。", failure);
+      return;
+    }
+    closeModelDialog(dialog);
+    revealSavedModel(selected[0].slug, `已导入 ${selected.length} 个模型。`);
   }
 
   async function persistDiscoveredModels(discovered) {
@@ -2129,51 +2286,21 @@
     const previousStateModels = state.catalog?.models || [];
     const nextPriority = Math.max(0, ...previousStateModels.map((candidate) => Number(candidate.priority) || 0)) + 1;
     const imported = discovered.map((model, index) => ({ ...normalizeDiscoveredModel(model), visibility: "list", priority: nextPriority + index }));
-    const completeImported = imported.filter(modelIsComplete);
-    const incompleteImported = imported.filter((model) => !modelIsComplete(model));
-    const models = previousStateModels.filter(modelIsComplete).concat(completeImported);
-    const policy = { defaultTransport: state.modelPolicy?.defaultTransport || "auto", models: { ...(state.modelPolicy?.models || {}) } };
-    if (invoke && completeImported.length) {
-      const saved = await invoke("save_model_settings", { models, expectedRevision: state.catalog.revision, policy });
+    const incomplete = imported.find((model) => !modelIsComplete(model));
+    if (incomplete) throw new Error(`${incomplete.slug} 的模型参数不完整，请手动添加。`);
+    const models = previousStateModels.filter(modelIsComplete).concat(imported);
+    if (invoke) {
+      const saved = await invoke("save_model_settings", { models, expectedRevision: state.catalog.revision, policy: automaticPolicy });
       if (saved?.catalog) state.catalog = saved.catalog;
       state.modelPolicy = saved.modelPolicy || state.modelPolicy;
       if (saved?.error) {
         state.catalog = { ...state.catalog, state: saved.partialFailure ? "error" : state.catalog.state };
         throw new Error(saved.error);
       }
-    } else if (!invoke) {
+    } else {
       state.catalog = { ...state.catalog, models: [...previousStateModels, ...imported], restartRequired: true, loaded: false, requestVerified: false, state: "owned" };
-      state.modelPolicy = { ...state.modelPolicy, models: policy.models };
     }
-    const merged = mergeSavedModelIntoListDraft(state.catalog.models, previousDraft, previousStateModels) || state.catalog.models.map(cloneModel);
-    catalogDraft = [...merged, ...incompleteImported];
-  }
-
-  async function importDiscoveredModels() {
-    const models = catalogModels();
-    const existing = new Set(models.map((model) => model.slug));
-    const query = discoveryQuery.trim().toLowerCase();
-    const pool = query
-      ? discoveredModels.filter((model) =>
-          (model.slug && model.slug.toLowerCase().includes(query)) ||
-          (model.displayName && model.displayName.toLowerCase().includes(query))
-        )
-      : discoveredModels;
-    const importable = pool.filter((model) => !existing.has(model.slug));
-    pendingAction = "import-all-models";
-    renderControls();
-    try {
-      await persistDiscoveredModels(importable);
-      closeModelDialog($("[data-model-discovery]"));
-    } catch (error) {
-      state.catalog = { ...state.catalog, state: "error" };
-      state.configMessage = "批量导入未完成，请重试。";
-      state.technicalDetail = error instanceof Error ? error.message : String(error);
-    } finally {
-      pendingAction = "";
-      renderedModelCatalogMarkup = "";
-      renderState();
-    }
+    catalogDraft = mergeSavedModelIntoListDraft(state.catalog.models, previousDraft, previousStateModels);
   }
 
   function renderState(options = {}) {
@@ -2209,58 +2336,158 @@
     renderControls();
     renderUpdateBubble();
     renderConfigView();
-    renderModelCatalog();
+    renderModelCatalog(options.forceCatalog);
     if (state.tab === "live" && statusHydrated) renderLiveStream(options);
     if (state.tab === "statistics") renderStatistics();
     if (capabilityRefreshPending && !pendingAction && !refreshing) void refreshStatus();
   }
 
   function renderTab(options = {}) {
+    const previousIndex = TABS.indexOf(options.previousTab);
+    const direction = previousIndex < 0 ? 0 : Math.sign(TABS.indexOf(state.tab) - previousIndex);
+    const indicator = $(".turbo-tab-indicator");
+    const from = direction && !reduceMotion() ? indicator?.getBoundingClientRect() : null;
+    const liveWidth = from && state.tab === "live" ? $(".turbo-panels")?.clientWidth : undefined;
+    const panels = Array.from(all("[data-panel]"));
+    if (direction) stopTabMotion(panels.find((panel) => panel.dataset.panel === options.previousTab));
     document.body.dataset.activeTab = state.tab;
     all("[data-tab]").forEach((tab) => {
       const active = tab.dataset.tab === state.tab;
       tab.setAttribute("aria-selected", String(active));
       tab.tabIndex = active ? 0 : -1;
+      if (active) moveTabIndicator(indicator, tab, from);
       if (active && options.focus) tab.focus();
     });
-    const previousIndex = TABS.indexOf(options.previousTab);
-    const nextIndex = TABS.indexOf(state.tab);
-    const direction = previousIndex < 0 || previousIndex === nextIndex ? 0 : Math.sign(nextIndex - previousIndex);
-    all("[data-panel]").forEach((panel) => {
+    panels.forEach((panel) => {
       const active = panel.dataset.panel === state.tab;
-      const motionTarget = panel.dataset.panel === "live" ? panel.querySelector?.(".c-console") || panel : panel;
-      if (!active) {
-        cancelMotion(motionTarget);
-        panel.hidden = true;
-        return;
-      }
-      panel.hidden = false;
-      if (direction) {
-        playMotion(motionTarget, [
-          { opacity: 0.94, transform: `translate3d(${direction * motion.shiftPx}px, 0, 0)`, filter: `blur(${motion.blurPx}px)` },
-          { opacity: 1, transform: "translate3d(0, 0, 0)", filter: "blur(0)" },
-        ], motion.pageMs);
-      }
+      panel.hidden = !active;
+      if (!active || !direction) return;
+      const surface = panel.querySelector?.(".c-console--live, [data-config-view-panel]:not([hidden])");
+      enterTabPanel(surface || panel, direction, liveWidth);
+    });
+  }
+
+  function animateConfigIcon(tab) {
+    const svg = tab.querySelector("svg");
+    const timing = { id: tabMotion.id, duration: tabMotion.indicatorMs, easing: "ease-in-out" };
+    if (tab.dataset.configView === "settings") {
+      svg.querySelectorAll("circle").forEach((knob, index) => {
+        const travel = index === 1 ? -8 : 8;
+        knob.animate({ transform: ["translateX(0)", `translateX(${travel}px)`, "translateX(0)"] }, timing);
+      });
+    } else if (tab.dataset.configView === "catalog") {
+      svg.querySelectorAll("path").forEach((layer, index) => {
+        const lift = index === 0 ? -5 : 3;
+        layer.animate({ transform: ["translateY(0)", `translateY(${lift}px)`, "translateY(0)"] }, timing);
+      });
+    } else {
+      svg.animate({ transform: ["rotate(0) scale(1)", "rotate(-24deg) scale(1.28)", "rotate(0) scale(1)"] }, timing);
+    }
+  }
+
+  function moveTabIndicator(indicator, tab, from) {
+    if (!indicator || indicator.parentElement === tab) return;
+    const to = from && tab.getBoundingClientRect();
+    const strip = tab.parentElement;
+    stopTabMotion(strip);
+    tab.append(indicator);
+    if (!from?.width || !to.width || !indicator.animate) return;
+
+    const distance = to.left - from.left + (to.width - from.width) / 2;
+    const stretch = Math.min(Math.abs(distance) * 0.58, to.width * 0.8, Math.abs(from.left - to.left), Math.abs(from.right - to.right));
+    const frames = [
+      {
+        left: from.left, width: from.width, offset: 0,
+        backgroundPosition: distance > 0 ? "100% 50%" : "0% 50%",
+        easing: "cubic-bezier(0.36, 0, 0.62, 0.48)",
+      },
+      {
+        left: (from.left + to.left - stretch) / 2,
+        width: (from.width + to.width) / 2 + stretch,
+        offset: 0.4,
+        backgroundPosition: "50% 50%",
+        easing: "cubic-bezier(0.18, 0.56, 0.26, 1)",
+      },
+      { left: to.left, width: to.width, offset: 1, backgroundPosition: distance > 0 ? "0% 50%" : "100% 50%" },
+    ];
+    const timing = { id: tabMotion.id, duration: tabMotion.indicatorMs };
+    indicator.animate(frames.map(({ left, width, ...frame }) => ({
+      ...frame,
+      transform: `translateX(${left - to.left}px) scaleX(${width / to.width})`,
+    })), timing);
+
+    if (tab.dataset.configView) {
+      animateConfigIcon(tab);
+      return;
+    }
+    strip.querySelectorAll(".turbo-tab-label").forEach((label) => {
+      const origin = label.getBoundingClientRect().left;
+      label.animate(frames.map(({ left, width, offset, easing }) => ({
+        offset, easing,
+        backgroundPosition: `${left - origin}px 50%`,
+        backgroundSize: `${width}px 100%`,
+      })), timing);
+    });
+  }
+
+  function enterTabPanel(panel, direction, measuredWidth) {
+    if (!panel.animate || reduceMotion()) return;
+    const width = measuredWidth ?? panel.clientWidth;
+    const shift = direction * Math.min(76, width * 0.1);
+    panel.animate([
+      { opacity: 0.58, transform: `perspective(1200px) translate3d(${shift}px, 0, -64px) rotateY(${direction * 5}deg)` },
+      { opacity: 1, transform: "perspective(1200px) translate3d(0, 0, 0) rotateY(0deg)" },
+    ], { id: tabMotion.id, duration: tabMotion.panelMs, easing: tabMotion.easing });
+
+    const rowShift = panel.dataset.configViewPanel === "skills" ? 16
+      : panel.dataset.panel === "statistics" ? Math.min(40, width * 0.03) : 40;
+    const rows = panel.querySelectorAll(
+      ".c-side-section, .c-terminal, .c-metric, .c-events, .b-control:not([hidden]), .b-model-row, .b-skills-row",
+    );
+    Array.from(rows).slice(0, 6).forEach((row, index) => {
+      row.animate([
+        { opacity: 0.44, translate: `${direction * rowShift}px 0px` },
+        { opacity: 1, translate: "0px 0px" },
+      ], {
+        id: tabMotion.id,
+        delay: (index + 1) * tabMotion.staggerMs,
+        duration: tabMotion.rowMs,
+        easing: tabMotion.easing,
+        fill: "backwards",
+      });
+    });
+  }
+
+  function stopTabMotion(root) {
+    root?.getAnimations?.({ subtree: true }).forEach((animation) => {
+      if (animation.id === tabMotion.id) animation.cancel();
     });
   }
 
   function renderConfigView(options = {}) {
+    const indicator = $(".b-config-view-indicator");
+    const from = options.direction && !reduceMotion() ? indicator?.getBoundingClientRect() : null;
     document.body.dataset.configView = state.configView;
-    all("[data-config-view]").forEach((tab) => {
+    all('[data-config-view][role="tab"]').forEach((tab) => {
       const active = tab.dataset.configView === state.configView;
       tab.setAttribute("aria-selected", String(active));
       tab.tabIndex = active ? 0 : -1;
+      if (active) moveTabIndicator(indicator, tab, from);
       if (active && options.focus) tab.focus();
     });
     all("[data-config-view-panel]").forEach((panel) => {
-      panel.hidden = panel.dataset.configViewPanel !== state.configView;
+      const active = panel.dataset.configViewPanel === state.configView;
+      if (!active && !panel.hidden) stopTabMotion(panel);
+      panel.hidden = !active;
+      if (active && options.direction) enterTabPanel(panel, options.direction);
     });
   }
 
   function selectConfigView(view, options = {}) {
     if (!CONFIG_VIEWS.includes(view)) return;
+    const direction = state.tab === "config" ? Math.sign(CONFIG_VIEWS.indexOf(view) - CONFIG_VIEWS.indexOf(state.configView)) : 0;
     state.configView = view;
-    renderConfigView(options);
+    renderConfigView({ ...options, direction });
     if (options.updateUrl !== false) updateUrl();
     syncSkillsActivation();
   }
@@ -2269,10 +2496,14 @@
     if (!TABS.includes(tab)) return;
     if (tab !== "live") closeConnectionHoverCard();
     const tabChanged = tab !== state.tab;
+    if (tabChanged) restoreNetworkTooltip();
     const previousTab = state.tab;
+    if (tabChanged && previousTab === "live") {
+      all(".c-request-row.is-new").forEach((row) => row.classList.remove("is-new"));
+    }
     state.tab = tab;
     renderTab({ ...options, previousTab });
-    if (tab === "live") renderLiveStream({ animateNew: false });
+    if (tab === "live" && liveStreamChanged) renderLiveStream({ animateNew: false });
     if (tab === "statistics") renderStatistics();
     if (options.updateUrl !== false) updateUrl();
     if (tabChanged) startStatusPolling();
@@ -2327,22 +2558,29 @@
 
   function restoreNetworkTooltip() {
     if (!activeNetworkTooltip) return;
-    const { trigger, tooltip } = activeNetworkTooltip;
+    const { trigger, tooltip, parent } = activeNetworkTooltip;
+    const expanded = tooltip.querySelector?.('.c-detail-toggle[aria-expanded="true"]');
+    if (expanded) toggleImageRows(expanded);
+    activeNetworkTooltip = null;
     trigger?.removeAttribute?.("data-tooltip-open");
     tooltip?.classList?.remove?.("is-visible");
-    if (trigger?.parentElement) trigger.parentElement.appendChild(tooltip);
+    tooltip.scrollTop = 0;
+    if (parent) parent.appendChild(tooltip);
     else tooltip?.remove?.();
-    activeNetworkTooltip = null;
   }
 
   function openNetworkTooltip(trigger) {
     const tooltip = document.getElementById?.(trigger.getAttribute?.("aria-describedby"));
     if (!tooltip) return;
-    if (activeNetworkTooltip?.trigger !== trigger) restoreNetworkTooltip();
+    if (activeNetworkTooltip?.trigger === trigger) return;
+    restoreNetworkTooltip();
+    const parent = tooltip.parentElement;
     if (tooltip.parentElement !== document.body) document.body?.appendChild?.(tooltip);
     trigger.setAttribute?.("data-tooltip-open", "true");
     tooltip.classList?.add?.("is-visible");
-    activeNetworkTooltip = { trigger, tooltip };
+    const requestId = trigger.closest?.("[data-request-id]")?.dataset.requestId;
+    const request = requestId && displayedRequests.find((item) => String(item.id) === requestId);
+    activeNetworkTooltip = { trigger, tooltip, parent, request, anchor: trigger.getBoundingClientRect() };
     positionNetworkTooltip(trigger);
   }
 
@@ -2351,24 +2589,43 @@
     restoreNetworkTooltip();
   }
 
+  function overRequestAnchor(event) {
+    if (!activeNetworkTooltip?.request) return false;
+    const { left, right, top, bottom } = activeNetworkTooltip.anchor;
+    return event.clientX >= left && event.clientX <= right && event.clientY >= top && event.clientY <= bottom;
+  }
+
+  function closeNetworkTooltipOnExit(event) {
+    if (!activeNetworkTooltip) return;
+    if (event.type === "pointerout" && !event.relatedTarget && activeNetworkTooltip.request) {
+      closeNetworkTooltip();
+      return;
+    }
+    if (event.type === "pointerout" && event.relatedTarget && overRequestAnchor(event)) return;
+    const { trigger, tooltip } = activeNetworkTooltip;
+    const inside = (target) => trigger.contains(target) || tooltip.contains(target);
+    if (inside(event.target) && !inside(event.relatedTarget)) closeNetworkTooltip(trigger);
+  }
+
   function positionNetworkTooltip(trigger) {
     const tooltip = document.getElementById?.(trigger.getAttribute?.("aria-describedby"));
     if (!tooltip) return;
-    const triggerBounds = trigger.getBoundingClientRect();
+    const triggerBounds = activeNetworkTooltip?.request ? activeNetworkTooltip.anchor : trigger.getBoundingClientRect();
     const tooltipBounds = tooltip.getBoundingClientRect();
     const viewportMargin = 16;
     const topBoundary = 70;
     const gap = tooltip.matches?.(".c-request-detail") || tooltip.id === "websocket-no-models-tooltip" ? 0 : 9;
-    const width = Math.min(tooltipBounds.width, window.innerWidth - viewportMargin * 2);
+    const width = Math.min(tooltip.offsetWidth || tooltipBounds.width, window.innerWidth - viewportMargin * 2);
+    const height = tooltip.offsetHeight || tooltipBounds.height;
     const left = Math.max(viewportMargin, Math.min(triggerBounds.right - width, window.innerWidth - width - viewportMargin));
     const viewportHeight = window.innerHeight || document.documentElement?.clientHeight || 720;
-    const preferredTop = triggerBounds.top - tooltipBounds.height - gap;
+    const preferredTop = triggerBounds.top - height - gap;
     const belowTop = triggerBounds.bottom + gap;
     const top = preferredTop >= topBoundary
       ? preferredTop
-      : belowTop + tooltipBounds.height <= viewportHeight - viewportMargin
+      : belowTop + height <= viewportHeight - viewportMargin
         ? belowTop
-        : Math.max(viewportMargin, viewportHeight - tooltipBounds.height - viewportMargin);
+        : Math.max(viewportMargin, viewportHeight - height - viewportMargin);
     tooltip.style.setProperty("--c-network-tooltip-left", `${left}px`);
     tooltip.style.setProperty("--c-network-tooltip-top", `${top}px`);
   }
@@ -3147,7 +3404,11 @@
             ? `${protocol} · ${requestFailureLabel(request)}`
             : route ?? (fallback ? `${request.transport} · 回退` : request.transport);
     const networkMarkup = requestDetailMarkup(request, detail, tooltipId, transportLabel);
-    return `<tr class="c-request-row${isNew ? " is-new" : ""}" data-request-id="${escapeHtml(request.id)}"><td>${telemetry.formatClock(request.timestampMs)}</td><td><span class="c-request-status c-request-status--${status < 400 && !failed ? "success" : "error"}">${numberFormatter.format(status)}</span></td><td><code>${escapeHtml(request.path)}</code></td><td><strong>${telemetry.formatBytes(request.rawBytes)}</strong><span aria-hidden="true">→</span><strong>${telemetry.formatBytes(request.sentBytes)}</strong></td><td><div class="c-transport${fallback || recovering ? " c-transport--fallback" : failed ? " c-transport--error" : ""}">${networkMarkup}</div></td><td>${telemetry.formatRate(request.rawBytes, request.sentBytes)}</td></tr>`;
+    const model = [requestModel(request), request.reasoningEffort].filter(Boolean).join(" · ");
+    const modelMarkup = `<code class="c-transport__detail c-request-model" tabindex="0" aria-describedby="${tooltipId}">${escapeHtml(model)}</code>`;
+    const transfer = telemetry.formatBytePair(request.rawBytes, request.sentBytes);
+    const saving = request.sentBytes > 0 ? telemetry.formatRate(request.rawBytes, request.sentBytes, { signed: true }) : "—";
+    return `<tr class="c-request-row${isNew ? " is-new" : ""}" data-request-id="${escapeHtml(request.id)}"><td>${telemetry.formatClock(request.timestampMs)}</td><td><span class="c-request-status c-request-status--${status < 400 && !failed ? "success" : "error"}">${numberFormatter.format(status)}</span></td><td>${modelMarkup}</td><td><strong>${escapeHtml(transfer)}</strong></td><td><div class="c-transport${fallback || recovering ? " c-transport--fallback" : failed ? " c-transport--error" : ""}">${networkMarkup}</div></td><td>${saving}</td></tr>`;
   }
 
   function renderLiveFollow() {
@@ -3176,7 +3437,6 @@
         liveStreamHydrated = true;
         renderedRequestIds = nextIds;
       } else if (nextIds.length !== renderedRequestIds.length || nextIds.some((id, index) => id !== renderedRequestIds[index])) {
-        restoreNetworkTooltip();
         let overlap = Math.min(renderedRequestIds.length, nextIds.length);
         while (overlap && renderedRequestIds.slice(-overlap).some((id, index) => id !== nextIds[index])) overlap -= 1;
         const newRequests = displayedRequests.slice(overlap);
@@ -3310,8 +3570,7 @@
   function applyStatus(status, options = {}) {
     if (status && typeof status === "object") {
       const previousModels = JSON.stringify(state.catalog?.models || []);
-      const previousPolicy = policySignature(state.modelPolicy);
-      const preserveCatalogDraft = modelSettingsDirty() || editorDraftDirty();
+      const preserveCatalogDraft = catalogListDirty();
       const nextCapabilities = status.transportCapabilities && typeof status.transportCapabilities === "object"
         ? { ...status.transportCapabilities }
         : state.transportCapabilities;
@@ -3323,7 +3582,6 @@
         technicalDetail: "",
       };
       if (status.catalog && JSON.stringify(status.catalog.models || []) !== previousModels && !preserveCatalogDraft) catalogDraft = null;
-      if (status.modelPolicy && policySignature(status.modelPolicy) !== previousPolicy && !preserveCatalogDraft) modelPolicyDraft = null;
       applySessionNames(state.sessionNames);
       if (["available", "downloaded"].includes(String(state.updateState).toLowerCase()) && updatePreference.dismissedDay !== updateDayKey()) {
         updateBubbleOpen = true;
@@ -3463,6 +3721,7 @@
       setRouteResetOpen(false, { restoreFocus: true });
     }
     if (action === "clear-stream") {
+      restoreNetworkTooltip();
       clearedThroughId = Math.max(clearedThroughId, ...(state.recentRequests ?? []).map((request) => Number(request.id) || 0));
       displayedRequests = [];
       liveTailFollowing = true;
@@ -3529,40 +3788,10 @@
       }
       return;
     }
-    if (action === "discover-models") {
-      if (pendingAction) return;
-      pendingAction = action;
-      discoveryQuery = "";
-      const filterInput = $("[data-model-discovery-filter]");
-      if (filterInput) filterInput.value = "";
-      modelCatalogActionMessage = "正在从上游读取模型…";
-      renderState();
-      try {
-        const result = invoke
-          ? await invoke("discover_model_catalog")
-          : { models: (state.catalog?.models || []).map(cloneModel), scope: "current_key", sourceVersion: "preview" };
-        modelCatalogActionMessage = "";
-        discoveredModels = result.models || [];
-        renderDiscoveredModels();
-        openModelDialog($("[data-model-discovery]"));
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        modelCatalogActionMessage = "模型发现未完成：" + detail;
-        state.configMessage = "模型发现未完成，请检查当前 Provider 和 API Key。";
-        state.technicalDetail = detail;
-      } finally {
-        pendingAction = "";
-        renderState();
-      }
-      return;
-    }
-    if (action === "import-all-models") {
-      void importDiscoveredModels();
-      return;
-    }
+    if (action === "discover-models") return discoverModels();
+    if (action === "import-all-models") return importDiscoveredModels();
     if (action === "undo-model-settings") {
       catalogDraft = null;
-      modelPolicyDraft = null;
       renderedModelCatalogMarkup = "";
       renderState();
       return;
@@ -3573,7 +3802,6 @@
       renderControls();
       try {
         const saveCatalog = catalogListDirty();
-        const savePolicy = policyDraftDirty();
         const unsavedModel = catalogModels().find((model) => !state.catalog?.models?.some((current) => current.slug === model.slug));
         if (saveCatalog && unsavedModel && !modelIsComplete(unsavedModel)) {
           throw new Error("请先编辑 " + (unsavedModel.displayName || unsavedModel.slug) + "，补充上下文和思考能力");
@@ -3584,14 +3812,7 @@
             ? await invoke("update_model_catalog", { updates, expectedRevision: state.catalog.revision })
             : { ...state.catalog, models: updates.map((update) => ({ ...catalogModels().find((model) => model.slug === update.slug), ...update })), restartRequired: true, loaded: false, requestVerified: false, state: "owned" };
         }
-        if (savePolicy) {
-          const update = { defaultTransport: state.modelPolicy?.defaultTransport || "auto", models: { ...policyModels() } };
-          state.modelPolicy = invoke ? await invoke("update_model_policy", { update }) : update;
-        }
-        if ((saveCatalog || savePolicy) && !state.technicalDetail) {
-          catalogDraft = null;
-          modelPolicyDraft = null;
-        }
+        if (saveCatalog) catalogDraft = null;
       } catch (error) {
         state.catalog = { ...state.catalog, state: "error" };
         state.technicalDetail = error instanceof Error ? error.message : String(error);
@@ -3980,8 +4201,12 @@
 
   function init() {
     bindImagePreferences();
+    window.matchMedia?.("(prefers-reduced-motion: reduce)")?.addEventListener?.("change", (event) => {
+      if (!event.matches) return;
+      stopTabMotion($(".turbo-shell"));
+    });
     window.TurboCatalogDifferences?.bind({
-      dialog: $("#catalog-differences-dialog"), invoke, getModels: catalogModels, hasDraft: () => modelSettingsDirty() || editorDraftDirty(),
+      dialog: $("#catalog-differences-dialog"), invoke, getModels: catalogModels, hasDraft: () => catalogListDirty() || editorDraftDirty(),
       onSaved(catalog, count) {
         catalogMutationVersion += 1;
         editorDraft = null; editorOriginal = null; editorDraftKey = "";
@@ -4000,22 +4225,48 @@
     const advancedEditor = editorDialog?.querySelector?.(".b-model-editor__advanced");
     advancedEditor?.addEventListener?.("toggle", () => {
       if (!advancedEditor.open) return;
-      const firstField = advancedEditor.querySelector?.(".b-model-editor__advanced-body > .b-model-editor__field");
+      const firstField = advancedEditor.querySelector?.("textarea");
       const reveal = () => firstField?.scrollIntoView?.({ block: "nearest", behavior: "auto" });
       if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(reveal);
       else reveal();
     });
-    editorDialog?.addEventListener?.("cancel", () => {
-      if (editorDraft) editorDraft = readModelEditor();
+    $("[data-model-editor-form]")?.addEventListener("submit", (event) => {
+      event.preventDefault();
+      void saveModelEditor();
+    });
+    [editorDialog, $("[data-model-discovery]")].forEach((dialog) => {
+      dialog?.addEventListener?.("cancel", (event) => {
+        event.preventDefault();
+        if (dialog.getAttribute("aria-busy") !== "true") closeModelDialog(dialog);
+      });
     });
     $("[data-upstream-dialog]")?.addEventListener?.("cancel", () => closeUpstreamDialog());
     const terminal = $(".c-terminal__window");
+    terminal?.addEventListener("animationend", (event) => {
+      if (event.animationName === "c-request-arrival") event.target.classList.remove("is-new");
+    });
     terminal?.addEventListener("scroll", () => {
       liveTailFollowing = terminal.scrollHeight - terminal.scrollTop - terminal.clientHeight <= LIVE_TAIL_THRESHOLD_PX;
       if (liveTailFollowing) unseenLiveRequests = 0;
       renderLiveFollow();
     }, { passive: true });
     document.addEventListener("click", (event) => {
+      const imageToggle = event.target.closest?.(".c-detail-toggle");
+      if (imageToggle && activeNetworkTooltip?.request) {
+        const { tooltip } = activeNetworkTooltip;
+        // Keep the bottom action under the pointer when the extra rows collapse.
+        const bottom = tooltip.getBoundingClientRect().bottom;
+        toggleImageRows(imageToggle);
+        const top = Math.max(16, bottom - tooltip.offsetHeight);
+        tooltip.style.setProperty("--c-network-tooltip-top", `${top}px`);
+        if (event.detail === 0) imageToggle.scrollIntoView({ block: "nearest" });
+        return;
+      }
+      const requestCopy = event.target.closest?.("[data-copy-request]");
+      if (requestCopy) {
+        void copyPlatformRequestId(requestCopy);
+        return;
+      }
       if (!event.target?.closest?.("[data-upstream-trigger]")) upstreamClickTimes = [];
       const configView = event.target.closest?.('[data-config-view][role="tab"]');
       if (configView) {
@@ -4090,17 +4341,31 @@
         return;
       }
       const editorAction = event.target.closest?.("[data-model-editor-action]");
-      if (editorAction?.dataset.modelEditorAction === "save") {
-        void saveModelEditor();
-        return;
-      }
       if (editorAction?.dataset.modelEditorAction === "undo") {
         undoModelEditor();
         return;
       }
       const importButton = event.target.closest?.("[data-model-import]");
       if (importButton) {
-        void importDiscoveredModel(importButton.dataset.modelImport);
+        void importDiscoveredModels(importButton.dataset.modelImport);
+        return;
+      }
+      if (event.target.closest?.("[data-model-retry]")) {
+        void discoverModels();
+        return;
+      }
+      if (event.target.closest?.("[data-model-clear-search]")) {
+        const filter = $("[data-model-discovery-filter]");
+        filter.value = "";
+        discoveryQuery = "";
+        renderDiscoveredModels();
+        filter.focus();
+        return;
+      }
+      if (event.target.closest?.("[data-model-clear-selection]")) {
+        selectedModelIds.clear();
+        syncDiscoverySelection();
+        $("[data-model-discovery-filter]")?.focus();
         return;
       }
       const visibilityButton = event.target.closest?.("[data-model-visibility-toggle]");
@@ -4115,18 +4380,6 @@
         }
         return;
       }
-      const transportButton = event.target.closest?.("[data-model-transport]");
-      if (transportButton) {
-        const row = transportButton.closest?.("[data-model-slug]");
-        const policies = policyModels();
-        const transport = transportButton.dataset.modelTransport === "http" ? "http" : "auto";
-        if (row?.dataset.modelSlug && transport === "http") policies[row.dataset.modelSlug] = "http";
-        else if (row?.dataset.modelSlug) delete policies[row.dataset.modelSlug];
-        syncTransportButtons(row, transport);
-        renderModelCatalog();
-        renderControls();
-        return;
-      }
       const action = event.target.closest?.("[data-action]");
       if (action) void handleAction(action.dataset.action, action);
       if (routeResetOpen && !event.target.closest?.("[data-route-reset], [data-route-reset-popover]")) setRouteResetOpen(false);
@@ -4136,23 +4389,32 @@
       if (tab) selectTab(tab.dataset.tab);
     });
     document.addEventListener("pointerover", (event) => {
+      if (overRequestAnchor(event)) return;
       const trigger = event.target.closest?.(".c-transport__detail");
       if (trigger) openNetworkTooltip(trigger);
       const connectionTrigger = event.target.closest?.(".c-connection-chip, .c-connection-session__summary");
       if (connectionTrigger) openConnectionHoverCard(connectionTrigger);
     });
+    document.addEventListener("pointermove", (event) => {
+      // Auto-follow can move a different row underneath a stationary pointer.
+      if (!activeNetworkTooltip?.request || overRequestAnchor(event)) return;
+      const { trigger, tooltip } = activeNetworkTooltip;
+      if (tooltip.contains(event.target) || trigger.contains(event.target)) return;
+      closeNetworkTooltip(trigger);
+      const next = event.target.closest?.(".c-transport__detail");
+      if (next) openNetworkTooltip(next);
+    });
     document.addEventListener("pointerout", (event) => {
-      if (activeNetworkTooltip) {
-        const { trigger, tooltip } = activeNetworkTooltip;
-        const leaving = trigger.contains(event.target) || tooltip.contains(event.target);
-        const staying = trigger.contains(event.relatedTarget) || tooltip.contains(event.relatedTarget);
-        if (leaving && !staying) closeNetworkTooltip(trigger);
-      }
+      closeNetworkTooltipOnExit(event);
       const connectionTrigger = event.target.closest?.(".c-connection-chip, .c-connection-session__summary");
       if (connectionTrigger && !connectionTrigger.contains?.(event.relatedTarget)) closeConnectionHoverCardFor(connectionTrigger);
     });
     window.addEventListener("resize", () => {
-      if (activeNetworkTooltip) positionNetworkTooltip(activeNetworkTooltip.trigger);
+      if (activeNetworkTooltip) {
+        const { trigger } = activeNetworkTooltip;
+        if (trigger.isConnected) activeNetworkTooltip.anchor = trigger.getBoundingClientRect();
+        positionNetworkTooltip(trigger);
+      }
       positionConnectionHoverCard();
       if (routeResetOpen) positionRouteResetPopover();
       if (pendingDeleteSlug) positionRouteResetPopover(modelDeleteTrigger, $("[data-model-delete-popover]"));
@@ -4164,6 +4426,19 @@
         event.preventDefault();
         registerUpstreamClick(upstreamTrigger, event.timeStamp);
         return;
+      }
+      if (activeNetworkTooltip && (event.key === "Tab" || event.key === "Escape")) {
+        const { trigger, tooltip } = activeNetworkTooltip;
+        const controls = Array.from(tooltip.querySelectorAll?.(".c-detail-copy, .c-detail-toggle") || []);
+        const index = controls.indexOf(event.target);
+        if (index >= 0 && (event.key === "Escape" || (event.shiftKey ? index === 0 : index === controls.length - 1))) {
+          trigger.focus();
+          if (event.shiftKey) event.preventDefault();
+        } else if (controls.length && event.target === trigger && event.key === "Tab" && !event.shiftKey) {
+          event.preventDefault();
+          controls[0].focus();
+          return;
+        }
       }
       if (activeNetworkTooltip && activeNetworkTooltip.trigger === event.target) {
         const { tooltip } = activeNetworkTooltip;
@@ -4215,12 +4490,20 @@
       if (index >= 0) activeChartIndex = index;
     });
     document.addEventListener("focusout", (event) => {
-      const trigger = event.target.closest?.(".c-transport__detail");
-      if (trigger && !trigger.contains?.(event.relatedTarget)) closeNetworkTooltip(trigger);
+      closeNetworkTooltipOnExit(event);
       const connectionTrigger = event.target.closest?.(".c-connection-chip, .c-connection-session__summary");
       if (connectionTrigger && !connectionTrigger.contains?.(event.relatedTarget)) closeConnectionHoverCardFor(connectionTrigger);
     });
     document.addEventListener("change", (event) => {
+      if (event.target.matches?.("[data-model-choice], [data-model-select-all]")) {
+        const choices = event.target.dataset.modelChoice ? [event.target] : all("[data-model-choice]");
+        choices.forEach((choice) => {
+          if (event.target.checked) selectedModelIds.add(choice.dataset.modelChoice);
+          else selectedModelIds.delete(choice.dataset.modelChoice);
+        });
+        syncDiscoverySelection();
+        return;
+      }
       /*
       if (event.target.matches?.("[data-model-fast]")) {
         void setModelFast(event.target);

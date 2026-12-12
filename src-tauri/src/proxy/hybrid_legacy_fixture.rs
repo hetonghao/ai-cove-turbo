@@ -70,7 +70,7 @@ pub(super) async fn start_standard_proxy(
             listen_port: 0,
             max_request_body_bytes: 1024 * 1024,
         },
-        Some(fixture.directory.path().join("policy.json")),
+        crate::proxy::ModelPolicyStore::new(fixture.directory.path().join("policy.json")),
         None,
     )
     .await
