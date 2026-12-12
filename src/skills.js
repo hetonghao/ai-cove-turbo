@@ -10,11 +10,11 @@
     error: '状态异常',
   };
   const UPDATE_STATE_LABELS = {
-    available: '可安装',
+    available: '有更新',
     current: '已是最新',
     local_newer: '本地较新',
-    unknown: '未知',
-    unavailable: '不可用',
+    unknown: '更新状态未知',
+    unavailable: '暂不可用',
   };
   const CHANGE_KIND_LABELS = {
     added: '新增',
@@ -37,6 +37,7 @@
   function collectElements() {
     const panel = document.querySelector('[data-config-view-panel="skills"]');
     if (!panel) return null;
+    const refreshButton = panel.querySelector('[data-skill-action="refresh"]');
     return {
       panel,
       list: panel.querySelector('[data-skills-list]'),
@@ -45,8 +46,8 @@
       count: document.querySelector('[data-skills-count]'),
       installedCount: panel.querySelector('[data-skills-installed-count]'),
       installRoot: panel.querySelector('[data-skills-install-root]'),
-      info: panel.querySelector('[data-skills-info]'),
-      refreshButton: panel.querySelector('[data-skill-action="refresh"]'),
+      refreshButton,
+      refreshLabel: refreshButton?.querySelector('span') || refreshButton,
       dialog: document.querySelector('[data-skill-dialog]'),
       dialogTitle: document.querySelector('[data-skill-dialog-title]'),
       dialogSummary: document.querySelector('[data-skill-dialog-summary]'),
@@ -144,19 +145,28 @@
     return !(tauri && tauri.core && typeof tauri.core.invoke === 'function');
   }
 
-  function localLabel(state) {
-    return LOCAL_STATE_LABELS[state] || state;
-  }
-
-  function updateLabel(skill) {
-    if (skill.updateState === 'current' && skill.localState === 'modified') {
-      return '版本相同（本地已修改）';
+  function statusLabel(skill) {
+    if (skill.localState === 'managed' || (skill.localState === 'absent' && skill.updateState === 'unavailable')) {
+      return UPDATE_STATE_LABELS[skill.updateState] || LOCAL_STATE_LABELS[skill.localState];
     }
-    return UPDATE_STATE_LABELS[skill.updateState] || skill.updateState;
+    return LOCAL_STATE_LABELS[skill.localState] || skill.localState;
   }
 
-  function setActionMessage(text) {
-    if (els && els.message) els.message.textContent = text || '';
+  function versionLabel(skill) {
+    const parts = [];
+    if (skill.installedVersion) parts.push('已装 ' + skill.installedVersion);
+    else if (skill.localState !== 'absent') parts.push('本地版本未知');
+    if (skill.latestVersion && (skill.latestVersion !== skill.installedVersion || status.catalogState !== 'fresh')) {
+      const label = status.catalogState === 'fresh' ? '最新 ' : '上次获取版本 ';
+      parts.push(label + skill.latestVersion);
+    }
+    return parts.join(' · ');
+  }
+
+  function setActionMessage(text, tone = '') {
+    if (!els?.message) return;
+    els.message.textContent = text;
+    els.message.dataset.tone = tone;
   }
 
   function describeError(error) {
@@ -244,55 +254,37 @@
     head.className = 'b-skills-row__head';
     const title = document.createElement('div');
     title.className = 'b-skills-row__title';
-    const name = document.createElement('strong');
+    const name = document.createElement('h3');
     name.textContent = skill.name;
-    const idCode = document.createElement('code');
-    idCode.textContent = skill.id;
     title.appendChild(name);
-    title.appendChild(idCode);
+    if (skill.id !== skill.name) {
+      const idCode = document.createElement('code');
+      idCode.textContent = skill.id;
+      title.appendChild(idCode);
+    }
 
-    const badges = document.createElement('div');
-    badges.className = 'b-skills-row__badges';
-    const localBadge = document.createElement('span');
-    localBadge.className = 'b-skills-badge';
-    localBadge.dataset.localState = skill.localState;
-    localBadge.textContent = localLabel(skill.localState);
-    badges.appendChild(localBadge);
-    const updateBadge = document.createElement('span');
-    updateBadge.className = 'b-skills-badge b-skills-badge--update';
-    updateBadge.dataset.updateState = skill.updateState;
-    updateBadge.textContent = updateLabel(skill);
-    badges.appendChild(updateBadge);
+    const badge = document.createElement('span');
+    badge.className = 'b-skills-row__badges';
+    badge.dataset.localState = skill.localState;
+    badge.dataset.updateState = skill.updateState;
+    badge.textContent = statusLabel(skill);
     const controls = document.createElement('div');
     controls.className = 'b-skills-row__controls';
-    controls.appendChild(badges);
+    controls.appendChild(badge);
     head.appendChild(title);
     head.appendChild(controls);
 
+    row.appendChild(head);
+    if (skill.description) {
+      const desc = document.createElement('p');
+      desc.className = 'b-skills-row__desc';
+      desc.textContent = skill.description;
+      row.appendChild(desc);
+    }
     const meta = document.createElement('p');
     meta.className = 'b-skills-row__meta';
-    const versions = [];
-    versions.push(
-      skill.installedVersion
-        ? '已装 ' + skill.installedVersion
-        : skill.localState === 'absent'
-          ? '未安装'
-          : '本地版本未知'
-    );
-    if (skill.latestVersion) {
-      versions.push(
-        (status && status.catalogState !== 'fresh' ? '上次获取版本 ' : '最新 ') + skill.latestVersion
-      );
-    }
-    meta.textContent = versions.join(' · ');
-
-    const desc = document.createElement('p');
-    desc.className = 'b-skills-row__desc';
-    desc.textContent = skill.description || '';
-
-    row.appendChild(head);
+    meta.textContent = versionLabel(skill);
     row.appendChild(meta);
-    row.appendChild(desc);
 
     if (skill.backupPath) {
       const details = document.createElement('details');
@@ -315,12 +307,12 @@
       row.appendChild(error);
     }
     if (skill.localChanges && skill.localChanges.length) {
-      const details = renderChanges(skill.localChanges, '本地相对已装版本的变化');
+      const details = renderChanges(skill.localChanges, '本地变更');
       details.dataset.diffKey = skill.id + ':local';
       row.appendChild(details);
     }
     if (skill.latestDiff && skill.latestDiff.length) {
-      const details = renderChanges(skill.latestDiff, '与最新版本的差异');
+      const details = renderChanges(skill.latestDiff, '与最新版的差异');
       details.dataset.diffKey = skill.id + ':latest';
       row.appendChild(details);
     }
@@ -346,6 +338,7 @@
       install.dataset.skillId = skill.id;
       install.disabled = busy;
       install.textContent = installActionLabel(skill);
+      install.setAttribute('aria-label', install.textContent + ' ' + skill.name);
       actions.appendChild(install);
     }
     if (skill.localState !== 'absent' && skill.localState !== 'unsafe') {
@@ -356,6 +349,7 @@
       uninstall.dataset.skillId = skill.id;
       uninstall.disabled = busy;
       uninstall.textContent = '卸载';
+      uninstall.setAttribute('aria-label', '卸载 ' + skill.name);
       actions.appendChild(uninstall);
     }
     if (busy || actions.children.length > 1) controls.appendChild(actions);
@@ -385,16 +379,15 @@
       );
     }
     if (els.installRoot) els.installRoot.textContent = status.installRoot || '';
+    if (els.refreshButton) els.refreshButton.disabled = loading || pendingBySkill.size > 0;
     const metaParts = [];
     if (isPreview()) metaParts.push('Preview 预览数据，不会改动真实文件');
     if (status.catalogState === 'stale') metaParts.push('离线缓存目录，可能不是最新');
-    if (status.catalogState === 'unavailable') metaParts.push('官方目录不可用，请检查网络后重试');
+    if (status.catalogState === 'unavailable' && status.skills.length) metaParts.push('官方目录不可用，请检查网络后重试');
     if (status.catalogMessage) metaParts.push(status.catalogMessage);
-    if (els.meta) els.meta.textContent = metaParts.join(' · ');
-    if (els.info) {
-      const tip = '技能安装目录：' + (status.installRoot || '未知');
-      els.info.dataset.tooltip = tip;
-      els.info.setAttribute('aria-label', tip);
+    if (els.meta) {
+      els.meta.textContent = metaParts.join(' · ');
+      els.meta.dataset.tone = status.catalogState === 'unavailable' ? 'error' : '';
     }
     restoreUiState(uiState);
   }
@@ -407,8 +400,9 @@
     if (!els || !els.list) return;
     if (lastTriggerKey) {
       const [action, id] = lastTriggerKey.split(':');
-      const live = Array.from(els.list.querySelectorAll('[data-skill-action="' + action + '"]'))
-        .find((button) => button.dataset.skillId === id);
+      const buttons = Array.from(els.list.querySelectorAll('[data-skill-action]'))
+        .filter((button) => button.dataset.skillId === id && !button.disabled);
+      const live = buttons.find((button) => button.dataset.skillAction === action) || buttons[0];
       if (live) {
         live.focus();
         lastTriggerKey = null;
@@ -450,6 +444,7 @@
     els.dialogError.textContent = '';
     els.dialogConfirm.textContent = options.confirmText || '确认';
     els.dialogConfirm.classList.toggle('b-skills-danger', Boolean(options.danger));
+    els.dialogConfirm.classList.toggle('b-catalog-dialog__primary', !options.danger);
     pendingConfirm = options;
     if (typeof els.dialog.showModal === 'function') {
       els.dialog.showModal();
@@ -460,24 +455,15 @@
   }
 
   function installDialogSummary(skill) {
-    const parts = [
-      '目标版本 ' + (skill.latestVersion || '未知'),
-      '安装到 ' + ((status && status.installRoot) || '~/.agents/skills') + '/' + skill.id,
-      '现有目录整体移入 .ai-cove-skills/backups 备份目录，设置与其他技能不受影响',
-    ];
-    return parts.join('；') + '。';
+    const path = (status.installRoot || '~/.agents/skills') + '/' + skill.id;
+    return `先将原目录移到 .ai-cove-skills/backups，再安装 ${skill.latestVersion || '官方版本'}。\n安装位置  ${path}`;
   }
 
   function confirmFor(action, skill) {
     if (action === 'uninstall') {
       return {
-        title: '确认卸载技能？',
-        summary:
-          '「' +
-          skill.name +
-          '」将从 ' +
-          ((status && status.installRoot) || '~/.agents/skills') +
-          ' 移入 .ai-cove-skills/backups 备份目录；备份不会被自动删除，其他技能与设置不受影响。',
+        title: `确认卸载「${skill.name}」？`,
+        summary: `该技能将移入 .ai-cove-skills/backups，备份会一直保留。\n当前位置  ${status.installRoot || '~/.agents/skills'}/${skill.id}`,
         confirmText: '确认卸载',
         changes: skill.localChanges,
         danger: true,
@@ -485,15 +471,15 @@
     }
     if (skill.localState === 'unmanaged') {
       return {
-        title: '接管同名目录？',
-        summary: '本地已存在未登记的「' + skill.id + '」目录。' + installDialogSummary(skill),
+        title: `接管「${skill.name}」的同名目录？`,
+        summary: '本地已有未登记的技能目录。' + installDialogSummary(skill),
         confirmText: '备份并安装',
         changes: skill.latestDiff,
       };
     }
     if (skill.localState === 'modified' || skill.localState === 'error') {
       return {
-        title: '覆盖本地修改？',
+        title: `覆盖「${skill.name}」的本地修改？`,
         summary: '本地内容与官方记录不一致。' + installDialogSummary(skill),
         confirmText: '备份并覆盖',
         changes: skill.localChanges && skill.localChanges.length ? skill.localChanges : skill.latestDiff,
@@ -504,6 +490,7 @@
 
   async function mutate(action, skill, confirmed) {
     mutationStamp += 1;
+    setActionMessage('');
     pendingBySkill.set(skill.id, action);
     render();
     let needsRefresh = false;
@@ -530,11 +517,12 @@
       if (result && result.backupPath) {
         const updated = findSkill(skill.id);
         if (updated) updated.backupPath = result.backupPath;
-        setActionMessage(updated
+        const message = updated
           ? completed + '；原目录已备份，可展开“最近备份”查看。'
-          : completed + '；已备份到 ' + result.backupPath);
+          : completed + '；已备份到 ' + result.backupPath;
+        setActionMessage(message, 'success');
       } else {
-        setActionMessage(completed + '。');
+        setActionMessage(completed + '。', 'success');
       }
     } catch (error) {
       const message = describeError(error);
@@ -547,18 +535,18 @@
           changes: skill.latestDiff,
         };
         if (openDialog(Object.assign({ action, skill }, dialogOptions))) {
-          setActionMessage(message);
+          setActionMessage(message, 'error');
           return;
         }
       }
-      setActionMessage(message);
+      setActionMessage(message, 'error');
       if (code === 'revision_changed') {
         needsRefresh = true;
       }
     } finally {
       pendingBySkill.delete(skill.id);
       render();
-      if (!pendingBySkill.size) focusLiveFallback();
+      if (!pendingBySkill.size && !pendingConfirm) focusLiveFallback();
       if (needsRefresh) refresh(false);
     }
   }
@@ -568,7 +556,7 @@
     loading = true;
     if (els.refreshButton) {
       els.refreshButton.disabled = true;
-      els.refreshButton.textContent = '正在检查…';
+      els.refreshLabel.textContent = '正在检查…';
     }
     els.list.setAttribute('aria-busy', 'true');
     if (!status) {
@@ -586,10 +574,17 @@
         status = next;
         loaded = true;
         render();
+        if (manual && status.catalogState === 'fresh') {
+          const count = status.skills.filter(skill => skill.installedVersion && skill.updateState === 'available').length;
+          setActionMessage(count ? `检查完成，${count} 个技能有新版本。` : '检查完成。', 'success');
+        }
       })
       .catch((error) => {
         if (stamp !== requestStamp) return;
-        if (els && els.meta) els.meta.textContent = '检查失败，请检查网络后重试。' + describeError(error);
+        if (els && els.meta) {
+          els.meta.dataset.tone = 'error';
+          els.meta.textContent = '检查失败，请检查网络后重试。' + describeError(error);
+        }
         if (!status && els && els.list.children.length) {
           els.list.children[0].textContent = '暂时无法读取官方目录，请点击“检查更新”重试。';
         }
@@ -598,8 +593,8 @@
         loading = false;
         if (els) els.list.setAttribute('aria-busy', 'false');
         if (els && els.refreshButton) {
-          els.refreshButton.disabled = false;
-          els.refreshButton.textContent = '检查更新';
+          els.refreshButton.disabled = pendingBySkill.size > 0;
+          els.refreshLabel.textContent = '检查更新';
         }
       });
   }
@@ -614,6 +609,7 @@
       const skill = findSkill(button.dataset.skillId);
       if (!skill || pendingBySkill.has(skill.id)) return;
       if (action === 'install' || action === 'uninstall') {
+        lastTriggerKey = action + ':' + skill.id;
         const dialogOptions = confirmFor(action, skill);
         const needsConfirm =
           action === 'uninstall' ||
@@ -621,7 +617,6 @@
           skill.localState === 'modified' ||
           skill.localState === 'error';
         if (needsConfirm && dialogOptions) {
-          lastTriggerKey = action + ':' + skill.id;
           openDialog(Object.assign({ action, skill }, dialogOptions));
           return;
         }

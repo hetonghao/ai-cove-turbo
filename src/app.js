@@ -914,6 +914,27 @@
     }
   }
 
+  function bindRouteCopy(button) {
+    const label = button.querySelector("span");
+    let resetTimer;
+    button.addEventListener("click", async () => {
+      const address = state[button.dataset.copyRoute];
+      try {
+        await navigator.clipboard.writeText(address);
+        button.dataset.result = "success";
+        label.textContent = "已复制";
+      } catch {
+        button.dataset.result = "error";
+        label.textContent = "复制失败，重试";
+      }
+      window.clearTimeout(resetTimer);
+      resetTimer = window.setTimeout(() => {
+        delete button.dataset.result;
+        label.textContent = "复制";
+      }, 1800);
+    });
+  }
+
   function renderUpstreamMarker() {
     const marker = $("[data-upstream-non-ai]");
     if (!marker) return;
@@ -2311,6 +2332,10 @@
       target.textContent = formatState(key, noWebsocketModels);
       const status = statusFor(key);
       if (status) target.dataset.status = status;
+    });
+    all("[data-copy-route]").forEach((button) => {
+      const address = state[button.dataset.copyRoute];
+      button.disabled = !address || address === "—";
     });
     renderUpstreamMarker();
     renderUpstreamDialog();
@@ -4135,27 +4160,42 @@
     const fields = form.elements;
     const error = form.querySelector("[role='alert']");
     const cacheButton = form.querySelector("[data-image-cache-clear]");
+    const submit = form.querySelector("[type='submit']");
+    const qualityValue = form.querySelector("[data-image-quality-value]");
+    const formatHints = {
+      auto: "透明图片用 PNG，其他图片用 JPEG。",
+      jpeg: "透明区域会填充为白色。",
+      png: "保留透明区域，按最长边限制缩放。",
+    };
     const defaults = { mode: "lossless", minBytes: 0, maxSide: 2048, quality: 85, format: "auto", cacheTtlMinutes: 15 };
     function drawCache() {
       const count = state.imageCacheEntries || 0;
-      form.querySelector("[data-image-cache-summary]").textContent = "图片缓存：" + count + " 项 · " + telemetry.formatBytes(state.imageCacheBytes || 0);
+      form.querySelector("[data-image-cache-summary]").textContent = count
+        ? `已缓存 ${count} 项，占用 ${telemetry.formatBytes(state.imageCacheBytes || 0)}`
+        : "暂无图片缓存";
       cacheButton.disabled = !count;
     }
     function syncFields() {
       const lossy = fields.mode.value === "lossy";
       form.querySelectorAll("[data-image-lossy]").forEach(row => { row.hidden = !lossy; });
-      form.querySelector("[data-image-mode-hint]").textContent = lossy ? "可按最长边缩小图片，并调整输出格式和质量。" : "保留全部像素。上游支持时，将 PNG 和静态 GIF 转为 WebP。";
-      fields.maxSide.disabled = fields.format.disabled = !lossy;
+      form.querySelector("#image-size-hint").textContent = lossy
+        ? "达到此大小或超过最长边时尝试压缩。"
+        : "达到此大小才尝试压缩，填 0 表示不限。";
+      form.querySelector("#image-format-hint").textContent = formatHints[fields.format.value];
+      fields.maxSide.disabled = !lossy;
       fields.quality.disabled = !lossy || fields.format.value === "png";
       form.querySelector("[data-image-quality]").hidden = fields.quality.disabled;
-      form.querySelector("[data-image-quality-value]").value = fields.quality.value;
-      fields.minAmount.setCustomValidity("");
     }
     cacheButton.addEventListener("click", async () => {
       cacheButton.disabled = true;
-      try { if (invoke) applyStatus(await invoke("clear_image_cache")); }
-      catch (err) { error.textContent = String(err); }
-      finally { drawCache(); }
+      error.textContent = "";
+      try {
+        if (invoke) applyStatus(await invoke("clear_image_cache"));
+      } catch (err) {
+        error.textContent = "清空缓存失败：" + String(err);
+      } finally {
+        drawCache();
+      }
     });
     opener.addEventListener("click", () => {
       const settings = { ...defaults, ...state.imageCompression };
@@ -4164,12 +4204,23 @@
       const scale = bytes === 0 ? 1000 : [1000000, 1000, 1].find(unit => bytes % unit === 0);
       fields.sizeUnit.value = String(scale);
       fields.minAmount.value = String(bytes / scale);
-      drawCache(); error.textContent = ""; syncFields(); dialog.showModal(); fields.mode.focus();
+      qualityValue.value = fields.quality.value;
+      fields.minAmount.setCustomValidity("");
+      error.textContent = "";
+      drawCache();
+      syncFields();
+      dialog.showModal();
+      form.querySelector('[name="mode"]:checked').focus();
     });
     dialog.addEventListener("close", () => opener.focus());
-    form.addEventListener("input", syncFields);
-    form.addEventListener("change", syncFields);
-    form.querySelector("[data-image-cancel]").addEventListener("click", () => dialog.close());
+    form.addEventListener("input", ({ target }) => {
+      if (target === fields.minAmount || target === fields.sizeUnit) fields.minAmount.setCustomValidity("");
+      if (target.name === "mode" || target.name === "format") syncFields();
+      if (target === fields.quality) qualityValue.value = target.value;
+    });
+    form.querySelectorAll("[data-image-cancel]").forEach(button => {
+      button.addEventListener("click", () => dialog.close());
+    });
     form.addEventListener("submit", async event => {
       event.preventDefault();
       const total = fields.minAmount.valueAsNumber * Number(fields.sizeUnit.value);
@@ -4178,7 +4229,6 @@
         fields.minAmount.setCustomValidity("请输入换算后为整数字节、且不超过 4,294,967,295 B 的大小。");
       }
       if (!form.reportValidity()) return;
-      const submit = form.querySelector("[type='submit']");
       if (submit.disabled) return;
       const saved = state.imageCompression || defaults;
       const settings = {
@@ -4189,17 +4239,24 @@
         format: fields.format.value,
         cacheTtlMinutes: fields.cacheTtlMinutes.valueAsNumber,
       };
+      error.textContent = "";
       submit.disabled = true;
+      submit.textContent = "保存中…";
       try {
         if (invoke) applyStatus(await invoke("set_image_compression", { settings }));
         else { state.imageCompression = settings; renderState(); }
         dialog.close();
-      } catch (err) { error.textContent = "设置未保存：" + String(err); }
-      finally { submit.disabled = false; }
+      } catch (err) {
+        error.textContent = "设置未保存：" + String(err);
+      } finally {
+        submit.disabled = false;
+        submit.textContent = "保存";
+      }
     });
   }
 
   function init() {
+    all("[data-copy-route]").forEach(bindRouteCopy);
     bindImagePreferences();
     window.matchMedia?.("(prefers-reduced-motion: reduce)")?.addEventListener?.("change", (event) => {
       if (!event.matches) return;
@@ -4421,12 +4478,6 @@
     }, { passive: true });
     document.addEventListener("scroll", positionConnectionHoverCard, { passive: true, capture: true });
     document.addEventListener("keydown", (event) => {
-      const upstreamTrigger = event.target?.closest?.("[data-upstream-trigger]");
-      if (upstreamTrigger && ["Enter", " "].includes(event.key)) {
-        event.preventDefault();
-        registerUpstreamClick(upstreamTrigger, event.timeStamp);
-        return;
-      }
       if (activeNetworkTooltip && (event.key === "Tab" || event.key === "Escape")) {
         const { trigger, tooltip } = activeNetworkTooltip;
         const controls = Array.from(tooltip.querySelectorAll?.(".c-detail-copy, .c-detail-toggle") || []);

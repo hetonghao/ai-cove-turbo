@@ -76,8 +76,29 @@
                 <section class="c-side-section c-route" aria-labelledby="live-route-title">
                   <header><span class="c-overline">ROUTE</span><h2 id="live-route-title">当前路径</h2></header>
                   <dl>
-                    <div><dt>LOCAL</dt><dd><code data-state="endpoint">—</code></dd></div>
-                    <div class="c-route__upstream" data-upstream-trigger tabindex="0" role="button" aria-haspopup="dialog" aria-controls="upstream-override-dialog" aria-label="当前上游，连续点击三次可编辑"><dt>UPSTREAM</dt><dd><code data-state="upstream">—</code><span class="c-upstream-non-ai" data-upstream-non-ai role="img" aria-label="非 AI Cove" title="非 AI Cove" hidden><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5 14 4v3.5c0 3.2-2.1 5.8-6 7-3.9-1.2-6-3.8-6-7V4l6-2.5Z"/><path d="M8 4.5v3.2M8 10.5h.01"/></svg></span></dd></div>
+                    <div class="c-route__address">
+                      <dt>LOCAL
+                        <button type="button" class="c-route-copy" data-copy-route="endpoint" aria-label="复制 LOCAL 地址" aria-describedby="live-endpoint" disabled>
+                          <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="8.5" height="8.5" rx="2"/><path d="M3 10H2.5A1.5 1.5 0 0 1 1 8.5v-6A1.5 1.5 0 0 1 2.5 1h6A1.5 1.5 0 0 1 10 2.5V3"/></svg>
+                          <span aria-live="polite">复制</span>
+                        </button>
+                      </dt>
+                      <dd><code id="live-endpoint" data-state="endpoint">—</code></dd>
+                    </div>
+                    <div class="c-route__address">
+                      <dt><label for="live-upstream">UPSTREAM</label>
+                        <button type="button" class="c-route-copy" data-copy-route="upstream" aria-label="复制 UPSTREAM 地址" aria-describedby="live-upstream-address" disabled>
+                          <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="8.5" height="8.5" rx="2"/><path d="M3 10H2.5A1.5 1.5 0 0 1 1 8.5v-6A1.5 1.5 0 0 1 2.5 1h6A1.5 1.5 0 0 1 10 2.5V3"/></svg>
+                          <span aria-live="polite">复制</span>
+                        </button>
+                      </dt>
+                      <dd>
+                        <button id="live-upstream" type="button" class="c-route__upstream" data-upstream-trigger aria-haspopup="dialog" aria-controls="upstream-override-dialog" aria-label="当前上游，连续点击三次可编辑">
+                          <code id="live-upstream-address" data-state="upstream">—</code>
+                          <span class="c-upstream-non-ai" data-upstream-non-ai role="img" aria-label="非 AI Cove" title="非 AI Cove" hidden><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5 14 4v3.5c0 3.2-2.1 5.8-6 7-3.9-1.2-6-3.8-6-7V4l6-2.5Z"/><path d="M8 4.5v3.2M8 10.5h.01"/></svg></span>
+                        </button>
+                      </dd>
+                    </div>
                     <div><dt>PROVIDER</dt><dd><code data-state="provider">—</code></dd></div>
                     <div><dt>CONFIG</dt><dd><span class="c-state state-indicator" data-state="config-prerequisite" data-status="waiting">检查中</span></dd></div>
                   </dl>
@@ -202,7 +223,7 @@
 
         <section id="panel-config" class="tab-panel variant variant--b" role="tabpanel" aria-labelledby="tab-config" data-panel="config" hidden>
           <header class="b-version-bar" aria-labelledby="b-version-title">
-            <div class="c-product"><span class="c-prompt" aria-hidden="true">//</span><strong id="b-version-title">AI COVE TURBO</strong><span class="c-prompt">/ SETTING</span><span class="c-version">v2.3.0</span></div>
+            <div class="c-product"><span class="c-prompt" aria-hidden="true">//</span><strong id="b-version-title">AI COVE TURBO</strong><span class="c-prompt">/ SETTING</span><span class="c-version">v2.3.1</span></div>
             <div class="c-topbar__right">
               <span class="b-version-bar__status"><strong data-state="update-state">尚未检查</strong><span data-state="update-message" aria-live="polite">尚未检查更新</span><span class="b-version-bar__current-mark" data-update-current-mark aria-hidden="true" hidden><svg viewBox="0 0 16 16" focusable="false"><path pathLength="1" d="m2.5 8.4 3.2 3.1 7.3-7" /></svg></span><b class="b-version-bar__percent is-conditional" data-state="update-progress" data-visible="update-progress" hidden>0%</b></span>
               <div class="b-version-bar__actions"><button type="button" data-action="check-for-updates">检查更新</button><button class="is-conditional" type="button" data-action="install-update" data-visible="install-update" hidden>安装更新</button></div>
@@ -261,27 +282,74 @@
 
                 <div class="b-config-column b-config-column--controls">
                   <div class="b-config-heading"><p class="eyebrow">PREFERENCES</p><h2>运行偏好</h2><p>切换后立即写入本地配置，可随时切回；<span class="u-nowrap">需要重启时会明确提示。</span></p></div>
-                  <dialog id="image-settings-dialog" class="b-model-dialog b-image-dialog" aria-labelledby="image-dialog-title">
-        <form class="b-model-dialog__surface" data-image-settings-form>
-          <header><div><h2 id="image-dialog-title">图片压缩设置</h2><p>用于经过 Turbo 的请求，下次发送时生效。</p></div></header>
-          <div class="b-image-fields">
-            <div class="b-image-options">
-              <div class="b-image-row"><div><label for="image-mode">压缩方式</label><p id="image-mode-hint" data-image-mode-hint></p></div><select id="image-mode" name="mode" aria-describedby="image-mode-hint"><option value="lossless">无损</option><option value="lossy">有损</option></select></div>
-              <div class="b-image-row"><div><label for="image-amount">最小图片大小</label><p id="image-size-hint">不小于此大小的图片会被压缩。</p></div><div class="b-image-value"><input id="image-amount" required name="minAmount" type="number" min="0" step="any" inputmode="decimal" aria-describedby="image-size-hint" /><select name="sizeUnit" aria-label="最小图片大小的单位"><option value="1">B</option><option value="1000" selected>KB</option><option value="1000000">MB</option></select></div></div>
-              <div class="b-image-row" data-image-lossy hidden><div><label for="image-side">最长边</label><p id="image-side-hint">边长超过此值的图片会等比缩小。</p></div><div class="b-image-value b-image-value--unit"><input id="image-side" required name="maxSide" type="number" min="16" max="16384" step="1" inputmode="numeric" aria-describedby="image-side-hint"/><span>px</span></div></div>
-              <div class="b-image-row" data-image-lossy hidden><div><label for="image-format">输出格式</label><p id="image-format-hint">自动时，有透明部分的图片用 PNG，其余用 JPEG。</p></div><select id="image-format" name="format" aria-describedby="image-format-hint"><option value="auto">自动</option><option value="jpeg">JPEG</option><option value="png">PNG</option></select></div>
-              <div class="b-image-row" data-image-quality hidden><div><label for="image-quality">JPEG 质量</label><p id="image-quality-hint">越高越清晰，节省的空间越少。</p></div><div class="b-image-value b-image-value--quality"><input id="image-quality" required name="quality" type="range" min="1" max="100" step="1" aria-describedby="image-quality-hint"/><output for="image-quality" data-image-quality-value></output></div></div>
-            </div>
-            <div class="b-image-row">
-              <div><label for="image-cache-ttl">图片缓存过期时间（分钟）</label><p id="image-cache-ttl-hint">每次命中重新计时，过期后自动释放。</p></div>
-              <input id="image-cache-ttl" name="cacheTtlMinutes" type="number" min="1" max="1440" step="1" value="15" required aria-describedby="image-cache-ttl-hint" />
-            </div>
-            <div class="b-image-cache"><span data-image-cache-summary></span><button type="button" data-image-cache-clear>清空缓存</button></div>
-            <p data-image-settings-error role="alert"></p>
-          </div>
-          <footer><button type="button" data-image-cancel>取消</button><button type="submit" class="b-image-save">保存</button></footer>
-        </form>
-      </dialog>
+                  <dialog id="image-settings-dialog" class="b-model-dialog b-catalog-dialog b-image-dialog" aria-labelledby="image-dialog-title">
+                    <form class="b-model-dialog__surface" data-image-settings-form>
+                      <header>
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m3 17 4-4 3 3 6-6 5 5"/></svg>
+                        <div><h2 id="image-dialog-title">图片压缩设置</h2><p>下次通过 Turbo 发送图片时生效。</p></div>
+                        <button type="button" class="b-model-dialog__close" data-image-cancel aria-label="关闭图片压缩设置"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button>
+                      </header>
+                      <div class="b-image-fields">
+                        <div class="b-image-modes" role="radiogroup" aria-label="压缩方式">
+                          <label>
+                            <input type="radio" name="mode" value="lossless" checked />
+                            <strong>无损压缩</strong>
+                            <span>保留全部像素，上游支持时可将 PNG 和静态 GIF 转为 WebP。</span>
+                          </label>
+                          <label>
+                            <input type="radio" name="mode" value="lossy" />
+                            <strong>有损压缩</strong>
+                            <span>可缩小图片尺寸，自选输出格式并调整 JPEG 质量。</span>
+                          </label>
+                        </div>
+                        <div class="b-image-row">
+                          <div><label for="image-amount">最小图片大小</label><p id="image-size-hint"></p></div>
+                          <div class="b-image-value">
+                            <input id="image-amount" required name="minAmount" type="number" min="0" step="any" inputmode="decimal" aria-describedby="image-size-hint" />
+                            <select name="sizeUnit" aria-label="最小图片大小的单位"><option value="1">B</option><option value="1000" selected>KB</option><option value="1000000">MB</option></select>
+                          </div>
+                        </div>
+                        <div class="b-image-row" data-image-lossy hidden>
+                          <div><label for="image-side">最长边</label><p id="image-side-hint">超过此长度时等比缩小。</p></div>
+                          <div class="b-image-value">
+                            <input id="image-side" required name="maxSide" type="number" min="16" max="16384" step="1" inputmode="numeric" aria-describedby="image-side-unit image-side-hint" />
+                            <span id="image-side-unit">px</span>
+                          </div>
+                        </div>
+                        <div class="b-image-row" data-image-lossy hidden>
+                          <div><span id="image-format-label">输出格式</span><p id="image-format-hint"></p></div>
+                          <div class="b-image-format" role="radiogroup" aria-labelledby="image-format-label" aria-describedby="image-format-hint">
+                            <label><input type="radio" name="format" value="auto" checked /><span>自动</span></label>
+                            <label><input type="radio" name="format" value="jpeg" /><span>JPEG</span></label>
+                            <label><input type="radio" name="format" value="png" /><span>PNG</span></label>
+                          </div>
+                        </div>
+                        <div class="b-image-row" data-image-quality hidden>
+                          <div><label for="image-quality">JPEG 质量</label><p id="image-quality-hint">数值越高，图片越清晰，文件通常越大。</p></div>
+                          <div class="b-image-quality">
+                            <input id="image-quality" name="quality" type="range" min="1" max="100" step="1" aria-describedby="image-quality-hint" />
+                            <output for="image-quality" data-image-quality-value></output>
+                          </div>
+                        </div>
+                        <div class="b-image-row b-image-ttl">
+                          <div><label for="image-cache-ttl">缓存保留时间</label><p id="image-cache-ttl-hint">每次使用后重新计时，过期自动释放。</p></div>
+                          <div class="b-image-value">
+                            <input id="image-cache-ttl" name="cacheTtlMinutes" type="number" min="1" max="1440" step="1" inputmode="numeric" required aria-describedby="image-cache-unit image-cache-ttl-hint" />
+                            <span id="image-cache-unit">分钟</span>
+                          </div>
+                        </div>
+                        <div class="b-image-cache">
+                          <span data-image-cache-summary role="status"></span>
+                          <button type="button" data-image-cache-clear>清空缓存</button>
+                        </div>
+                      </div>
+                      <p class="b-model-dialog__error" data-image-settings-error role="alert"></p>
+                      <footer>
+                        <button type="button" data-image-cancel>取消</button>
+                        <button type="submit" class="b-catalog-dialog__primary">保存</button>
+                      </footer>
+                    </form>
+                  </dialog>
                   <section class="b-controls" aria-labelledby="b-controls-title">
                     <h2 id="b-controls-title" class="sr-only">快速控制</h2>
                     <div class="b-control b-image-control">
@@ -403,16 +471,32 @@
                 </dialog>
               </div>
               <div id="config-view-panel-skills" class="b-config-view" data-config-view-panel="skills" role="tabpanel" aria-labelledby="config-view-skills" hidden>
-                <section class="b-model-catalog b-model-catalog--wide b-skills turbo-tilt-bubble" data-tilt-only aria-labelledby="b-skills-title">
-                  <header class="b-config-heading b-config-heading--catalog"><div><p class="eyebrow">SKILLS</p><h2 id="b-skills-title">AI Cove Skills</h2><p>官方目录提供的技能，安装到本机技能目录后供代理使用；更新或卸载前会自动备份。</p></div><button class="b-model-catalog__info" type="button" data-skills-info aria-label="查看技能安装目录与目录源状态" data-tooltip="技能目录：正在读取">!</button></header>
-                  <div class="b-model-catalog__toolbar b-skills__toolbar"><span class="b-skills__count"><strong data-skills-installed-count>0</strong> 个已安装</span><span class="b-skills__path">安装目录 <code data-skills-install-root></code></span><button type="button" data-skill-action="refresh">检查更新</button></div>
+                <section class="b-skills" aria-labelledby="b-skills-title">
+                  <header class="b-skills__toolbar">
+                    <div class="b-skills__title">
+                      <h2 id="b-skills-title">AI Cove Skills</h2>
+                      <span>已安装 <strong data-skills-installed-count>0</strong> 个</span>
+                    </div>
+                    <button type="button" data-skill-action="refresh">
+                      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 0 0-14-3l-2 3m0-6v6h6M4 14a8 8 0 0 0 14 3l2-3m0 6v-6h-6"/></svg>
+                      <span>检查更新</span>
+                    </button>
+                    <div class="b-skills__path">
+                      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Zm0 3h18"/></svg>
+                      安装目录 <code data-skills-install-root></code>
+                    </div>
+                  </header>
                   <p class="b-skills__status" data-skills-meta role="status" aria-live="polite"></p>
-                  <div class="b-model-catalog__list b-skills__list" data-skills-list aria-live="polite" aria-busy="false"></div>
-                  <p class="b-model-catalog__message" data-skills-message role="status" aria-live="polite"></p>
+                  <p class="b-skills__status" data-skills-message role="status" aria-live="polite"></p>
+                  <div class="b-skills__list" data-skills-list aria-live="polite" aria-busy="false"></div>
+                  <p class="b-skills__note">更新或卸载前，Turbo 会自动备份该技能的本地文件。</p>
                 </section>
-                <dialog class="b-model-dialog" data-skill-dialog aria-labelledby="b-skill-dialog-title" aria-describedby="b-skill-dialog-summary">
+                <dialog class="b-model-dialog b-catalog-dialog" data-skill-dialog aria-labelledby="b-skill-dialog-title" aria-describedby="b-skill-dialog-summary">
                   <form method="dialog" class="b-model-dialog__surface">
-                    <header><div><p class="eyebrow">SKILL ACTION</p><h2 id="b-skill-dialog-title" data-skill-dialog-title>确认操作</h2><p id="b-skill-dialog-summary" data-skill-dialog-summary></p></div><button type="button" class="b-model-dialog__close" data-skill-dialog-close aria-label="关闭技能操作">×</button></header>
+                    <header>
+                      <div><h2 id="b-skill-dialog-title" data-skill-dialog-title>确认操作</h2><p id="b-skill-dialog-summary" data-skill-dialog-summary></p></div>
+                      <button type="button" class="b-model-dialog__close" data-skill-dialog-close aria-label="关闭技能操作"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button>
+                    </header>
                     <div class="b-skills-diff" data-skill-dialog-diff tabindex="0" role="region" aria-label="文件变化"></div>
                     <p class="b-model-dialog__error" data-skill-dialog-error role="alert"></p>
                     <footer><button type="button" data-skill-dialog-close data-skill-dialog-cancel autofocus>取消</button><button type="button" data-skill-dialog-confirm>确认</button></footer>
