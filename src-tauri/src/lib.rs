@@ -187,7 +187,10 @@ pub fn run() -> tauri::Result<()> {
             });
             initialize_desktop_preferences(app.handle(), &runtime);
             install_tray(app)?;
-            if !background_requested() {
+            if background_requested() {
+                #[cfg(target_os = "macos")]
+                sync_dock_policy(app.handle())?;
+            } else {
                 show_main_window(app.handle());
             }
             tauri::async_runtime::spawn(async move {
@@ -212,7 +215,11 @@ pub fn run() -> tauri::Result<()> {
         // Tauri requests exit when the last window is destroyed. Keep the tray and proxy alive.
         RunEvent::ExitRequested {
             code: None, api, ..
-        } => api.prevent_exit(),
+        } => {
+            api.prevent_exit();
+            #[cfg(target_os = "macos")]
+            let _ = sync_dock_policy(app_handle);
+        }
         RunEvent::ExitRequested { api, .. } => {
             let runtime = Arc::clone(app_handle.state::<Arc<AppRuntime>>().inner());
             if tauri::async_runtime::block_on(runtime.shutdown()).is_err() {
@@ -321,19 +328,24 @@ fn initialize_desktop_preferences(app: &AppHandle, runtime: &Arc<AppRuntime>) {
     runtime.set_autostart_state(enabled, true);
 
     #[cfg(target_os = "macos")]
-    {
-        if !runtime.dock_initialized() {
-            runtime.set_dock_state(true);
-        }
-        let visible = runtime.dock_visible();
-        let policy = if visible {
+    if !runtime.dock_initialized() {
+        runtime.set_dock_state(true);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn sync_dock_policy(app: &AppHandle) -> tauri::Result<()> {
+    // Read both inputs on the event loop so a pending toggle cannot undo a close or reopen.
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        let runtime = handle.state::<Arc<AppRuntime>>();
+        let policy = if runtime.should_show_dock(!handle.webview_windows().is_empty()) {
             tauri::ActivationPolicy::Regular
         } else {
             tauri::ActivationPolicy::Accessory
         };
-        let _ = app.set_activation_policy(policy);
-        let _ = app.set_dock_visibility(visible);
-    }
+        let _ = handle.set_activation_policy(policy);
+    })
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -362,6 +374,8 @@ fn present_main_window(app: &AppHandle) -> tauri::Result<()> {
             .ok_or(tauri::Error::WindowNotFound)?;
         WebviewWindowBuilder::from_config(app, config)?.build()?
     };
+    #[cfg(target_os = "macos")]
+    sync_dock_policy(app)?;
     window.unminimize()?;
     window.show()?;
     window.set_focus()
@@ -630,16 +644,8 @@ async fn set_dock_visible(
 ) -> Result<AppStatus, String> {
     #[cfg(target_os = "macos")]
     {
-        let policy = if visible {
-            tauri::ActivationPolicy::Regular
-        } else {
-            tauri::ActivationPolicy::Accessory
-        };
-        app.set_activation_policy(policy)
-            .map_err(|error| error.to_string())?;
-        app.set_dock_visibility(visible)
-            .map_err(|error| error.to_string())?;
         runtime.set_dock_state(visible);
+        sync_dock_policy(&app).map_err(|error| error.to_string())?;
     }
     #[cfg(not(target_os = "macos"))]
     let _ = (app, visible);

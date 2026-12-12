@@ -881,8 +881,8 @@ impl AppRuntime {
         self.update_status(|status| status.dock_visible = visible);
     }
 
-    pub(crate) fn dock_visible(&self) -> bool {
-        lock_mutex(&self.preferences).dock_visible
+    pub(crate) fn should_show_dock(&self, has_open_windows: bool) -> bool {
+        has_open_windows || lock_mutex(&self.preferences).dock_visible
     }
 
     pub(crate) fn dock_initialized(&self) -> bool {
@@ -2594,17 +2594,24 @@ mod tests {
             config_path: root.path().join("config.toml"),
             data_dir: root.path().to_path_buf(),
         });
-        assert!(!runtime.dock_visible());
+        assert!(!runtime.should_show_dock(false));
         assert!(!runtime.dock_initialized());
 
         runtime.set_dock_state(true);
-        assert!(runtime.dock_visible());
+        assert!(runtime.should_show_dock(false));
+        assert!(runtime.should_show_dock(true));
         assert!(runtime.dock_initialized());
 
         runtime.set_dock_state(false);
+        assert!(runtime.should_show_dock(true));
+        assert!(!runtime.should_show_dock(false));
         let saved = load_preferences(&path);
         assert!(!saved.dock_visible);
         assert!(saved.dock_initialized);
+        let restarted = AppRuntime::new(runtime.paths.clone());
+        assert!(restarted.dock_initialized());
+        assert!(!restarted.should_show_dock(false));
+        assert!(restarted.should_show_dock(true));
         Ok(())
     }
 

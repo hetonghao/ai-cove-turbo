@@ -872,7 +872,7 @@
       "hybrid-capability-http": numberFormatter.format(Number(state.hybridCapabilityHttp) || 0),
       "direct-http": numberFormatter.format((Number(state.directHttp) || 0) + (Number(state.hybridCapabilityHttp) || 0) + (Number(state.hybridPolicyHttp) || 0)),
       autostart: state.autostartEnabled ? "开" : "关",
-      dock: state.dockVisible ? "开" : "关",
+      dock: state.dockVisible ? "关" : "开",
       restart: pendingAction === "restart-codex" || state.codexState === "restarting"
         ? "正在重启…"
         : state.codexState === "waiting_start" ? "启动 Codex"
@@ -1108,7 +1108,7 @@
       "toggle-compression": state.compressionEnabled,
       "toggle-websocket": state.websocketEnabled,
       "toggle-autostart": state.autostartEnabled,
-      "toggle-dock": state.dockVisible,
+      "toggle-dock": !state.dockVisible,
     };
     all("[data-action]").forEach((control) => {
       const action = control.dataset.action;
