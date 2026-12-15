@@ -7359,7 +7359,7 @@ body[data-active-tab="config"][data-config-view="catalog"] #panel-config .b-mode
 .b-diff-limit-note { display: block; margin-block-start: 4px; color: var(--b-muted); font: .75rem/1.5 var(--font-sans); }
 .b-diff-side:has(.b-diff-limit-note) .b-diff-value { color: var(--b-ink); font-weight: 600; }
 #model-context-help[data-adjusted="true"] { color: var(--b-accent); font-size: var(--turbo-type-status); }
-.b-differences__notice:not(:empty) { padding: 8px 24px; color: var(--turbo-model-editor-error-color); font-size: .8rem; }
+.b-differences__notice:not(:empty) { padding: 8px 24px; color: var(--turbo-model-editor-error-color); font-size: .8rem; overflow-wrap: anywhere; }
 .b-differences__layout > footer { border-top: 1px solid var(--b-line); flex-wrap: wrap; }
 .b-differences__layout > footer > div { flex: 1; min-width: 100px; }
 .b-differences [data-review-error] { margin: 0 24px 8px; color: var(--b-muted); font-size: .75rem; }

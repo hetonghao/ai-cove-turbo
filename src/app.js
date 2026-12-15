@@ -1144,9 +1144,8 @@
         control.disabled = modelSettingsBusy;
         control.setAttribute("aria-busy", String(repairing));
       }
-      if (action === "create-model" || action === "discover-models") {
-        control.disabled = modelSettingsBusy || Boolean(catalogProblem);
-      }
+      if (action === "create-model") control.disabled = modelSettingsBusy || Boolean(catalogProblem);
+      if (action === "discover-models") control.disabled = modelSettingsBusy || !canDiscoverModels();
       if (action === "save-model-settings" || action === "undo-model-settings") {
         const dirty = dirtyModelSettings;
         const actionPending = pendingAction === action;
@@ -1234,6 +1233,23 @@
 
   function editorDraftDirty() {
     return Boolean(editorDraft && editorTouchedFields.size);
+  }
+
+  function catalogReviewDraft() {
+    if (editorDraftDirty()) {
+      const slug = modelEditorElement('[data-model-field="slug"]')?.value.trim() || "新模型";
+      return {
+        message: slug + " 有未保存的修改。请先在编辑器中保存或点「撤销修改」，再处理差异。",
+        action: "返回编辑器",
+        resume: () => openModelDialog($("[data-model-editor]")),
+      };
+    }
+    if (!catalogListDirty()) return null;
+    return {
+      message: "模型列表有未保存的修改。请先在列表底部点「保存」或「撤销」，再处理差异。",
+      action: "返回模型列表",
+      resume: () => $("[data-model-catalog-draft-actions] button:enabled")?.focus(),
+    };
   }
 
   function visibilityIcon(visible) {
@@ -2074,6 +2090,10 @@
 
   async function saveModelEditor() {
     if (pendingAction || !editorDraft) return;
+    if (state.catalog?.problem) {
+      $("[data-model-editor-error]").textContent = state.catalog.problem.message;
+      return;
+    }
     clearEditorError();
     renderEditorContextHint();
     const model = readModelEditor();
@@ -2118,8 +2138,12 @@
     clearEditorError();
   }
 
+  function canDiscoverModels() {
+    return !state.catalog?.problem || state.catalog.state === "conflict";
+  }
+
   async function discoverModels() {
-    if (pendingAction || state.catalog?.problem) return;
+    if (pendingAction || !canDiscoverModels()) return;
     const request = ++discoveryRequest;
     const dialog = $("[data-model-discovery]");
     const list = $("[data-model-discovery-list]");
@@ -2157,6 +2181,8 @@
   }
 
   function syncDiscoverySelection() {
+    const readOnly = Boolean(state.catalog?.problem);
+    if (readOnly) selectedModelIds.clear();
     const choices = Array.from(all("[data-model-choice]"));
     const selectAll = $("[data-model-select-all]");
     const clear = $("[data-model-clear-selection]");
@@ -2169,6 +2195,7 @@
       if (choice.checked) visibleSelected += 1;
     });
     if (selectAll) {
+      selectAll.closest("label").hidden = readOnly;
       selectAll.disabled = choices.length === 0;
       selectAll.checked = choices.length > 0 && visibleSelected === choices.length;
       selectAll.indeterminate = visibleSelected > 0 && !selectAll.checked;
@@ -2177,6 +2204,7 @@
     $("[data-model-discovery]").classList.toggle("has-selection", count > 0);
     if (clear) clear.hidden = !count;
     if (submit) {
+      submit.hidden = readOnly;
       submit.disabled = !count;
       submit.textContent = count ? `导入所选（${count}）` : "导入所选";
     }
@@ -2184,6 +2212,7 @@
 
   function renderDiscoveredModels(scrollTop = 0) {
     const list = $("[data-model-discovery-list]");
+    const readOnly = Boolean(state.catalog.problem);
     const existing = new Map(state.catalog.models.map((model) => [model.slug, model]));
     const filtered = discoveredModels.filter(({ slug, displayName }) =>
       !discoveryQuery || slug.toLowerCase().includes(discoveryQuery) || displayName?.toLowerCase().includes(discoveryQuery));
@@ -2191,7 +2220,9 @@
     const current = filtered.filter(({ slug }) => existing.has(slug));
     const total = discoveredModels.length;
     const result = discoveryQuery ? `匹配 ${filtered.length} / ${total} 个模型` : `当前密钥可用 ${total} 个模型`;
-    $("[data-model-discovery-summary]").textContent = `${result} · ${importable.length} 个可导入`;
+    $("[data-model-discovery-summary]").textContent = readOnly
+      ? result + " · 目录只读，暂时无法导入"
+      : `${result} · ${importable.length} 个可导入`;
     if (!filtered.length) {
       list.innerHTML = total
         ? '<div class="b-model-discovery__empty"><p>未找到匹配的模型。</p><button type="button" data-model-clear-search>清空搜索</button></div>'
@@ -2204,12 +2235,13 @@
         const slug = escapeHtml(model.slug);
         const name = escapeHtml(model.displayName || model.slug);
         const meta = modelIsComplete(model) ? `${modelContextLabel(model)} · ${modelReasoningLabel(model)}`
-          : local ? "上游未提供完整参数" : "缺失的参数将使用默认值";
+          : local || readOnly ? "上游未提供完整参数" : "缺失的参数将使用默认值";
         const identity = `<span class="b-model-discovery__identity"><strong>${name}</strong>${name === slug ? "" : `<code>${slug}</code>`}<small>${escapeHtml(meta)}</small></span>`;
         if (local) {
           const status = conflict ? "上下文上限冲突" : "已在目录";
           return `<div class="b-model-discovery__item" data-existing="true"><span class="b-model-discovery__check" aria-hidden="true"></span>${identity}<span data-conflict="${Boolean(conflict)}">${status}</span></div>`;
         }
+        if (readOnly) return '<div class="b-model-discovery__item">' + identity + '<span>未导入</span></div>';
         return `<div class="b-model-discovery__item"><label><input type="checkbox" data-model-choice="${slug}" aria-label="选择 ${slug}" />${identity}</label><button type="button" data-model-import="${slug}" aria-label="导入 ${slug}">导入</button></div>`;
       }).join("");
     }
@@ -2273,7 +2305,7 @@
   }
 
   async function importDiscoveredModels(singleSlug) {
-    if (pendingAction) return;
+    if (pendingAction || state.catalog?.problem) return;
     const dialog = $("[data-model-discovery]");
     const existing = new Set(state.catalog.models.map((model) => model.slug));
     const selected = discoveredModels.filter(({ slug }) =>
@@ -3600,6 +3632,7 @@
     if (status && typeof status === "object") {
       const previousModels = JSON.stringify(state.catalog?.models || []);
       const preserveCatalogDraft = catalogListDirty();
+      const wasReadOnly = Boolean(state.catalog?.problem);
       const nextCapabilities = status.transportCapabilities && typeof status.transportCapabilities === "object"
         ? { ...status.transportCapabilities }
         : state.transportCapabilities;
@@ -3611,6 +3644,9 @@
         technicalDetail: "",
       };
       if (status.catalog && JSON.stringify(status.catalog.models || []) !== previousModels && !preserveCatalogDraft) catalogDraft = null;
+      if (wasReadOnly !== Boolean(state.catalog?.problem) && discoveredModels.length && $("[data-model-discovery]")?.open) {
+        renderDiscoveredModels($("[data-model-discovery-list]").scrollTop);
+      }
       applySessionNames(state.sessionNames);
       if (["available", "downloaded"].includes(String(state.updateState).toLowerCase()) && updatePreference.dismissedDay !== updateDayKey()) {
         updateBubbleOpen = true;
@@ -4267,7 +4303,7 @@
       stopTabMotion($(".turbo-shell"));
     });
     window.TurboCatalogDifferences?.bind({
-      dialog: $("#catalog-differences-dialog"), invoke, getModels: catalogModels, hasDraft: () => catalogListDirty() || editorDraftDirty(),
+      dialog: $("#catalog-differences-dialog"), invoke, getModels: catalogModels, getDraft: catalogReviewDraft,
       onSaved(catalog, count) {
         catalogMutationVersion += 1;
         editorDraft = null; editorOriginal = null; editorDraftKey = "";

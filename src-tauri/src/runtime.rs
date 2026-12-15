@@ -1509,8 +1509,12 @@ impl AppRuntime {
     pub(crate) async fn discover_model_catalog(
         &self,
     ) -> Result<DiscoveryResult, catalog_discovery::DiscoveryError> {
+        let read_only = lock_mutex(&self.catalog).problem.is_some();
         let mut result = self.fetch_discovery_catalog().await?;
         let _write_guard = self.catalog_write_lock.lock().await;
+        if read_only || lock_mutex(&self.catalog).problem.is_some() {
+            return Ok(result);
+        }
         let existing = lock_mutex(&self.catalog)
             .models
             .iter()

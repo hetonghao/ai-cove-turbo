@@ -25,29 +25,7 @@ pub(super) fn status_from_file(
     let bytes = fs::read(fixed_path).map_err(CatalogError::Read)?;
     let document: Value = serde_json::from_slice(&bytes).map_err(CatalogError::Json)?;
     let metadata = read_metadata(fixed_path);
-    let root_slugs = root_slugs(&metadata);
-    let models = parse_models(&bytes)?
-        .into_iter()
-        .map(|mut model| {
-            model.root_presence = root_slugs
-                .as_ref()
-                .is_some_and(|slugs| slugs.contains(&model.slug));
-            model.root_missing = root_slugs.as_ref().is_some_and(|slugs| {
-                !slugs.contains(&model.slug)
-                    && metadata
-                        .root_removed_slugs
-                        .iter()
-                        .any(|slug| slug == &model.slug)
-            });
-            if let Some(sources) = metadata.field_sources.get(&model.slug) {
-                model.field_sources.clone_from(sources);
-            }
-            if let Some(conflicts) = metadata.conflicts.get(&model.slug) {
-                model.conflicts.clone_from(conflicts);
-            }
-            model
-        })
-        .collect();
+    let models = models_with_metadata(&bytes, &metadata)?;
     let baseline = if record.baseline_document.is_null() {
         models_document(&record.baseline_models)
     } else {
@@ -81,6 +59,35 @@ pub(super) fn status_from_file(
         problem: None,
         metadata,
     })
+}
+
+pub(super) fn models_with_metadata(
+    bytes: &[u8],
+    metadata: &CatalogMetadata,
+) -> Result<Vec<CatalogModel>, CatalogError> {
+    let root_slugs = root_slugs(metadata);
+    Ok(parse_models(bytes)?
+        .into_iter()
+        .map(|mut model| {
+            model.root_presence = root_slugs
+                .as_ref()
+                .is_some_and(|slugs| slugs.contains(&model.slug));
+            model.root_missing = root_slugs.as_ref().is_some_and(|slugs| {
+                !slugs.contains(&model.slug)
+                    && metadata
+                        .root_removed_slugs
+                        .iter()
+                        .any(|slug| slug == &model.slug)
+            });
+            if let Some(sources) = metadata.field_sources.get(&model.slug) {
+                model.field_sources.clone_from(sources);
+            }
+            if let Some(conflicts) = metadata.conflicts.get(&model.slug) {
+                model.conflicts.clone_from(conflicts);
+            }
+            model
+        })
+        .collect())
 }
 
 fn root_slugs(metadata: &CatalogMetadata) -> Option<HashSet<String>> {

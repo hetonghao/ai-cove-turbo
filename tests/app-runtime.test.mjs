@@ -55,13 +55,13 @@ async function runApp(source, context) {
   vm.runInNewContext(source, context);
 }
 
-async function catalogHarness({ failSave = false, failDiscovery = false, policyReason = null, freshStatus = false, capabilityOverrides = {}, models, discoveredModels = [], initialTab = "config", initialConfigView = "settings", differenceCounts = {}, codexContextLimits = {}, rootAvailable = false, rootFieldDigests = {}, deferCapabilityListen = false, failCapabilityListen = false, catalogProblem } = {}) {
+async function catalogHarness({ failSave = false, failDiscovery = false, policyReason = null, freshStatus = false, capabilityOverrides = {}, models, discoveredModels = [], initialTab = "config", initialConfigView = "settings", differenceCounts = {}, codexContextLimits = {}, rootAvailable = false, rootFieldDigests = {}, deferCapabilityListen = false, failCapabilityListen = false, catalogProblem, catalogState } = {}) {
   const source = await readFile(new URL("../src/app.js", import.meta.url), "utf8");
   const catalog = {
     path: "/home/test/.codex/model-catalogs/ai_cove_turbo.json",
     differenceCounts,
     codexContextLimits,
-    state: catalogProblem ? "error" : "owned",
+    state: catalogState ?? (catalogProblem ? "error" : "owned"),
     sourcePath: "/home/test/models.json",
     models: [
       ...(models || [
@@ -235,7 +235,7 @@ async function catalogHarness({ failSave = false, failDiscovery = false, policyR
     return target;
   });
   restartControl.closest = (selector) => selector === "[data-config-view]" ? documentBody : selector === "[data-action]" ? restartControl : null;
-  actions.push(restartControl);
+  actions.push(...menuActions, restartControl);
   actions.push(repairControl);
   actions.push(importAllAction);
   const selectors = new Map([
@@ -329,6 +329,7 @@ async function catalogHarness({ failSave = false, failDiscovery = false, policyR
       return [];
     },
   };
+  let differences;
   let skillsActive = false;
   const window = {
     __TAURI__: { core: { invoke }, event: { async listen(name, handler) {
@@ -338,6 +339,7 @@ async function catalogHarness({ failSave = false, failDiscovery = false, policyR
       if (deferCapabilityListen) return new Promise((resolve) => { resolveCapabilityListen = () => resolve(unlisten); });
       return unlisten;
     } } },
+    TurboCatalogDifferences: { bind(options) { differences = options; } },
     TurboSkills: { activate(active) { skillsActive = active; } },
     location: { href: `tauri://localhost/?tab=${initialTab}&view=${initialConfigView}` },
     history: { replaceState(_state, _title, url) { window.location.href = String(url); } },
@@ -351,6 +353,8 @@ async function catalogHarness({ failSave = false, failDiscovery = false, policyR
   const row = (slug) => element({ modelSlug: slug });
   return {
     calls,
+    differences,
+    editorOpen() { return editorRoot.open; },
     async setCapabilities(capabilities) {
       status.transportCapabilities = capabilities;
       await tick?.();
@@ -386,7 +390,7 @@ async function catalogHarness({ failSave = false, failDiscovery = false, policyR
     catalogRenders() { return catalogRenders; },
     catalogMarkup() { return catalogMarkup; },
     async click(action) {
-      listeners.get("click")?.({ target: [...actions, ...menuActions].find((target) => target.dataset.action === action) });
+      listeners.get("click")?.({ target: actions.find((target) => target.dataset.action === action) });
       await new Promise((resolve) => setImmediate(resolve));
     },
     async deleteModel(slug) {
@@ -493,6 +497,9 @@ async function catalogHarness({ failSave = false, failDiscovery = false, policyR
     },
     setCatalogModels(models) {
       status.catalog = { ...status.catalog, models };
+    },
+    setCatalogConflict() {
+      status.catalog = { ...status.catalog, state: "conflict", problem: { canRepair: false, message: "目录冲突" } };
     },
     setScrollTop(value) { list.scrollTop = value; },
     scrollTop() { return list.scrollTop; },
@@ -727,6 +734,27 @@ test("模型候选区将根目录来源和读取生命周期收进信息提示",
   assert.match(tooltip, /根目录状态：不可用：root_catalog_unavailable/);
   assert.doesNotMatch(tooltip, /根目录摘要/);
   assert.doesNotMatch(tooltip, /abc123456789/);
+});
+
+test("差异清单能找回已关闭的编辑草稿，处理后仍提示未保存的列表", async () => {
+  const harness = await catalogHarness({ initialConfigView: "catalog" });
+  const { getDraft } = harness.differences;
+  assert.equal(getDraft(), null);
+  harness.toggleVisibility("alpha");
+  harness.editModel();
+  harness.inputEditor("displayName", "保留我的草稿");
+  harness.closeEditor();
+  const draft = getDraft();
+  assert.match(draft.message, /alpha.*保存.*撤销修改/);
+  draft.resume();
+  assert.equal(harness.editorOpen(), true);
+  assert.equal(harness.editorField("displayName").value, "保留我的草稿");
+  harness.clickEditorUndo();
+  harness.closeEditor();
+  assert.match(getDraft().message, /列表.*保存.*撤销/);
+  await harness.click("undo-model-settings");
+  assert.equal(getDraft(), null);
+  assert.ok(!harness.calls.some(({ command }) => /save_model_settings|update_model_catalog/.test(command)));
 });
 
 test("模型弹窗保存独立于列表草稿并保留原上下文", async () => {
@@ -989,6 +1017,39 @@ test("完整能力快照移除模型后不再保留旧 WS 标签", async () => {
   assert.match(harness.list.innerHTML, /能力尚未确认，暂用 HTTP/);
 });
 
+test("发现弹窗打开后目录发生冲突，已勾选的模型也不能导入", async () => {
+  const harness = await catalogHarness({ initialConfigView: "catalog", discoveredModels: [{ slug: "gamma" }] });
+  await harness.click("discover-models");
+  harness.selectDiscovered("gamma");
+  assert.equal(harness.disabled("import-all-models"), false);
+  harness.setCatalogConflict();
+  await harness.tick();
+  assert.match(harness.discoverySummary().textContent, /只读/);
+  assert.equal(harness.disabled("import-all-models"), true);
+  assert.doesNotMatch(harness.discoveryList().innerHTML, /data-model-choice|data-model-import|b-model-discovery__check/);
+});
+
+test("目录冲突时可搜索上游模型，禁止单个和批量导入", async () => {
+  const harness = await catalogHarness({
+    initialConfigView: "catalog", catalogState: "conflict",
+    catalogProblem: { canRepair: false, message: "目录冲突" },
+    discoveredModels: [{ slug: "alpha" }, { slug: "gamma" }],
+  });
+  assert.equal(harness.disabled("discover-models"), false);
+  assert.equal(harness.disabled("create-model"), true);
+  await harness.click("discover-models");
+  assert.match(harness.discoverySummary().textContent, /只读/);
+  assert.match(harness.discoveryList().innerHTML, /已在目录/);
+  await harness.inputDiscoveryFilter("gam");
+  assert.match(harness.discoveryList().innerHTML, /gamma/);
+  assert.doesNotMatch(harness.discoveryList().innerHTML, /alpha|data-model-choice|data-model-import/);
+  await harness.importDiscovered("gamma");
+  harness.selectDiscovered("gamma");
+  await harness.click("import-all-models");
+  assert.equal(harness.disabled("import-all-models"), true);
+  assert.ok(!harness.calls.some(({ command }) => command === "save_model_settings"));
+});
+
 test("上游发现失败不应把模型目录标记为保存错误", async () => {
   const harness = await catalogHarness({ failDiscovery: true, initialConfigView: "catalog" });
   await harness.click("discover-models");
@@ -1005,6 +1066,7 @@ test("空目录的修复按钮恢复候选，并提示重启 Codex", async () =>
     models: [],
     discoveredModels: [{ slug: "restored-model", displayName: "Restored model", visibility: "list", priority: 1 }],
   });
+  assert.equal(harness.disabled("discover-models"), true);
   assert.equal(harness.visible("repair-model-catalog"), true);
   assert.equal(harness.disabled("repair-model-catalog"), false);
 

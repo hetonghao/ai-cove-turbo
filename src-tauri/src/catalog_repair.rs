@@ -16,13 +16,13 @@ use super::{
 pub(crate) fn failed_status(mut status: CatalogStatus, error: &CatalogError) -> CatalogStatus {
     let path = Path::new(&status.path);
     if status.models.is_empty() {
+        status.metadata = catalog_storage::read_metadata(path);
         if let Some(models) = read_usable_catalog(path)
             .or_else(|| read_usable_catalog(&last_good_path(path)))
-            .and_then(|bytes| parse_models(&bytes).ok())
+            .and_then(|bytes| catalog_storage::models_with_metadata(&bytes, &status.metadata).ok())
         {
             status.models = models;
         }
-        status.metadata = catalog_storage::read_metadata(path);
     }
     status.state = if matches!(error, CatalogError::OwnershipConflict) {
         "conflict".to_owned()

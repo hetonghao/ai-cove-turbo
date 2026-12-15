@@ -47,7 +47,7 @@
     box.append(full);
     return box;
   }
-  function bind({ dialog, invoke, getModels, hasDraft, onSaved }) {
+  function bind({ dialog, invoke, getModels, getDraft, onSaved }) {
     if (!dialog) return;
     const part = (name) => dialog.querySelector("[data-review-" + name + "]");
     const list = part("list"),
@@ -57,11 +57,13 @@
       showKept = part("show-kept"),
       selection = part("selection"),
       notice = part("notice"),
+      resume = part("draft"),
       save = part("save"),
       close = part("close"),
       reload = part("reload");
     let generation = 0,
       snapshot,
+      draft,
       saving = false,
       opener,
       order = [],
@@ -76,8 +78,8 @@
       errorDetails.querySelector("pre").textContent = detail;
     }
     function footer() {
-      selection.textContent = picks.size ? "已选择 " + picks.size + " 项" : "未选择项目";
-      save.disabled = saving || hasDraft() || !picks.size;
+      selection.textContent = draft ? "只读预览" : picks.size ? "已选择 " + picks.size + " 项" : "未选择项目";
+      save.disabled = saving || Boolean(draft) || !picks.size;
     }
     function fieldRow(slug, d) {
       const item = node("fieldset", null, "b-diff-field");
@@ -92,7 +94,7 @@
       let local = valueText(capped ?? d.local, d.field),
         codex = valueText(d.codex, d.field);
       if (capped && capped.context_window === capped.max_context_window) local = "设为上限 " + local;
-      if (capped && !d.kept && !hasDraft() && !picks.has(d)) {
+      if (capped && !d.kept && !draft && !picks.has(d)) {
         picks.set(d, { slug, field: d.field, choice: "local", suggested: true });
         footer();
       }
@@ -111,7 +113,7 @@
         input.name = name;
         input.value = side;
         input.checked = picks.get(d)?.choice === side;
-        input.disabled = hasDraft() || (side === "codex" && !snapshot.rootAvailable);
+        input.disabled = Boolean(draft) || (side === "codex" && !snapshot.rootAvailable);
         label.append(input, document.createTextNode(side === "local" ? "保留本地" : "采用 Codex 默认"));
         const value = previewValue(side === "local" ? local : codex, at);
         value.id = name + "-" + side;
@@ -185,6 +187,10 @@
     async function load(wanted) {
       const id = ++generation;
       snapshot = null;
+      draft = getDraft();
+      resume.hidden = !draft;
+      resume.textContent = draft?.action || "";
+      save.hidden = Boolean(draft);
       picks.clear();
       footer();
       filter.replaceChildren();
@@ -205,8 +211,8 @@
         keptControl.hidden = !Object.values(next.models).some((fields) => fields.some((d) => d.field && d.kept));
         const sorted = new Set([...getModels().map((m) => m.slug), ...Object.keys(next.models)]);
         order = [...sorted].filter((s) => Object.hasOwn(next.models, s));
-        if (hasDraft())
-          notice.textContent = "模型候选有未保存的修改。请先关闭清单，保存或撤销列表或编辑器中的修改。";
+        if (draft)
+          notice.textContent = draft.message;
         else if (!next.rootAvailable)
           notice.textContent = "Codex 内置目录暂时不可用。这里展示上次读取的值，目前只能保留本地。";
         updateFilter(wanted);
@@ -231,6 +237,11 @@
     filter.addEventListener("change", renderGroups);
     showKept.addEventListener("change", () => updateFilter());
     close.addEventListener("click", () => dialog.close());
+    resume.addEventListener("click", () => {
+      opener = null;
+      dialog.close();
+      draft.resume();
+    });
     reload.addEventListener("click", () => load(filter.value));
     dialog.addEventListener("cancel", (e) => {
       if (saving) e.preventDefault();
@@ -240,10 +251,10 @@
       snapshot = null;
       picks.clear();
       list.replaceChildren();
-      (opener?.isConnected ? opener : document.querySelector(".b-catalog-review-open"))?.focus();
+      if (opener) (opener.isConnected ? opener : document.querySelector(".b-catalog-review-open"))?.focus();
     });
     save.addEventListener("click", async () => {
-      if (save.disabled || !snapshot) return;
+      if (save.disabled || !snapshot || getDraft()) return;
       const decisions = [...picks.values()].map(({ slug, field, choice }) => ({ slug, field, choice }));
       saving = true;
       close.disabled = true;

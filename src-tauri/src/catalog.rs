@@ -2791,6 +2791,31 @@ mod tests {
     }
 
     #[test]
+    fn conflict_fallback_uses_the_same_removal_history_as_the_owned_catalog()
+    -> Result<(), Box<dyn Error>> {
+        let root = tempdir()?;
+        let source = root.path().join("source.json");
+        let (config, _) = fixture(root.path(), Some(&source));
+        let recovery = root.path().join("recovery.json");
+        ensure_catalog(root.path(), &config, &recovery)?;
+        let mut metadata = read_metadata(root.path());
+        metadata.root_available = true;
+        metadata.root_source_type = Some("bundled_cli".to_owned());
+        metadata.root_seen_slugs = vec!["alpha".to_owned()];
+        metadata.root_removed_slugs = vec!["beta".to_owned()];
+        save_metadata(root.path(), &metadata)?;
+        let owned = read_catalog(root.path(), &config, &recovery, false, false, false)?;
+
+        write_catalog_pointer(&config, None)?;
+        let error = ensure_catalog(root.path(), &config, &recovery).unwrap_err();
+        let fallback = failed_status(starting_status(root.path()), &error);
+        assert_eq!(fallback.state, "conflict");
+        assert_eq!(read_catalog_pointer(&config)?, None);
+        assert_eq!(fallback.models, owned.models);
+        Ok(())
+    }
+
+    #[test]
     fn external_pointer_edit_is_conflict_and_recovery_reclaims_it() -> Result<(), Box<dyn Error>> {
         let root = tempdir()?;
         let source = root.path().join("source.json");
