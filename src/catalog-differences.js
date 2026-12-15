@@ -14,11 +14,14 @@
     if (cls) el.className = cls;
     return el;
   };
+  function efforts(levels) {
+    return levels.map((level) => typeof level === "string" ? level : level?.effort).filter(Boolean);
+  }
   function valueText(value, field) {
     if (value === undefined) return "未声明";
     if (value === null) return "空值（null）";
     if (field === "supported_reasoning_levels" && Array.isArray(value))
-      return value.map((level) => typeof level === "string" ? level : level?.effort).filter(Boolean).join("、") || "无";
+      return efforts(value).join("、") || "无";
     if (field === "visibility" && typeof value === "string")
       return { list: "显示", hide: "隐藏", none: "隐藏" }[value] || value;
     if (field === "context_window" && typeof value === "object") {
@@ -40,8 +43,10 @@
     const box = node("div", null, "b-diff-value");
     box.append(node("span", excerpt));
     const full = node("details");
-    full.append(node("summary", "查看完整值"));
+    const toggle = node("summary", "查看完整值");
+    full.append(toggle);
     full.addEventListener("toggle", () => {
+      toggle.textContent = full.open ? "收起完整值" : "查看完整值";
       if (full.open && !full.querySelector("pre")) full.append(node("pre", text));
     });
     box.append(full);
@@ -51,6 +56,7 @@
     if (!dialog) return;
     const part = (name) => dialog.querySelector("[data-review-" + name + "]");
     const list = part("list"),
+      filters = part("filters"),
       filter = part("filter"),
       summary = part("summary"),
       keptControl = part("kept-control"),
@@ -59,6 +65,7 @@
       notice = part("notice"),
       resume = part("draft"),
       save = part("save"),
+      actions = save.closest("footer"),
       close = part("close"),
       reload = part("reload");
     let generation = 0,
@@ -78,7 +85,8 @@
       errorDetails.querySelector("pre").textContent = detail;
     }
     function footer() {
-      selection.textContent = draft ? "只读预览" : picks.size ? "已选择 " + picks.size + " 项" : "未选择项目";
+      selection.textContent = draft ? "只读预览" : picks.size ? "已选择 " + picks.size + " 项" : "逐项选择，未选的可稍后处理";
+      save.textContent = saving ? "正在保存…" : "保存选择";
       save.disabled = saving || Boolean(draft) || !picks.size;
     }
     function fieldRow(slug, d) {
@@ -116,6 +124,14 @@
         input.disabled = Boolean(draft) || (side === "codex" && !snapshot.rootAvailable);
         label.append(input, document.createTextNode(side === "local" ? "保留本地" : "采用 Codex 默认"));
         const value = previewValue(side === "local" ? local : codex, at);
+        if (d.field === "supported_reasoning_levels" && Array.isArray(d.local) && Array.isArray(d.codex)) {
+          const levels = efforts(d[side]);
+          const other = efforts(side === "local" ? d.codex : d.local);
+          if (levels.length) {
+            value.classList.add("b-diff-efforts");
+            value.replaceChildren(...levels.map((level) => node(other.includes(level) ? "span" : "mark", level)));
+          }
+        }
         value.id = name + "-" + side;
         input.setAttribute("aria-describedby", value.id);
         cell.append(label, value);
@@ -151,6 +167,8 @@
       filter.replaceChildren(opt("", "全部差异模型"), ...slugs.map((slug) => opt(slug, slug)));
       filter.value = slugs.includes(wanted) ? wanted : "";
       filter.disabled = !slugs.length;
+      filter.closest("label").hidden = slugs.length < 2;
+      filters.hidden = slugs.length < 2 && keptControl.hidden;
       renderGroups();
     }
     function renderGroups() {
@@ -162,6 +180,7 @@
         .filter(({ fields }) => fields.length);
       const shown = groups.flatMap(({ fields }) => fields);
       const kept = shown.filter((d) => d.kept).length;
+      actions.hidden = !draft && !picks.size && !shown.length;
       summary.textContent = groups.length + " 个模型 · " + (shown.length - kept) + " 项待处理" + (kept ? " · " + kept + " 项已保留" : "");
       list.replaceChildren();
       list.scrollTop = 0;
@@ -172,7 +191,7 @@
       for (const [i, { slug, fields }] of groups.entries()) {
         const group = node("details", null, "b-diff-model"), title = node("summary");
         fields.sort((a, b) => (fieldOrder.get(a.field) ?? Infinity) - (fieldOrder.get(b.field) ?? Infinity));
-        title.append(node("strong", slug), node("span", fields.length + " 项"));
+        title.append(node("strong", slug), node("span", fields.length + " 项差异"));
         group.append(title);
         const populate = () => {
           if (!group.isConnected || !group.open || group.children.length !== 1) return;
@@ -188,6 +207,8 @@
       const id = ++generation;
       snapshot = null;
       draft = getDraft();
+      filters.hidden = false;
+      actions.hidden = !draft;
       resume.hidden = !draft;
       resume.textContent = draft?.action || "";
       save.hidden = Boolean(draft);
@@ -195,6 +216,7 @@
       footer();
       filter.replaceChildren();
       filter.disabled = true;
+      filter.closest("label").hidden = true;
       keptControl.hidden = true;
       showKept.checked = false;
       reload.hidden = true;
@@ -219,6 +241,9 @@
       } catch (error) {
         if (id !== generation || !dialog.open) return;
         summary.textContent = "未能读取差异";
+        actions.hidden = false;
+        save.hidden = true;
+        selection.textContent = "";
         report(
           error,
           invoke ? "无法读取本地目录，请检查 Codex 后重新读取。" : "请在 Turbo 桌面客户端查看本地模型目录。",

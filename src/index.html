@@ -390,13 +390,32 @@
                   <aside class="c-route-reset-popover c-model-delete-popover turbo-tilt-bubble" data-model-delete-popover data-tilt-glare="true" role="dialog" aria-labelledby="model-delete-title" hidden><strong id="model-delete-title" data-model-delete-title>确认删除模型？</strong><p data-model-delete-message>删除后可从上游重新导入。</p><div class="c-route-reset-popover__actions"><button class="turbo-bubble-action turbo-bubble-action--secondary" type="button" data-action="cancel-model-delete">取消</button><button class="turbo-bubble-action turbo-bubble-action--danger" type="button" data-action="confirm-model-delete">确认删除</button></div></aside>
                 </section>
 
-                <dialog id="catalog-differences-dialog" class="b-model-dialog b-differences" aria-labelledby="catalog-differences-title" aria-describedby="catalog-differences-help">
-                  <div class="b-differences__layout">
-                    <header><div><h2 id="catalog-differences-title">模型差异清单</h2><p id="catalog-differences-help">默认只显示待处理项。表单外的设置跟随 Codex；官方未声明的保留本地值。</p></div><button type="button" data-review-close autofocus aria-label="关闭差异清单">关闭</button></header>
-                    <div class="b-differences__filters"><label>模型 <select data-review-filter aria-label="筛选模型"></select></label><label data-review-kept-control hidden><input type="checkbox" data-review-show-kept> 显示已保留</label><span data-review-summary role="status"></span></div>
+                <dialog id="catalog-differences-dialog" class="b-model-dialog b-catalog-dialog b-differences" aria-labelledby="catalog-differences-title" aria-describedby="catalog-differences-help">
+                  <div class="b-model-dialog__surface b-differences__layout">
+                    <header>
+                      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8h17l-4-4m5 12H4l4 4"/></svg>
+                      <div>
+                        <h2 id="catalog-differences-title">模型差异清单</h2>
+                        <p id="catalog-differences-help">只保存已选项。清单外的设置跟随 Codex，未声明的保留本地值。</p>
+                      </div>
+                      <button type="button" class="b-model-dialog__close" data-review-close autofocus aria-label="关闭差异清单"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button>
+                    </header>
+                    <div class="b-differences__filters" data-review-filters>
+                      <label>模型<select data-review-filter aria-label="筛选模型"></select></label>
+                      <label data-review-kept-control hidden><input type="checkbox" data-review-show-kept>显示已保留</label>
+                      <span data-review-summary role="status"></span>
+                    </div>
+                    <div class="b-differences__feedback">
+                      <div data-review-notice role="alert"></div>
+                      <details data-review-error hidden><summary>技术详情</summary><pre></pre></details>
+                    </div>
                     <div class="b-differences__list" data-review-list></div>
-                    <div class="b-differences__feedback"><div class="b-differences__notice" role="alert" data-review-notice></div><details data-review-error hidden><summary>技术详情</summary><pre></pre></details></div>
-                    <footer><div><span data-review-selection role="status">未选择项目</span></div><button type="button" data-review-reload hidden>重新读取</button><button type="button" class="b-differences__save" data-review-draft hidden></button><button type="button" class="b-differences__save" data-review-save disabled>保存选择</button></footer>
+                    <footer>
+                      <span data-review-selection role="status"></span>
+                      <button type="button" data-review-reload hidden>重新读取</button>
+                      <button type="button" class="b-catalog-dialog__primary" data-review-draft hidden></button>
+                      <button type="button" class="b-catalog-dialog__primary" data-review-save disabled>保存选择</button>
+                    </footer>
                   </div>
                 </dialog>
                 <dialog class="b-model-dialog b-catalog-dialog" data-model-discovery aria-labelledby="b-model-discovery-title">
