@@ -4,6 +4,8 @@ use image::{
     codecs::png::{CompressionType, FilterType, PngEncoder},
 };
 use serde_json::json;
+const EXIF: &[u8] = b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+
 fn fixture() -> Result<Bytes, Box<dyn std::error::Error>> {
     let mut png = Vec::new();
     let pixels: Vec<u8> = (0..256u32 * 128)
@@ -129,11 +131,168 @@ async fn client_images_reuse_results_across_turns_and_roll_back_as_one_request()
     Ok(())
 }
 #[tokio::test]
+async fn long_jpeg_is_resized_instead_of_cancelling_the_attachment_batch()
+-> Result<(), Box<dyn std::error::Error>> {
+    let pixels = image::RgbImage::from_pixel(32, 16_400, image::Rgb([33, 22, 11]));
+    let mut raw = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut raw).encode_image(&pixels)?;
+    let url = format!("data:image/jpeg;base64,{}", STANDARD.encode(raw));
+    let request =
+        json!({"input":[{"role":"user","content":[{"type":"input_image","image_url":url}]}]});
+    let processor = Arc::new(Processor::default());
+    processor.configure(Settings {
+        mode: Mode::Lossy,
+        ..Settings::default()
+    });
+    let (_, report) = processor
+        .prepare(
+            Bytes::from(serde_json::to_vec(&request)?),
+            "a".into(),
+            false,
+        )
+        .await;
+    assert_eq!(
+        report.ok_or("missing report")?.marker().as_deref(),
+        Some("v1/changed/1")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn lossy_jpeg_respects_source_chroma_sampling_and_original_detail()
+-> Result<(), Box<dyn std::error::Error>> {
+    use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
+    use zune_jpeg::{JpegDecoder, SampleRatios, zune_core::bytestream::ZCursor};
+
+    let processor = Arc::new(Processor::default());
+    processor.configure(Settings {
+        mode: Mode::Lossy,
+        quality: 75,
+        ..Settings::default()
+    });
+    let pixels = image::RgbImage::from_fn(321, 183, |x, y| {
+        image::Rgb([(x * y).to_le_bytes()[0], (x * 17 + y).to_le_bytes()[0], 89])
+    });
+    for (sampling, expected, color) in [
+        (SamplingFactor::R_4_4_4, SampleRatios::None, ColorType::Rgb),
+        (SamplingFactor::R_4_2_0, SampleRatios::HV, ColorType::Rgb),
+        (SamplingFactor::R_4_2_2, SampleRatios::H, ColorType::Rgb),
+        (SamplingFactor::R_4_4_0, SampleRatios::V, ColorType::Rgb),
+        (SamplingFactor::R_4_4_4, SampleRatios::None, ColorType::Luma),
+    ] {
+        let mut raw = Vec::new();
+        let mut encoder = Encoder::new(&mut raw, 98);
+        encoder.set_sampling_factor(sampling);
+        if color == ColorType::Luma {
+            encoder.encode(&image::imageops::grayscale(&pixels), 321, 183, color)?;
+        } else {
+            encoder.encode(&pixels, 321, 183, color)?;
+        }
+        let url = format!("data:image/jpeg;base64,{}", STANDARD.encode(&raw));
+        let request = json!({"input":[{"role":"user","content":[{"type":"input_image","image_url":url,"detail":"original"}]}]});
+        let (sent, report) = processor
+            .prepare(
+                Bytes::from(serde_json::to_vec(&request)?),
+                "a".into(),
+                false,
+            )
+            .await;
+        assert_eq!(report.ok_or("missing report")?.changed, 1);
+        let sent: Value = serde_json::from_slice(&sent)?;
+        let part = &sent["input"][0]["content"][0];
+        assert_eq!(part["detail"], "original");
+        let data = part["image_url"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("data:image/jpeg;base64,"))
+            .ok_or("missing JPEG")?;
+        let jpeg = STANDARD.decode(data)?;
+        assert!(jpeg.len() < raw.len());
+        let mut decoder = JpegDecoder::new(ZCursor::new(&jpeg));
+        decoder.decode_headers()?;
+        let header = decoder.info().ok_or("missing header")?;
+        assert_eq!(header.sample_ratio, expected);
+        assert_eq!(
+            header.components,
+            if color == ColorType::Luma { 1 } else { 3 }
+        );
+        assert_eq!(
+            image::load_from_memory(&jpeg)?.to_rgb8().dimensions(),
+            pixels.dimensions()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lossy_jpeg_keeps_metadata_and_reuses_the_first_encoding_in_history()
+-> Result<(), Box<dyn std::error::Error>> {
+    use image::{ImageDecoder as _, ImageReader, codecs::jpeg::JpegEncoder};
+    let pixels = image::RgbImage::from_fn(256, 128, |x, y| {
+        image::Rgb([(x * y).to_le_bytes()[0], (x * 17 + y).to_le_bytes()[0], 89])
+    });
+    let mut raw = Vec::new();
+    let mut encoder = JpegEncoder::new_with_quality(&mut raw, 98);
+    let icc = b"test RGB profile";
+    encoder.set_icc_profile(icc.to_vec())?;
+    encoder.set_exif_metadata(EXIF.to_vec())?;
+    encoder.encode_image(&pixels)?;
+    let url = format!("data:image/jpeg;base64,{}", STANDARD.encode(&raw));
+    let item = json!({"type":"function_call_output", "output":[{"type":"input_image", "image_url":url, "detail":"high"}]});
+    let body = Bytes::from(serde_json::to_vec(&json!({"input":[item]}))?);
+    let processor = Arc::new(Processor::default());
+    let (unchanged, _) = processor.prepare(body.clone(), "a".into(), true).await;
+    assert_eq!(unchanged, body);
+    let settings = Settings {
+        mode: Mode::Lossy,
+        quality: 70,
+        ..Settings::default()
+    };
+    processor.configure(settings);
+    let (first, report) = processor.prepare(body.clone(), "a".into(), true).await;
+    let report = report.ok_or("missing report")?;
+    assert_eq!((report.changed, report.hits), (1, 0));
+    assert_eq!(
+        report.details.first().ok_or("missing detail")?.quality,
+        Some(70)
+    );
+    assert!(report.after < report.before);
+    let first: Value = serde_json::from_slice(&first)?;
+    let history = json!({"input":[item, {"role":"user","content":"continue"}]});
+    let (next, warm) = processor
+        .prepare(Bytes::from(serde_json::to_vec(&history)?), "a".into(), true)
+        .await;
+    assert_eq!(warm.ok_or("missing report")?.hits, 1);
+    let next: Value = serde_json::from_slice(&next)?;
+    assert_eq!(first["input"][0], next["input"][0]);
+    processor.configure(Settings {
+        format: Format::Png,
+        max_side: 32,
+        ..settings
+    });
+    let (png, _) = processor.prepare(body, "a".into(), true).await;
+    for (sent, prefix) in [
+        (first, "data:image/jpeg;base64,"),
+        (serde_json::from_slice(&png)?, "data:image/png;base64,"),
+    ] {
+        let data = sent["input"][0]["output"][0]["image_url"]
+            .as_str()
+            .and_then(|s| s.strip_prefix(prefix))
+            .ok_or("unexpected output format")?;
+        let bytes = STANDARD.decode(data)?;
+        let mut decoder = ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()?
+            .into_decoder()?;
+        assert_eq!(decoder.icc_profile()?.as_deref(), Some(icc.as_slice()));
+        assert_eq!(decoder.exif_metadata()?.as_deref(), Some(EXIF));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn lossless_png_shrinks_a_screenshot_without_losing_its_color_or_orientation()
 -> Result<(), Box<dyn std::error::Error>> {
     // Display P3, sRGB transfer, RGB matrix, full range (cICP chunk including its CRC).
     const COLOR: &[u8] = b"\0\0\0\x04cICP\x0c\x0d\0\x01\x6e\x03\xe3\xef";
-    const EXIF: &[u8] = b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
     let pixels = image::RgbaImage::from_fn(128, 64, |x, y| {
         image::Rgba(if (x / 8 + y / 16) % 2 == 0 {
             [224, 81, 23, 255]

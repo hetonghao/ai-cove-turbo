@@ -50,7 +50,11 @@
     upstreamHttp: "上游 HTTP",
     unknown: "未知网络阶段",
   });
-  const IMAGE_RESULT_LABELS = { policy: "按策略保留", threshold: "低于阈值", preserve: "保留原图", notSmaller: "原图更小", lossless: "无损", lossy: "有损", resized: "已缩放" };
+  const IMAGE_RESULT_LABELS = {
+    policy: "按策略保留", threshold: "低于阈值", preserve: "保留原图", notSmaller: "原图更小",
+    metadata: "保护元数据", animated: "保留动图", protectedPng: "保留特殊 PNG", colorType: "保留原色深",
+    lossless: "无损", lossy: "有损", resized: "已缩放",
+  };
   const VISIBLE_IMAGE_DETAILS = 5;
   const REQUEST_FAILURE_LABELS = Object.freeze({
     499: "请求已取消",

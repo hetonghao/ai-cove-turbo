@@ -2182,6 +2182,18 @@ test("请求列表和详情共享整体字节数，两个压缩阶段首尾相�
   assert.doesNotMatch(html, /private-id-7/);
 });
 
+test("附图明细区分保留原因并兼容旧记录", async () => {
+  const details = ["metadata", "animated", "protectedPng", "colorType", "preserve"].map(reason => ({
+    from: "image/png", to: "image/png", before: 1000, after: 1000, reason,
+  }));
+  const { requestStream } = await liveTailHarness({ recentRequests: [{
+    id: 8, timestampMs: 2000, status: 200, path: "/v1/responses", transport: "HTTP",
+    rawBytes: 8000, bodyBytes: 8000, sentBytes: 6100,
+    imageCompression: { count: 5, changed: 0, hits: 0, before: 5000, after: 5000, details },
+  }] });
+  assert.match(requestStream.innerHTML, /保护元数据.*保留动图.*保留特殊 PNG.*保留原色深.*保留原图/s);
+});
+
 test("请求详情在监控快照到达后使用已建立的会话和连接序号", async () => {
   const connectionSnapshot = {
     currentConnections: 1,

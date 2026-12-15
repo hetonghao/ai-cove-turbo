@@ -16,6 +16,7 @@ tauri-build = { version = "2", features = [] }
 axum = "0.8"
 base64 = "0.22"
 image = { version = "0.25.9", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+jpeg-encoder = "0.7.1"
 memchr = "2"
 bytes = "1"
 flate2 = "1"
@@ -42,6 +43,7 @@ tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
 toml_edit = "0.22"
 url = "2"
 zstd = "0.13"
+zune-jpeg = "0.5.15"
 
 [target.'cfg(windows)'.dependencies]
 tauri-plugin-single-instance = "~2.4.5"

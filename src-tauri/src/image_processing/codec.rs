@@ -3,12 +3,16 @@ use image::{
     AnimationDecoder, DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Limits,
     codecs::{
         gif::GifDecoder,
-        jpeg::JpegEncoder,
         png::{CompressionType, FilterType, PngEncoder},
         webp::WebPEncoder,
     },
 };
+use jpeg_encoder::{ChromaSubsamplingMethod, ColorType, Encoder, SamplingFactor};
 use std::{io::Cursor, sync::Arc};
+use zune_jpeg::{
+    JpegDecoder, SampleRatios,
+    zune_core::{bytestream::ZCursor, options::DecoderOptions},
+};
 
 struct PngChunks<'a> {
     before_idat: &'a [u8],
@@ -82,10 +86,10 @@ pub(super) fn encode(
     let lossless = cfg.mode == Mode::Lossless;
     let protected_png = if fmt == ImageFormat::Png {
         let Some(chunks) = PngChunks::read(raw) else {
-            return Ok(Encoded::kept(mime, "preserve"));
+            return Ok(Encoded::kept(mime, "protectedPng"));
         };
         if chunks.keep_format && !lossless {
-            return Ok(Encoded::kept(mime, "preserve"));
+            return Ok(Encoded::kept(mime, "metadata"));
         }
         Some(chunks).filter(|chunks| chunks.keep_format)
     } else {
@@ -96,7 +100,7 @@ pub(super) fn encode(
             .map_err(|_| ())?
             .has_animation()
     {
-        return Ok(Encoded::kept(mime, "preserve"));
+        return Ok(Encoded::kept(mime, "animated"));
     }
     let mut limit = Limits::default();
     limit.max_alloc = Some(192 * 1024 * 1024);
@@ -109,19 +113,47 @@ pub(super) fn encode(
             | image::ColorType::Rgba8
             | image::ColorType::L8
             | image::ColorType::La8
-    ) || (protected_png.is_none()
-        && (dec.icc_profile().map_err(|_| ())?.is_some()
-            || dec.exif_metadata().map_err(|_| ())?.is_some()))
-    {
-        return Ok(Encoded::kept(mime, "preserve"));
+    ) {
+        return Ok(Encoded::kept(mime, "colorType"));
     }
+    let mut sampling = SamplingFactor::R_4_4_4;
+    let (icc, exif) = if fmt == ImageFormat::Jpeg && !lossless {
+        let options = DecoderOptions::default()
+            .set_max_width(w as usize)
+            .set_max_height(h as usize)
+            .set_strict_mode(false);
+        let mut jpeg = JpegDecoder::new_with_options(ZCursor::new(raw), options);
+        jpeg.decode_headers().map_err(|_| ())?;
+        let info = jpeg.info().ok_or(())?;
+        if info.components > 3
+            || info.multi_picture_information.is_some()
+            || !info.gain_map_info.is_empty()
+        {
+            return Ok(Encoded::kept(mime, "metadata"));
+        }
+        sampling = match info.sample_ratio {
+            SampleRatios::HV => SamplingFactor::R_4_2_0,
+            SampleRatios::H => SamplingFactor::R_4_2_2,
+            SampleRatios::V => SamplingFactor::R_4_4_0,
+            _ => SamplingFactor::R_4_4_4,
+        };
+        (jpeg.icc_profile(), info.exif_data)
+    } else {
+        if protected_png.is_none()
+            && (dec.icc_profile().map_err(|_| ())?.is_some()
+                || dec.exif_metadata().map_err(|_| ())?.is_some())
+        {
+            return Ok(Encoded::kept(mime, "metadata"));
+        }
+        (None, None)
+    };
     let mut img = if fmt == ImageFormat::Gif {
         let mut gif = GifDecoder::new(Cursor::new(raw)).map_err(|_| ())?;
         gif.set_limits(limit).map_err(|_| ())?;
         let mut frames = gif.into_frames();
         let first = frames.next().ok_or(())?.map_err(|_| ())?;
         if frames.next().is_some() {
-            return Ok(Encoded::kept(mime, "preserve"));
+            return Ok(Encoded::kept(mime, "animated"));
         }
         DynamicImage::ImageRgba8(first.into_buffer())
     } else {
@@ -160,9 +192,28 @@ pub(super) fn encode(
             }
             img = DynamicImage::ImageRgba8(rgba)
         }
-        JpegEncoder::new_with_quality(&mut out, cfg.quality)
-            .encode_image(&img.to_rgb8())
-            .map_err(|_| ())?;
+        let mut encoder = Encoder::new(&mut out, cfg.quality);
+        encoder.set_sampling_factor(sampling);
+        encoder.set_chroma_subsampling_method(ChromaSubsamplingMethod::Average);
+        // Progressive coding buffers the full coefficient planes. Stream oversized images instead.
+        if img.width().next_multiple_of(16) * img.height().next_multiple_of(16) <= 4096 * 4096 {
+            encoder.set_progressive(true);
+            encoder.set_optimized_huffman_tables(true);
+        }
+        if let Some(profile) = icc {
+            encoder.add_icc_profile(&profile).map_err(|_| ())?;
+        }
+        if let Some(metadata) = exif {
+            encoder.add_exif_metadata(&metadata).map_err(|_| ())?;
+        }
+        let width = u16::try_from(img.width()).map_err(|_| ())?;
+        let height = u16::try_from(img.height()).map_err(|_| ())?;
+        if let Some(gray) = img.as_luma8() {
+            encoder.encode(gray, width, height, ColorType::Luma)
+        } else {
+            encoder.encode(&img.into_rgb8(), width, height, ColorType::Rgb)
+        }
+        .map_err(|_| ())?;
     } else if target == "image/webp" {
         let pixels = img.to_rgba8();
         WebPEncoder::new_lossless(&mut out)
@@ -174,7 +225,15 @@ pub(super) fn encode(
             )
             .map_err(|_| ())?;
     } else {
-        PngEncoder::new_with_quality(&mut out, CompressionType::Best, FilterType::Adaptive)
+        let mut encoder =
+            PngEncoder::new_with_quality(&mut out, CompressionType::Best, FilterType::Adaptive);
+        if let Some(profile) = icc {
+            encoder.set_icc_profile(profile).map_err(|_| ())?;
+        }
+        if let Some(metadata) = exif {
+            encoder.set_exif_metadata(metadata).map_err(|_| ())?;
+        }
+        encoder
             .write_image(
                 img.as_bytes(),
                 img.width(),
@@ -188,7 +247,7 @@ pub(super) fn encode(
         // Replace only pixel data, and only when the full PNG header still agrees.
         // This keeps color and orientation chunks byte for byte.
         if original.before_idat.first_chunk::<33>() != new.before_idat.first_chunk::<33>() {
-            return Ok(Encoded::kept(mime, "preserve"));
+            return Ok(Encoded::kept(mime, "protectedPng"));
         }
         if new.idat.len() >= original.idat.len() {
             return Ok(Encoded::kept(mime, "notSmaller"));
