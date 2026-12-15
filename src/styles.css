@@ -3785,8 +3785,15 @@ body[data-active-tab="statistics"] {
   background: rgba(230, 185, 139, 0.07);
 }
 
+/* Extend the hover target through the cell padding between rows. */
+.c-request-row td:has(> .c-transport) { position: relative; }
+.c-transport > .c-transport__detail::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+
 .c-transport {
-  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -3860,6 +3867,9 @@ body[data-active-tab="statistics"] {
   column-gap: 12px;
   max-height: min(40rem, calc(100dvh - var(--turbo-detail-viewport-inset)));
   width: min(var(--turbo-request-tooltip-max-width), calc(100vw - var(--turbo-detail-viewport-inset)));
+  min-width: 0;
+  max-width: var(--transport-detail-space, 100%);
+  transform: none;
   container-type: inline-size;
   padding: 12px 16px;
   color: var(--turbo-ink);

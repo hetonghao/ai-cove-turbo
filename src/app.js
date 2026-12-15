@@ -2641,7 +2641,9 @@
     tooltip.classList?.add?.("is-visible");
     const requestId = trigger.closest?.("[data-request-id]")?.dataset.requestId;
     const request = requestId && displayedRequests.find((item) => String(item.id) === requestId);
-    activeNetworkTooltip = { trigger, tooltip, parent, request, anchor: trigger.getBoundingClientRect() };
+    const transportCell = trigger.closest?.(".c-transport")?.closest("td");
+    const anchor = (transportCell || trigger).getBoundingClientRect();
+    activeNetworkTooltip = { trigger, tooltip, parent, request, transportCell, anchor };
     positionNetworkTooltip(trigger);
   }
 
@@ -2672,8 +2674,22 @@
     const tooltip = document.getElementById?.(trigger.getAttribute?.("aria-describedby"));
     if (!tooltip) return;
     const triggerBounds = activeNetworkTooltip?.request ? activeNetworkTooltip.anchor : trigger.getBoundingClientRect();
-    const tooltipBounds = tooltip.getBoundingClientRect();
     const viewportMargin = 16;
+    if (activeNetworkTooltip?.transportCell) {
+      const cell = activeNetworkTooltip.anchor;
+      const leftSpace = cell.left - viewportMargin;
+      const rightSpace = window.innerWidth - cell.right - viewportMargin;
+      tooltip.style.setProperty("--transport-detail-space", `${Math.max(leftSpace, rightSpace)}px`);
+      const { width, height } = tooltip.getBoundingClientRect();
+      const left = leftSpace >= rightSpace ? cell.left - width : cell.right;
+      const centered = (cell.top + cell.bottom - height) / 2;
+      const top = Math.max(viewportMargin, Math.min(centered, window.innerHeight - viewportMargin - height));
+      tooltip.style.setProperty("--c-network-tooltip-left", `${left}px`);
+      tooltip.style.setProperty("--c-network-tooltip-top", `${top}px`);
+      return;
+    }
+    tooltip.style.removeProperty?.("--transport-detail-space");
+    const tooltipBounds = tooltip.getBoundingClientRect();
     const topBoundary = 70;
     const gap = tooltip.matches?.(".c-request-detail") || tooltip.id === "websocket-no-models-tooltip" ? 0 : 9;
     const width = Math.min(tooltip.offsetWidth || tooltipBounds.width, window.innerWidth - viewportMargin * 2);
@@ -4512,7 +4528,7 @@
     window.addEventListener("resize", () => {
       if (activeNetworkTooltip) {
         const { trigger } = activeNetworkTooltip;
-        if (trigger.isConnected) activeNetworkTooltip.anchor = trigger.getBoundingClientRect();
+        if (trigger.isConnected) activeNetworkTooltip.anchor = (activeNetworkTooltip.transportCell || trigger).getBoundingClientRect();
         positionNetworkTooltip(trigger);
       }
       positionConnectionHoverCard();

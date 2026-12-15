@@ -1575,7 +1575,7 @@ async function liveTailHarness(overrides = {}) {
     followLabel,
     requestStream,
     terminal,
-    positionNetworkTooltip({ eventType = "pointerover", targetType = "detail", tooltipBounds, triggerBounds, viewportWidth, viewportHeight = 720, includePortal = false }) {
+    positionNetworkTooltip({ eventType = "pointerover", targetType = "detail", tooltipBounds, triggerBounds, cellBounds, viewportWidth, viewportHeight = 720, includePortal = false }) {
       window.innerWidth = viewportWidth;
       window.innerHeight = viewportHeight;
       const properties = new Map();
@@ -1594,7 +1594,10 @@ async function liveTailHarness(overrides = {}) {
       elementsById.set(tooltipId, tooltip);
       const trigger = {
         parentElement: detailParent,
-        closest: (selector) => selector === (targetType === "row" ? ".c-request-row" : ".c-transport__detail") ? trigger : null,
+        closest(selector) {
+          if (cellBounds && selector === ".c-transport") return { closest: () => ({ getBoundingClientRect: () => cellBounds }) };
+          return selector === (targetType === "row" ? ".c-request-row" : ".c-transport__detail") ? trigger : null;
+        },
         getAttribute: (name) => name === "aria-describedby" ? tooltipId : null,
         setAttribute() {},
         removeAttribute() {},
@@ -2343,6 +2346,20 @@ test("详情较高且触发记录靠近底部时仍保持在视口内", async ()
     "--c-network-tooltip-left": "780px",
     "--c-network-tooltip-top": "16px",
   });
+});
+
+test("传输方式详情紧贴单元格较宽的一侧，整列可连续悬停", async () => {
+  const { positionNetworkTooltip } = await liveTailHarness();
+  for (const [left, expected] of [[800, 360], [100, 220]]) {
+    const placement = positionNetworkTooltip({
+      viewportWidth: 1060,
+      cellBounds: { left, right: left + 120, top: 600, bottom: 640 },
+      triggerBounds: { left: left + 12, right: left + 80, top: 610, bottom: 630 },
+      tooltipBounds: { width: 440, height: 400 },
+    });
+    assert.equal(placement["--c-network-tooltip-left"], expected + "px");
+    assert.equal(placement["--c-network-tooltip-top"], "304px");
+  }
 });
 
 test("请求详情 hover 时移出滚动容器并使用可见状态", async () => {
