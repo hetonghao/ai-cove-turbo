@@ -281,6 +281,7 @@ async fn lossy_jpeg_keeps_metadata_and_reuses_the_first_encoding_in_history()
     assert_eq!(unchanged, body);
     let settings = Settings {
         mode: Mode::Lossy,
+        format: Format::Jpeg,
         quality: 70,
         ..Settings::default()
     };
@@ -302,6 +303,22 @@ async fn lossy_jpeg_keeps_metadata_and_reuses_the_first_encoding_in_history()
     let next: Value = serde_json::from_slice(&next)?;
     assert_eq!(first["input"][0], next["input"][0]);
     processor.configure(Settings {
+        format: Format::Auto,
+        ..settings
+    });
+    let (legacy, _) = processor.prepare(body.clone(), "a".into(), false).await;
+    assert_eq!(serde_json::from_slice::<Value>(&legacy)?, first);
+    let (webp, report) = processor.prepare(body.clone(), "a".into(), true).await;
+    let report = report.ok_or("missing WebP report")?;
+    assert_eq!((report.changed, report.hits), (1, 0));
+    assert_eq!(
+        report.details.first().ok_or("missing detail")?.quality,
+        Some(88)
+    );
+    let (cached, warm) = processor.prepare(body.clone(), "a".into(), true).await;
+    assert_eq!(warm.ok_or("missing WebP cache report")?.hits, 1);
+    assert_eq!(cached, webp);
+    processor.configure(Settings {
         format: Format::Png,
         max_side: 32,
         ..settings
@@ -309,6 +326,7 @@ async fn lossy_jpeg_keeps_metadata_and_reuses_the_first_encoding_in_history()
     let (png, _) = processor.prepare(body, "a".into(), true).await;
     for (sent, prefix) in [
         (first, "data:image/jpeg;base64,"),
+        (serde_json::from_slice(&webp)?, "data:image/webp;base64,"),
         (serde_json::from_slice(&png)?, "data:image/png;base64,"),
     ] {
         let data = sent["input"][0]["output"][0]["image_url"]
@@ -322,6 +340,45 @@ async fn lossy_jpeg_keeps_metadata_and_reuses_the_first_encoding_in_history()
         assert_eq!(decoder.icc_profile()?.as_deref(), Some(icc.as_slice()));
         assert_eq!(decoder.exif_metadata()?.as_deref(), Some(EXIF));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn auto_preserves_transparency_and_only_uses_smaller_images()
+-> Result<(), Box<dyn std::error::Error>> {
+    let processor = Arc::new(Processor::default());
+    processor.configure(Settings {
+        mode: Mode::Lossy,
+        ..Settings::default()
+    });
+    let pixels = image::RgbaImage::from_pixel(64, 32, image::Rgba([55, 66, 77, 128]));
+    let mut raw = Vec::new();
+    PngEncoder::new_with_quality(
+        &mut raw,
+        CompressionType::Uncompressed,
+        FilterType::NoFilter,
+    )
+    .write_image(&pixels, 64, 32, image::ExtendedColorType::Rgba8)?;
+    let url = format!("data:image/png;base64,{}", STANDARD.encode(&raw));
+    let body = Bytes::from(
+        json!({"input":[{"role":"user","content":[{"type":"input_image","image_url":url}]}]})
+            .to_string(),
+    );
+    let (sent, report) = processor.prepare(body, "a".into(), true).await;
+    let report = report.ok_or("missing report")?;
+    assert!(report.after < report.before);
+    let sent_json: Value = serde_json::from_slice(&sent)?;
+    let png = sent_json["input"][0]["content"][0]["image_url"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("data:image/png;base64,"))
+        .ok_or("missing PNG")?;
+    assert_eq!(
+        image::load_from_memory(&STANDARD.decode(png)?)?.into_rgba8(),
+        pixels
+    );
+    let (again, report) = processor.prepare(sent.clone(), "a".into(), true).await;
+    assert_eq!(report.ok_or("missing report")?.changed, 0);
+    assert_eq!(again, sent);
     Ok(())
 }
 

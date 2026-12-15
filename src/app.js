@@ -4203,7 +4203,7 @@
     const submit = form.querySelector("[type='submit']");
     const qualityValue = form.querySelector("[data-image-quality-value]");
     const formatHints = {
-      auto: "透明图片用 PNG，其他图片用 JPEG。",
+      auto: "优先用 WebP，透明图用 PNG。",
       jpeg: "透明区域会填充为白色。",
       png: "保留透明区域，按最长边限制缩放。",
     };
@@ -4222,6 +4222,9 @@
         ? "达到此大小或超过最长边时尝试压缩。"
         : "达到此大小才尝试压缩，填 0 表示不限。";
       form.querySelector("#image-format-hint").textContent = formatHints[fields.format.value];
+      form.querySelector("#image-quality-hint").textContent = fields.format.value === "auto"
+        ? "WebP 质量为 88。仅回退到 JPEG 时使用此值。"
+        : "数值越高，图片越清晰，文件通常越大。";
       fields.maxSide.disabled = !lossy;
       fields.quality.disabled = !lossy || fields.format.value === "png";
       form.querySelector("[data-image-quality]").hidden = fields.quality.disabled;

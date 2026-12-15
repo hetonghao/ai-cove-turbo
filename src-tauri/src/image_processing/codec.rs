@@ -1,4 +1,4 @@
-use super::{Encoded, Format, Mode, Settings};
+use super::{AUTO_WEBP_QUALITY, Encoded, Format, Mode, Settings};
 use image::{
     AnimationDecoder, DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Limits,
     codecs::{
@@ -213,6 +213,32 @@ pub(super) fn encode(
         "image/jpeg"
     };
     if target == "image/jpeg" {
+        if webp
+            && cfg.format == Format::Auto
+            && img.as_luma8().is_none()
+            && img.width().max(img.height()) <= 16_383
+        {
+            let mut config = webpx::EncoderConfig::new().quality(f32::from(AUTO_WEBP_QUALITY));
+            if let Some(profile) = &icc {
+                config = config.icc_profile(profile.as_slice());
+            }
+            if let Some(metadata) = &exif {
+                config = config.exif(metadata.as_slice());
+            }
+            // Only opaque images reach this branch. Keep JPEG as the fallback on failure or growth.
+            let rgb = img.into_rgb8();
+            if let Ok(bytes) =
+                config.encode_rgb(&rgb, rgb.width(), rgb.height(), webpx::Unstoppable)
+                && bytes.len() < raw.len()
+            {
+                return Ok(Encoded {
+                    mime: "image/webp",
+                    bytes: Some(Arc::from(bytes)),
+                    reason: if resized { "resized" } else { "lossy" },
+                });
+            }
+            img = DynamicImage::ImageRgb8(rgb);
+        }
         if img.color().has_alpha() {
             let mut rgba = img.into_rgba8();
             for p in rgba.pixels_mut() {
