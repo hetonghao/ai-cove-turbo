@@ -130,26 +130,61 @@ async fn client_images_reuse_results_across_turns_and_roll_back_as_one_request()
     assert_eq!(processor.usage(), (0, 0));
     Ok(())
 }
+
+fn jpeg_request(raw: &[u8]) -> Bytes {
+    let url = format!("data:image/jpeg;base64,{}", STANDARD.encode(raw));
+    Bytes::from(json!({"input":[{"role":"user","content":[{"type":"input_image","image_url":url,"detail":"original"}]}]}).to_string())
+}
+
+fn jpeg_pixels(width: u32, height: u32) -> image::RgbImage {
+    image::RgbImage::from_fn(width, height, |x, y| {
+        image::Rgb([(x * y).to_le_bytes()[0], (x * 17 + y).to_le_bytes()[0], 89])
+    })
+}
+
+#[tokio::test]
+async fn jpeg_with_unpreservable_metadata_keeps_the_original()
+-> Result<(), Box<dyn std::error::Error>> {
+    let processor = Arc::new(Processor::default());
+    processor.configure(Settings {
+        mode: Mode::Lossy,
+        ..Settings::default()
+    });
+    for (segment, payload) in [
+        (2, b"ICC_PROFILE\0\x01\x02partial".as_slice()),
+        (
+            1,
+            b"http://ns.adobe.com/xap/1.0/\0<rdf:Description tiff:Orientation='6'/>".as_slice(),
+        ),
+    ] {
+        let mut raw = Vec::new();
+        let mut encoder = jpeg_encoder::Encoder::new(&mut raw, 98);
+        encoder.add_app_segment(segment, payload.to_vec())?;
+        encoder.encode(&jpeg_pixels(128, 64), 128, 64, jpeg_encoder::ColorType::Rgb)?;
+        let body = jpeg_request(&raw);
+        let (sent, report) = processor.prepare(body.clone(), "a".into(), false).await;
+        assert_eq!(
+            report.ok_or("missing report")?.marker().as_deref(),
+            Some("v1/kept")
+        );
+        assert!(sent == body);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn long_jpeg_is_resized_instead_of_cancelling_the_attachment_batch()
 -> Result<(), Box<dyn std::error::Error>> {
     let pixels = image::RgbImage::from_pixel(32, 16_400, image::Rgb([33, 22, 11]));
     let mut raw = Vec::new();
     image::codecs::jpeg::JpegEncoder::new(&mut raw).encode_image(&pixels)?;
-    let url = format!("data:image/jpeg;base64,{}", STANDARD.encode(raw));
-    let request =
-        json!({"input":[{"role":"user","content":[{"type":"input_image","image_url":url}]}]});
     let processor = Arc::new(Processor::default());
     processor.configure(Settings {
         mode: Mode::Lossy,
         ..Settings::default()
     });
     let (_, report) = processor
-        .prepare(
-            Bytes::from(serde_json::to_vec(&request)?),
-            "a".into(),
-            false,
-        )
+        .prepare(jpeg_request(&raw), "a".into(), false)
         .await;
     assert_eq!(
         report.ok_or("missing report")?.marker().as_deref(),
@@ -161,7 +196,10 @@ async fn long_jpeg_is_resized_instead_of_cancelling_the_attachment_batch()
 #[tokio::test]
 async fn lossy_jpeg_respects_source_chroma_sampling_and_original_detail()
 -> Result<(), Box<dyn std::error::Error>> {
-    use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
+    use jpeg_encoder::{
+        ColorType, Encoder,
+        SamplingFactor::{R_4_2_0, R_4_2_2, R_4_4_0, R_4_4_4},
+    };
     use zune_jpeg::{JpegDecoder, SampleRatios, zune_core::bytestream::ZCursor};
 
     let processor = Arc::new(Processor::default());
@@ -170,32 +208,33 @@ async fn lossy_jpeg_respects_source_chroma_sampling_and_original_detail()
         quality: 75,
         ..Settings::default()
     });
-    let pixels = image::RgbImage::from_fn(321, 183, |x, y| {
-        image::Rgb([(x * y).to_le_bytes()[0], (x * 17 + y).to_le_bytes()[0], 89])
-    });
-    for (sampling, expected, color) in [
-        (SamplingFactor::R_4_4_4, SampleRatios::None, ColorType::Rgb),
-        (SamplingFactor::R_4_2_0, SampleRatios::HV, ColorType::Rgb),
-        (SamplingFactor::R_4_2_2, SampleRatios::H, ColorType::Rgb),
-        (SamplingFactor::R_4_4_0, SampleRatios::V, ColorType::Rgb),
-        (SamplingFactor::R_4_4_4, SampleRatios::None, ColorType::Luma),
+    let pixels = jpeg_pixels(321, 183);
+    for (sampling, expected, color, doubled) in [
+        (R_4_4_4, SampleRatios::None, ColorType::Rgb, false),
+        (R_4_2_0, SampleRatios::HV, ColorType::Rgb, false),
+        (R_4_2_2, SampleRatios::H, ColorType::Rgb, false),
+        (R_4_4_0, SampleRatios::V, ColorType::Rgb, false),
+        (R_4_4_0, SampleRatios::V, ColorType::Rgb, true),
+        (R_4_4_4, SampleRatios::None, ColorType::Luma, false),
     ] {
         let mut raw = Vec::new();
         let mut encoder = Encoder::new(&mut raw, 98);
         encoder.set_sampling_factor(sampling);
+        encoder.set_progressive(doubled);
         if color == ColorType::Luma {
             encoder.encode(&image::imageops::grayscale(&pixels), 321, 183, color)?;
         } else {
             encoder.encode(&pixels, 321, 183, color)?;
         }
-        let url = format!("data:image/jpeg;base64,{}", STANDARD.encode(&raw));
-        let request = json!({"input":[{"role":"user","content":[{"type":"input_image","image_url":url,"detail":"original"}]}]});
+        if doubled {
+            // Non-interleaved scans allow equivalent 4:4:0 factors Y=2x2, Cb=Cr=2x1.
+            let sof = memchr::memmem::find(&raw, &[0xff, 0xc2]).ok_or("missing SOF2")?;
+            for offset in [11, 14, 17] {
+                *raw.get_mut(sof + offset).ok_or("missing component")? += 0x10;
+            }
+        }
         let (sent, report) = processor
-            .prepare(
-                Bytes::from(serde_json::to_vec(&request)?),
-                "a".into(),
-                false,
-            )
+            .prepare(jpeg_request(&raw), "a".into(), false)
             .await;
         assert_eq!(report.ok_or("missing report")?.changed, 1);
         let sent: Value = serde_json::from_slice(&sent)?;
@@ -227,9 +266,7 @@ async fn lossy_jpeg_respects_source_chroma_sampling_and_original_detail()
 async fn lossy_jpeg_keeps_metadata_and_reuses_the_first_encoding_in_history()
 -> Result<(), Box<dyn std::error::Error>> {
     use image::{ImageDecoder as _, ImageReader, codecs::jpeg::JpegEncoder};
-    let pixels = image::RgbImage::from_fn(256, 128, |x, y| {
-        image::Rgb([(x * y).to_le_bytes()[0], (x * 17 + y).to_le_bytes()[0], 89])
-    });
+    let pixels = jpeg_pixels(256, 128);
     let mut raw = Vec::new();
     let mut encoder = JpegEncoder::new_with_quality(&mut raw, 98);
     let icc = b"test RGB profile";

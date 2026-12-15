@@ -10,7 +10,7 @@ use image::{
 use jpeg_encoder::{ChromaSubsamplingMethod, ColorType, Encoder, SamplingFactor};
 use std::{io::Cursor, sync::Arc};
 use zune_jpeg::{
-    JpegDecoder, SampleRatios,
+    JpegDecoder,
     zune_core::{bytestream::ZCursor, options::DecoderOptions},
 };
 
@@ -60,6 +60,39 @@ impl<'a> PngChunks<'a> {
             after_idat: raw.get(range.end..)?,
             keep_format,
         })
+    }
+}
+
+// JPEG subsampling is relative to the chroma components, not the largest factor in the frame.
+fn jpeg_sampling(raw: &[u8]) -> Option<SamplingFactor> {
+    let mut bytes = raw.strip_prefix(&[0xff, 0xd8])?;
+    loop {
+        bytes = bytes.strip_prefix(&[0xff])?;
+        while let Some(rest) = bytes.strip_prefix(&[0xff]) {
+            bytes = rest;
+        }
+        let (&marker, segment) = bytes.split_first()?;
+        if marker == 0xda || marker == 0xd9 {
+            return None;
+        }
+        let len = usize::from(u16::from_be_bytes(*segment.first_chunk()?));
+        let (header, rest) = segment.split_at_checked(len)?;
+        let frame = header.get(2..)?;
+        if matches!(marker, 0xc0..=0xc2) {
+            let [_, _, _, _, _, 3, _, y, _, _, cb, _, _, cr, _] = frame else {
+                return None;
+            };
+            if cb != cr {
+                return None;
+            }
+            let ratio = |a: u8, b: u8| match (a, b) {
+                (1..=4, 1..=4) if a == b => Some(1),
+                (2, 1) | (4, 2) => Some(2),
+                _ => None,
+            };
+            return SamplingFactor::from_factors(ratio(y >> 4, cb >> 4)?, ratio(y & 15, cb & 15)?);
+        }
+        bytes = rest;
     }
 }
 
@@ -125,19 +158,18 @@ pub(super) fn encode(
         let mut jpeg = JpegDecoder::new_with_options(ZCursor::new(raw), options);
         jpeg.decode_headers().map_err(|_| ())?;
         let info = jpeg.info().ok_or(())?;
+        let icc = jpeg.icc_profile();
         if info.components > 3
             || info.multi_picture_information.is_some()
             || !info.gain_map_info.is_empty()
+            || info.xmp_data.is_some()
+            || info.extended_xmp.is_some()
+            || (icc.is_none() && memchr::memmem::find(raw, b"ICC_PROFILE\0").is_some())
         {
             return Ok(Encoded::kept(mime, "metadata"));
         }
-        sampling = match info.sample_ratio {
-            SampleRatios::HV => SamplingFactor::R_4_2_0,
-            SampleRatios::H => SamplingFactor::R_4_2_2,
-            SampleRatios::V => SamplingFactor::R_4_4_0,
-            _ => SamplingFactor::R_4_4_4,
-        };
-        (jpeg.icc_profile(), info.exif_data)
+        sampling = jpeg_sampling(raw).unwrap_or(SamplingFactor::R_4_4_4);
+        (icc, info.exif_data)
     } else {
         if protected_png.is_none()
             && (dec.icc_profile().map_err(|_| ())?.is_some()
