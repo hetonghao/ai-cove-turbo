@@ -44,5 +44,5 @@ test('仅 main 预热任务可写入缓存，签名任务复用相同的读取�
   assert.match(warm, /workflow_dispatch:/);
   assert.match(warm, /needs.changes.outputs.warm == 'true'/);
   assert.doesNotMatch(warm + action, /secrets\.|TAURI_SIGNING|contents: write/);
-  assert.match(action, /if: inputs.warm == 'true' && github.ref == 'refs\/heads\/main'.*\n +uses: actions\/cache\/save/);
+  assert.match(action, /if: inputs.warm == 'true' && github.ref == 'refs\/heads\/main'.*\r?\n +uses: actions\/cache\/save/);
 });

@@ -683,7 +683,7 @@ test("双平台检查与打包并行，全部通过才能汇总发布", async ()
   const workflow = await readFile(
     new URL("../.github/workflows/desktop-release.yml", import.meta.url), "utf8",
   );
-  const [build, assemble] = workflow.split("\n  assemble:");
+  const [build, assemble] = workflow.replaceAll("\r\n", "\n").split("\n  assemble:");
   assert.match(build, /task: \[check, bundle\]/);
   assert.match(build, /platform: \[darwin-aarch64, windows-x86_64\]/);
   assert.match(build, /Check and test\s+if: matrix.task == 'check'[\s\S]*npm run check\s+npm test/);
