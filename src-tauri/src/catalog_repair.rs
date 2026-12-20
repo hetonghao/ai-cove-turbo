@@ -237,6 +237,13 @@ pub(super) fn repair_catalog_with_executable(
         let mut repaired =
             new_ownership_record(config_path, &fixed_path, original, None, &catalog_bytes)?;
         repaired.released = !points_to_turbo;
+        if let Some(policy) = recoverable_record
+            .as_ref()
+            .and_then(|value| value.get("window_policy"))
+        {
+            repaired.window_policy =
+                serde_json::from_value(policy.clone()).map_err(CatalogError::RecoveryJson)?;
+        }
         if let Some(bytes) = recovery_bytes.as_deref() {
             backup_damaged(recovery_path, bytes)?;
         }

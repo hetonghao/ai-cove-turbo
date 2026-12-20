@@ -445,6 +445,7 @@ pub(crate) struct CatalogStatus {
     pub(crate) models: Vec<CatalogModel>,
     pub(crate) changes: Vec<CatalogChange>,
     pub(crate) difference_counts: BTreeMap<String, usize>,
+    pub(crate) context: super::context::ContextStatus,
     pub(crate) codex_context_limits: BTreeMap<String, u64>,
     pub(crate) restart_required: bool,
     pub(crate) loaded: bool,
@@ -527,6 +528,8 @@ pub(crate) struct CatalogModelUpdate {
 pub(crate) struct OwnershipRecord {
     pub(crate) config_path: PathBuf,
     pub(crate) fixed_path: PathBuf,
+    #[serde(default)]
+    pub(super) window_policy: super::context::WindowPolicy,
     pub(crate) original_model_catalog_json: Option<String>,
     pub(crate) source_path: Option<PathBuf>,
     pub(crate) baseline_models: Vec<CatalogModel>,

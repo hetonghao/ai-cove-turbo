@@ -55,10 +55,11 @@ async function runApp(source, context) {
   vm.runInNewContext(source, context);
 }
 
-async function catalogHarness({ failSave = false, failDiscovery = false, policyReason = null, freshStatus = false, capabilityOverrides = {}, models, discoveredModels = [], initialTab = "config", initialConfigView = "settings", differenceCounts = {}, codexContextLimits = {}, rootAvailable = false, rootFieldDigests = {}, deferCapabilityListen = false, failCapabilityListen = false, catalogProblem, catalogState } = {}) {
+async function catalogHarness({ context, failSave = false, failDiscovery = false, policyReason = null, freshStatus = false, capabilityOverrides = {}, models, discoveredModels = [], initialTab = "config", initialConfigView = "settings", differenceCounts = {}, codexContextLimits = {}, rootAvailable = false, rootFieldDigests = {}, deferCapabilityListen = false, failCapabilityListen = false, catalogProblem, catalogState } = {}) {
   const source = await readFile(new URL("../src/app.js", import.meta.url), "utf8");
   const catalog = {
     path: "/home/test/.codex/model-catalogs/ai_cove_turbo.json",
+    context,
     differenceCounts,
     codexContextLimits,
     state: catalogState ?? (catalogProblem ? "error" : "owned"),
@@ -164,6 +165,9 @@ async function catalogHarness({ failSave = false, failDiscovery = false, policyR
     if (source) return editorSources.get(source) || null;
     if (selector === "[data-model-efforts]") return editorEfforts;
     if (selector === "[data-model-compact-hint]") return editorFields.get("compact-hint") || null;
+    if (selector === "[data-window-preview]") return editorFields.get("preview");
+    if (selector === "#model-window-preview") return editorFields.get("window");
+    if (selector === '[data-action="use-model-windows"]') return editorFields.get("per-model");
     if (selector === "#model-context-help") return editorFields.get("context-help");
     const action = selector.match(/^\[data-model-editor-action="([^"]+)"\]$/)?.[1];
     if (action) return editorActions.get(action) || null;
@@ -179,6 +183,7 @@ async function catalogHarness({ failSave = false, failDiscovery = false, policyR
   });
   editorFields.set("compact-hint", element({ modelCompactHint: "" }));
   editorFields.set("context-help", element());
+  for (const key of ["preview", "window", "per-model"]) editorFields.set(key, element());
   const contextPresets = [256000, 512000, 1000000, 2000000].map((value) => {
     const target = element({ modelContextPreset: String(value) });
     target.closest = (selector) => selector === "[data-model-context-preset]" ? target : null;
@@ -224,7 +229,7 @@ async function catalogHarness({ failSave = false, failDiscovery = false, policyR
       : panel.animations;
     return panel;
   });
-  const actions = ["save-model-settings", "undo-model-settings", "open-config"].map((action) => {
+  const actions = ["save-model-settings", "undo-model-settings", "open-config", "keep-global-window", "use-model-windows"].map((action) => {
     const target = element({ action });
     target.closest = (selector) => selector === "[data-config-view]" ? documentBody : selector === "[data-action]" ? target : null;
     return target;
@@ -238,7 +243,10 @@ async function catalogHarness({ failSave = false, failDiscovery = false, policyR
   actions.push(...menuActions, restartControl);
   actions.push(repairControl);
   actions.push(importAllAction);
+  const notice = element(), summary = element(), detail = element(), choices = element();
   const selectors = new Map([
+    ["[data-context-notice]", notice], ["[data-context-summary]", summary],
+    ["[data-context-detail]", detail], ["[data-context-choices]", choices],
     ["[data-model-catalog-info]", info],
     ["[data-model-catalog-list]", list],
     ["[data-model-catalog-message]", message],
@@ -278,6 +286,13 @@ async function catalogHarness({ failSave = false, failDiscovery = false, policyR
         return snapshot;
       }
       return freshStatus ? structuredClone(status) : status;
+    }
+    if (command === "choose_context_window") {
+      if (args.expectedWindow !== status.catalog.context.globalWindow) throw new Error("配置已变化");
+      const context = { ...status.catalog.context, mode: args.perModel ? "perModel" : "global" };
+      if (args.perModel) context.globalWindow = null;
+      status.catalog = { ...status.catalog, context, restartRequired: args.perModel, loaded: !args.perModel };
+      return status.catalog;
     }
     if (command === "repair_model_catalog") {
       status.catalog = {
@@ -353,6 +368,8 @@ async function catalogHarness({ failSave = false, failDiscovery = false, policyR
   const row = (slug) => element({ modelSlug: slug });
   return {
     calls,
+    notice, summary, detail, choices,
+    setContext(value) { status.catalog = { ...status.catalog, context: value }; },
     differences,
     editorOpen() { return editorRoot.open; },
     async setCapabilities(capabilities) {
@@ -1229,6 +1246,57 @@ test("模型保存失败后仍可继续修正并重试", async () => {
   await harness.saveEditor();
   assert.equal(harness.editorActionDisabled("save"), false);
   assert.equal(harness.editorActionDisabled("undo"), false);
+});
+
+test("全局覆盖提示只计入受影响的模型，改为按模型管理保留编辑和列表草稿", async () => {
+  const h = await catalogHarness({ context: { mode: "ask", globalWindow: 600000 } });
+  assert.equal(h.notice.hidden, false);
+  assert.match(h.summary.textContent, /600k.*影响 1 个模型/);
+  h.toggleVisibility("alpha");
+  await h.click("keep-global-window");
+  assert.equal(h.notice.hidden, true);
+  assert.equal(h.restartVisible(), false);
+  h.editModel();
+  assert.match(h.editorField("window").textContent, /全局 600k.*上限 500k.*475k/);
+  h.inputEditor("context-window", 872000);
+  assert.match(h.editorField("window").textContent, /570k/);
+  await h.click("use-model-windows");
+  assert.equal(h.editorField("context-window").value, "872000");
+  assert.match(h.editorField("window").textContent, /828.4k.*5%/);
+  assert.equal(h.editorField("per-model").hidden, true);
+  assert.equal(h.restartVisible(), true);
+  assert.equal(h.disabled("save-model-settings"), false);
+  assert.deepEqual(h.calls.filter(c => c.command === "choose_context_window").map(c => [c.args.expectedWindow, c.args.perModel]), [[600000, false], [600000, true]]);
+  assert.ok(!h.calls.some(c => c.command === "save_model_settings"));
+});
+
+test("外部改写即时更新窗口和全局压缩提示，使用模型自己的预留比例", async () => {
+  const h = await catalogHarness({ freshStatus: true, models: [{ slug: "alpha", displayName: "Alpha", priority: 1, visibility: "list", contextWindow: 272000, maxContextWindow: 872000, effectiveContextWindowPercent: 90 }] });
+  assert.equal(h.notice.hidden, true);
+  h.editModel();
+  assert.match(h.editorField("window").textContent, /244.8k.*10%/);
+  h.setContext({ mode: "external", globalWindow: 400000, compactLimit: 180000 });
+  await h.tick();
+  assert.match(h.summary.textContent, /外部.*400k/);
+  assert.match(h.detail.textContent, /180k/);
+  assert.match(h.editorField("window").textContent, /360k/);
+  assert.match(h.editorField("compact-hint").textContent, /全局.*180,000/);
+  await h.click("use-model-windows");
+  assert.equal(h.choices.hidden, true);
+  assert.match(h.summary.textContent, /全局自动压缩阈值.*180k/);
+  assert.match(h.editorField("window").textContent, /244.8k/);
+});
+
+test("过期的窗口选择失败后仍可根据新值重新选择", async () => {
+  const h = await catalogHarness({ freshStatus: true, context: { mode: "ask", globalWindow: 600000 } });
+  h.setContext({ mode: "external", globalWindow: 400000 });
+  await h.click("use-model-windows");
+  assert.match(h.message.textContent, /配置已变化/);
+  assert.equal(h.disabled("use-model-windows"), false);
+  await h.tick();
+  assert.match(h.summary.textContent, /400k/);
+  await h.click("use-model-windows");
+  assert.equal(h.notice.hidden, true);
 });
 
 test("手动设置上下文窗口时同时保存窗口、最大值和推导的压缩阈值", async () => {

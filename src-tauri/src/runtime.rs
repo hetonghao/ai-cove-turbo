@@ -316,6 +316,7 @@ impl AppStatus {
                 models: Vec::new(),
                 changes: Vec::new(),
                 difference_counts: Default::default(),
+                context: catalog::ContextStatus::default(),
                 codex_context_limits: Default::default(),
                 restart_required: false,
                 loaded: false,
@@ -936,6 +937,48 @@ impl AppRuntime {
     pub(crate) async fn model_catalog(&self) -> CatalogStatus {
         self.refresh_catalog();
         lock_mutex(&self.catalog).clone()
+    }
+
+    pub(crate) async fn choose_context_window(
+        &self,
+        expected_window: i64,
+        per_model: bool,
+    ) -> Result<CatalogStatus, String> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let _guard = self.catalog_write_lock.lock().await;
+        let mut next = lock_mutex(&self.catalog).clone();
+        if next.state != "owned"
+            || next.problem.is_some()
+            || self.shutting_down.load(Ordering::Acquire)
+        {
+            return Err("请等待模型目录恢复后重试。".to_owned());
+        }
+        // 与 WebSocket 模式切换串行写入同一份配置。
+        let managed_guard = lock_mutex(&self.managed);
+        next.context = catalog::choose_context_window(
+            self.paths.catalog_home(),
+            &self.paths.config_path,
+            &self.paths.catalog_recovery_path(),
+            expected_window,
+            per_model,
+        )
+        .map_err(|error| match error {
+            catalog::CatalogError::ContentChanged => {
+                "Codex 配置已变化，请刷新后重新选择。".to_owned()
+            }
+            _ => error.problem().detail,
+        })?;
+        drop(managed_guard);
+        if per_model {
+            next.restart_required = true;
+            next.loaded = false;
+            next.request_verified = false;
+            self.set_pending_verification_models(
+                next.models.iter().map(|model| model.slug.clone()),
+            );
+        }
+        self.publish_catalog(next.clone());
+        Ok(next)
     }
 
     pub(crate) async fn catalog_differences(
@@ -2232,8 +2275,16 @@ impl AppRuntime {
             current.loaded,
             current.request_verified,
         ) {
-            Ok(updated) => {
-                if updated.revision != current.revision {
+            Ok(mut updated) => {
+                let context_changed = updated.context.global_window
+                    != current.context.global_window
+                    || updated.context.compact_limit != current.context.compact_limit;
+                if context_changed {
+                    updated.restart_required = true;
+                    updated.request_verified = false;
+                    updated.loaded = false;
+                }
+                if updated.revision != current.revision || context_changed {
                     self.set_pending_verification_models(
                         updated.models.iter().map(|model| model.slug.clone()),
                     );
@@ -2886,6 +2937,61 @@ supports_websockets = false
         assert_eq!(persisted.original_upstream, "https://api.ai-cove.com/v1");
         assert!(!fs::read_to_string(&config_path)?.contains("https://gateway.example/v1"));
         restarted.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn context_choice_and_external_change_require_reload_without_catalog_edits()
+    -> Result<(), Box<dyn Error>> {
+        let root = tempdir()?;
+        let home = root.path();
+        let source = home.join("models.json");
+        fs::write(
+            &source,
+            r#"{"models":[{"slug":"alpha","visibility":"list","priority":1,"context_window":872000,"max_context_window":872000}]}"#,
+        )?;
+        let config_path = home.join(".codex/config.toml");
+        fs::create_dir_all(home.join(".codex"))?;
+        fs::write(
+            &config_path,
+            format!(
+                "model_context_window = 600000\nmodel_catalog_json = {}\n",
+                toml_edit::value(source.display().to_string())
+            ),
+        )?;
+        let runtime = AppRuntime::new(RuntimePaths {
+            config_path: config_path.clone(),
+            data_dir: home.join("data"),
+        });
+        let initial =
+            catalog::ensure_catalog(home, &config_path, &runtime.paths.catalog_recovery_path())?;
+        let revision = initial.revision.clone();
+        runtime.publish_catalog(initial);
+        runtime
+            .catalog_last_sync_ms
+            .store(unix_time_ms(), Ordering::Relaxed);
+        runtime.mark_desktop_restarted(Some(42));
+        let kept = runtime.choose_context_window(600_000, false).await?;
+        assert!(kept.loaded && !kept.restart_required);
+        let chosen = runtime.choose_context_window(600_000, true).await?;
+        assert_eq!(chosen.revision, revision);
+        assert!(chosen.restart_required && !chosen.loaded && !chosen.request_verified);
+        assert_eq!(chosen.context.global_window, None);
+        runtime.mark_desktop_restarted(Some(43));
+        fs::write(
+            &config_path,
+            format!(
+                "model_context_window = 400000\n{}",
+                fs::read_to_string(&config_path)?
+            ),
+        )?;
+        runtime.refresh_catalog_sync();
+        let changed = lock_mutex(&runtime.catalog).clone();
+        assert_eq!(changed.context.global_window, Some(400_000));
+        assert_eq!(changed.context.mode, "external");
+        assert!(changed.restart_required && !changed.loaded && !changed.request_verified);
+        runtime.shutdown().await?;
+        assert!(fs::read_to_string(&config_path)?.contains("model_context_window = 400000"));
         Ok(())
     }
 

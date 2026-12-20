@@ -10,6 +10,9 @@ use std::{
 
 use serde_json::Value;
 
+#[path = "catalog_context.rs"]
+mod context;
+pub(crate) use context::{ContextStatus, choose_context_window};
 #[path = "catalog_defaults.rs"]
 mod defaults;
 #[path = "catalog_differences.rs"]
@@ -31,10 +34,11 @@ mod catalog_types;
 pub(crate) use catalog_repair::{
     failed_status, quarantine_damaged_journal, remember_good, repair_catalog,
 };
+#[cfg(test)]
+use catalog_storage::write_catalog_pointer;
 use catalog_storage::{
     digest, parse_models, read_catalog_pointer, read_record, set_number, set_string,
-    status_from_file, valid_truncation_policy, write_atomic, write_catalog_pointer,
-    write_model_fields, write_record,
+    status_from_file, valid_truncation_policy, write_atomic, write_model_fields, write_record,
 };
 pub(crate) use catalog_types::{
     CatalogChange, CatalogError, CatalogMetadata, CatalogModel, CatalogModelUpdate, CatalogStatus,
@@ -120,14 +124,15 @@ fn sync_catalog_with_executable(
     options: CatalogSyncOptions<'_>,
 ) -> Result<CatalogStatus, CatalogError> {
     let fixed_path = fixed_catalog_path(home);
-    let record = read_record(recovery_path)?.ok_or(CatalogError::SourceUnavailable)?;
-    if !owned_record(&record, &fixed_path, config_path) {
+    let mut record = read_record(recovery_path)?.ok_or(CatalogError::SourceUnavailable)?;
+    if record.released || !owned_record(&record, &fixed_path, config_path) {
         return Err(CatalogError::OwnershipConflict);
     }
     let pointer = read_catalog_pointer(config_path)?;
     if !is_fixed_pointer(pointer.as_deref(), &fixed_path) {
         return Err(CatalogError::OwnershipConflict);
     }
+    context::observe(&mut record, recovery_path)?;
     rewrite_stale_fixed_pointer(config_path, pointer.as_deref(), &fixed_path)?;
     let reinitialized = !read_fixed_catalog(&fixed_path)?;
     if reinitialized {
@@ -210,6 +215,7 @@ pub(crate) fn starting_status(home: &Path) -> CatalogStatus {
         models: Vec::new(),
         changes: Vec::new(),
         difference_counts: Default::default(),
+        context: ContextStatus::default(),
         codex_context_limits: Default::default(),
         restart_required: false,
         loaded: false,
@@ -259,20 +265,12 @@ fn ensure_catalog_with_executable(
                 &record,
             )?;
         }
+        // 异常退出后不能从目录内容推断旧进程是否已经加载过窗口变更。
+        let managed_window = matches!(record.window_policy, context::WindowPolicy::PerModel(_));
         if record.released {
-            // 上次退出已释放接管并把指针还原给客户配置，重新启动时按原状恢复。
-            if !is_fixed_pointer(pointer.as_deref(), &fixed_path) {
-                record.original_model_catalog_json =
-                    pointer.as_ref().map(|path| path.display().to_string());
-                catalog_storage::replace_catalog_pointer(
-                    config_path,
-                    pointer.as_deref(),
-                    Some(&fixed_path),
-                )?;
-            }
-            record.released = false;
-            write_record(recovery_path, &record)?;
+            context::acquire(&mut record, recovery_path, pointer.as_deref())?;
         } else {
+            context::observe(&mut record, recovery_path)?;
             rewrite_stale_fixed_pointer(config_path, pointer.as_deref(), &fixed_path)?;
         }
         let (record, changed) = sync_catalog_from_root_with_executable(
@@ -282,7 +280,7 @@ fn ensure_catalog_with_executable(
             bundled_executable,
             "",
         )?;
-        let modified = changed || reinitialized;
+        let modified = changed || reinitialized || managed_window;
         return status_from_file(&fixed_path, &record, modified, !modified, false);
     }
 
@@ -358,6 +356,7 @@ fn new_ownership_record(
     Ok(OwnershipRecord {
         config_path: config_path.to_path_buf(),
         fixed_path: fixed_path.to_path_buf(),
+        window_policy: context::WindowPolicy::default(),
         original_model_catalog_json: original.map(|path| path.display().to_string()),
         source_path,
         root_slugs: baseline_models
@@ -422,11 +421,8 @@ pub(crate) fn reclaim_catalog(
     if !owned_record(&record, &fixed_path, config_path) {
         return Err(CatalogError::OwnershipConflict);
     }
-    write_catalog_pointer(config_path, Some(&fixed_path))?;
-    if record.released {
-        record.released = false;
-        write_record(recovery_path, &record)?;
-    }
+    let pointer = read_catalog_pointer(config_path)?;
+    context::acquire(&mut record, recovery_path, pointer.as_deref())?;
     status_from_file(&fixed_path, &record, true, false, false)
 }
 
@@ -1574,19 +1570,7 @@ pub(crate) fn restore_catalog(
         return Err(CatalogError::OwnershipConflict);
     }
     let pointer = read_catalog_pointer(config_path)?;
-    if is_fixed_pointer(pointer.as_deref(), &fixed_path) {
-        let original = record
-            .original_model_catalog_json
-            .as_deref()
-            .map(Path::new)
-            .filter(|path| !paths_eq(path, &fixed_path));
-        catalog_storage::replace_catalog_pointer(config_path, pointer.as_deref(), original)?;
-    }
-    // 退出只释放接管所有权：保留接管记录与模型目录元数据，重启后按原状恢复接管前的模型状态。
-    if !record.released {
-        record.released = true;
-        write_record(recovery_path, &record)?;
-    }
+    context::release(&mut record, recovery_path, pointer.as_deref())?;
     Ok(CatalogStatus {
         path: fixed_path.display().to_string(),
         state: "restored".to_owned(),
@@ -1597,6 +1581,7 @@ pub(crate) fn restore_catalog(
         models: record.baseline_models,
         changes: Vec::new(),
         difference_counts: Default::default(),
+        context: ContextStatus::default(),
         codex_context_limits: Default::default(),
         restart_required: false,
         loaded: false,
@@ -2075,6 +2060,164 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn context_choice_survives_crash_restart_release_and_legacy_upgrade()
+    -> Result<(), Box<dyn Error>> {
+        let root = tempdir()?;
+        let home = root.path();
+        let source = home.join("source.json");
+        let (config, _) = fixture(home, Some(&source));
+        let recovery = home.join("recovery.json");
+        let original = format!(
+            "model_context_window = 600000\nmodel_auto_compact_token_limit = 123456\n{}\n[profiles.dev]\nmodel_context_window = 900000\n",
+            fs::read_to_string(&config)?
+        );
+        fs::write(&config, original)?;
+        let initial = ensure_catalog(home, &config, &recovery)?;
+        assert_eq!(initial.context.mode, "ask");
+        assert_eq!(initial.context.global_window, Some(600_000));
+        let mut legacy: Value = serde_json::from_slice(&fs::read(&recovery)?)?;
+        legacy
+            .as_object_mut()
+            .ok_or("missing record")?
+            .remove("window_policy");
+        fs::write(&recovery, serde_json::to_vec(&legacy)?)?;
+        let restart = || {
+            ensure_catalog_with_executable(
+                home,
+                &config,
+                &recovery,
+                Some(&home.join("missing-cli")),
+            )
+        };
+        assert_eq!(restart()?.context.mode, "ask");
+        let before = fs::read(&config)?;
+        choose_context_window(home, &config, &recovery, 600_000, false)?;
+        assert_eq!(fs::read(&config)?, before);
+        restore_catalog(home, &config, &recovery)?;
+        assert_eq!(restart()?.context.mode, "global");
+        let status = choose_context_window(home, &config, &recovery, 600_000, true)?;
+        assert_eq!(status.mode, "perModel");
+        assert_eq!(status.global_window, None);
+        assert_eq!(status.compact_limit, Some(123_456));
+        let after_crash = restart()?;
+        assert_eq!(after_crash.context.global_window, None);
+        assert!(after_crash.restart_required && !after_crash.loaded);
+        for _ in 0..2 {
+            restore_catalog(home, &config, &recovery)?;
+            let restored = catalog_storage::read_config(&config)?;
+            assert_eq!(restored["model_context_window"].as_integer(), Some(600_000));
+            assert_eq!(
+                restored["model_auto_compact_token_limit"].as_integer(),
+                Some(123_456)
+            );
+            assert_eq!(
+                restored["profiles"]["dev"]["model_context_window"].as_integer(),
+                Some(900_000)
+            );
+            assert_eq!(read_catalog_pointer(&config)?.as_ref(), Some(&source));
+            let next = restart()?;
+            assert_eq!(next.context.global_window, None);
+            assert!(next.restart_required && !next.loaded && !next.request_verified);
+        }
+        restore_catalog(home, &config, &recovery)?;
+        fs::write(
+            &config,
+            fs::read_to_string(&config)?.replace("600000", "400000"),
+        )?;
+        assert_eq!(restart()?.context.mode, "external");
+        assert_eq!(
+            catalog_storage::read_config(&config)?["model_context_window"].as_integer(),
+            Some(400_000)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn context_protects_external_edits_even_before_sync_and_rejects_stale_choices()
+    -> Result<(), Box<dyn Error>> {
+        for sync in [true, false] {
+            let root = tempdir()?;
+            let home = root.path();
+            let (config, _) = fixture(home, Some(&home.join("source.json")));
+            let recovery = home.join("recovery.json");
+            let initial = ensure_catalog(home, &config, &recovery)?;
+            assert_eq!(initial.context.global_window, None);
+            restore_catalog(home, &config, &recovery)?;
+            assert!(!catalog_storage::read_config(&config)?.contains_key("model_context_window"));
+            let initial = reclaim_catalog(home, &config, &recovery)?;
+            let base = fs::read_to_string(&config)?;
+            fs::write(&config, format!("model_context_window = 600000\n{base}"))?;
+            assert!(matches!(
+                choose_context_window(home, &config, &recovery, 500_000, true),
+                Err(CatalogError::ContentChanged)
+            ));
+            choose_context_window(home, &config, &recovery, 600_000, true)?;
+            fs::write(&config, format!("model_context_window = 400000\n{base}"))?;
+            if sync {
+                let updated = sync_catalog_with_executable(
+                    home,
+                    &config,
+                    &recovery,
+                    CatalogSyncOptions {
+                        expected_revision: &initial.revision,
+                        restart_required: false,
+                        loaded: true,
+                        request_verified: true,
+                        bundled_executable: Some(&home.join("missing-cli")),
+                    },
+                )?;
+                assert_eq!(updated.context.global_window, Some(400_000));
+                assert_eq!(updated.context.mode, "external");
+                // Once ownership was lost, an external deletion must also survive shutdown.
+                fs::write(&config, base)?;
+            }
+            restore_catalog(home, &config, &recovery)?;
+            let restored = catalog_storage::read_config(&config)?;
+            assert_eq!(
+                restored
+                    .get("model_context_window")
+                    .and_then(toml_edit::Item::as_integer),
+                (!sync).then_some(400_000)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn context_choice_requires_current_pointer_and_valid_window() -> Result<(), Box<dyn Error>> {
+        let root = tempdir()?;
+        let home = root.path();
+        let (config, source) = fixture(home, Some(&home.join("source.json")));
+        let recovery = home.join("recovery.json");
+        fs::write(
+            &config,
+            format!(
+                "model_context_window = 'bad'\n{}",
+                fs::read_to_string(&config)?
+            ),
+        )?;
+        let initial = ensure_catalog(home, &config, &recovery)?;
+        assert_eq!(initial.context.mode, "invalid");
+        let record = fs::read(&recovery)?;
+        assert!(choose_context_window(home, &config, &recovery, 600_000, true).is_err());
+        write_catalog_pointer(&config, Some(&source))?;
+        fs::write(
+            &config,
+            fs::read_to_string(&config)?.replace("'bad'", "600000"),
+        )?;
+        assert!(matches!(
+            choose_context_window(home, &config, &recovery, 600_000, true),
+            Err(CatalogError::OwnershipConflict)
+        ));
+        assert_eq!(fs::read(&recovery)?, record);
+        assert_eq!(
+            catalog_storage::read_config(&config)?["model_context_window"].as_integer(),
+            Some(600_000)
+        );
+        Ok(())
+    }
+
     #[test]
     fn release_keeps_record_and_metadata_for_restart() -> Result<(), Box<dyn Error>> {
         let root = tempdir()?;

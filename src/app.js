@@ -1144,6 +1144,9 @@
         control.disabled = modelSettingsBusy;
         control.setAttribute("aria-busy", String(repairing));
       }
+      if (action === "use-model-windows" || action === "keep-global-window") {
+        control.disabled = modelSettingsBusy || Boolean(catalogProblem);
+      }
       if (action === "create-model") control.disabled = modelSettingsBusy || Boolean(catalogProblem);
       if (action === "discover-models") control.disabled = modelSettingsBusy || !canDiscoverModels();
       if (action === "save-model-settings" || action === "undo-model-settings") {
@@ -1436,8 +1439,46 @@
     return true;
   }
 
+  function windowSize(tokens) {
+    return tokens >= 1000 ? numberFormatter.format(tokens / 1000) + "k" : numberFormatter.format(tokens);
+  }
+
+  function configuredWindow(model, globalWindow) {
+    return globalWindow ? Math.min(globalWindow, model.maxContextWindow ?? Infinity) : model.contextWindow;
+  }
+
+  function renderContextNotice(catalog) {
+    const notice = $("[data-context-notice]");
+    if (!notice) return;
+    const { globalWindow, compactLimit, mode } = catalog.context || {};
+    const ask = globalWindow && (mode === "ask" || mode === "external");
+    notice.hidden = catalog.state !== "owned" || Boolean(catalog.problem) || !(ask || compactLimit || mode === "invalid");
+    if (notice.hidden) return;
+    const summary = $("[data-context-summary]");
+    const detail = $("[data-context-detail]");
+    const lines = [];
+    let title = "";
+    if (ask) {
+      const count = catalog.models.filter(model => model.contextWindow != null && configuredWindow(model, globalWindow) !== model.contextWindow).length;
+      title = (mode === "external" ? "外部已设置" : "检测到") + "全局窗口 " + windowSize(globalWindow) + "，影响 " + count + " 个模型";
+      lines.push("按模型管理会暂时移除全局窗口，退出 Turbo 时恢复。");
+    } else if (mode === "invalid") {
+      title = "无法识别全局窗口，请检查 Codex 的 model_context_window。";
+    }
+    if (compactLimit) {
+      const compact = "全局自动压缩阈值为 " + windowSize(compactLimit) + "，优先于模型设置。";
+      if (title) lines.push(compact);
+      else title = compact;
+    }
+    if (summary.textContent !== title) summary.textContent = title;
+    if (detail.textContent !== lines.join("")) detail.textContent = lines.join("");
+    $("[data-context-choices]").hidden = !ask;
+  }
+
   function renderModelCatalog(force = false) {
     const catalog = state.catalog ?? desktopStatus.catalog;
+    renderContextNotice(catalog);
+    if (editorDraft && $("[data-model-editor]")?.open) renderWindowPreview(editorContext().values);
     const info = $("[data-model-catalog-info]");
     const list = $("[data-model-catalog-list]");
     const message = $("[data-model-catalog-message]");
@@ -1456,7 +1497,7 @@
     if (total) total.textContent = String(totalCount);
     if (metadata) {
       const source = catalog.metadata?.sourceVersion ? "来源 " + catalog.metadata.sourceVersion : catalog.metadata?.sourceUrl ? "已记录上游来源" : "来源待记录";
-      const lifecycle = catalog.loaded ? catalog.requestVerified ? "已加载 · 请求已验证" : "已加载 · 等待请求" : catalog.restartRequired ? "待重启 Codex" : "尚未加载";
+      const lifecycle = catalog.loaded ? catalog.requestVerified ? "桌面端已加载 · 已收到请求" : "桌面端已加载 · 等待请求" : catalog.restartRequired ? "待重启 Codex" : "尚未加载";
       const syncState = String(catalog.syncState || catalog.sync_status || "").trim();
       const syncMessage = String(catalog.syncMessage || catalog.sync_message || "").trim();
       metadata.textContent = [source, lifecycle, syncState, syncMessage].filter(Boolean).join(" · ");
@@ -1660,10 +1701,36 @@
     return { cap, capped, values: { contextWindow: context, maxContextWindow: maximum, autoCompactTokenLimit: compact } };
   }
 
+  function renderWindowPreview(values) {
+    const preview = modelEditorElement("[data-window-preview]");
+    const hint = modelEditorElement("[data-model-compact-hint]");
+    const { globalWindow, compactLimit, mode } = state.catalog?.context || {};
+    const configured = configuredWindow(values, globalWindow);
+    const percent = editorDraft.effectiveContextWindowPercent ?? 95;
+    if (preview) {
+      preview.hidden = !(configured > 0) || mode === "invalid";
+      const button = modelEditorElement('[data-action="use-model-windows"]');
+      button.hidden = !globalWindow || Boolean(state.catalog?.problem);
+      const prefix = globalWindow ? "全局 " + windowSize(globalWindow) + (configured < globalWindow ? "，模型上限 " + windowSize(configured) : "") + " · " : "";
+      const estimate = windowSize(Math.floor(configured * percent / 100));
+      const text = prefix + "预计可用 " + estimate + " · Codex 预留 " + (100 - percent) + "%";
+      const label = modelEditorElement("#model-window-preview");
+      if (label.textContent !== text) label.textContent = text;
+    }
+    if (hint && values.contextWindow != null) {
+      const threshold = Math.min(compactLimit ?? values.autoCompactTokenLimit ?? Infinity, Math.floor(configured * 0.9));
+      const text = mode === "invalid" ? "请检查 Codex 全局窗口设置。"
+        : (compactLimit ? "全局自动压缩阈值优先。" : "") + "对话达到约 " + numberFormatter.format(threshold) + " tokens 时自动压缩。";
+      if (hint.textContent !== text) hint.textContent = text;
+    }
+  }
+
   function renderEditorContextHint(newInput = false) {
     const field = modelEditorElement('[data-model-field="context-window"]');
     if (!field) return;
-    const { cap, capped, values: { contextWindow, autoCompactTokenLimit } } = editorContext();
+    const { cap, capped, values } = editorContext();
+    const { contextWindow } = values;
+    renderWindowPreview(values);
     const minimum = contextMinimum(cap);
     field.max = cap === null ? "" : String(cap);
     field.min = String(minimum);
@@ -1692,10 +1759,6 @@
     if (contextWindow === null) {
       hint.textContent = editorMode === "edit" && !editorTouchedFields.has("contextWindow")
         ? "此模型尚未声明上下文窗口。" : `请输入不小于 ${numberFormatter.format(minimum)} 的整数。`;
-    } else {
-      const threshold = autoCompactTokenLimit == null ? Math.floor(contextWindow * 0.9)
-        : Math.min(autoCompactTokenLimit, Math.floor(contextWindow * 0.9));
-      hint.textContent = `对话达到约 ${numberFormatter.format(threshold)} tokens 时自动压缩。`;
     }
   }
 
@@ -3833,6 +3896,34 @@
     }
     if (action === "create-model") {
       openModelEditor(null, "create");
+      return;
+    }
+    if (action === "use-model-windows" || action === "keep-global-window") {
+      const expectedWindow = state.catalog?.context?.globalWindow;
+      if (!invoke || !expectedWindow || pendingAction || state.catalog.problem) return;
+      const perModel = action === "use-model-windows";
+      const inEditor = $("[data-model-editor]")?.open;
+      pendingAction = action;
+      catalogMutationVersion += 1;
+      renderControls();
+      try {
+        state.catalog = await invoke("choose_context_window", { expectedWindow, perModel });
+        modelCatalogActionMessage = perModel
+          ? "已改为按模型管理。使用 T3 时，请单独重新加载它的 Codex 服务。"
+          : "已保留全局窗口。可在模型编辑器中改为按模型管理。";
+        if (inEditor) {
+          clearEditorError();
+          modelEditorElement('[data-model-field="context-window"]')?.focus();
+        } else $("[data-model-catalog-info]")?.focus();
+      } catch (error) {
+        const message = "未能更新上下文设置。" + (error instanceof Error ? error.message : String(error));
+        if (inEditor) $("[data-model-editor-error]").textContent = message;
+        else modelCatalogActionMessage = message;
+      } finally {
+        pendingAction = "";
+        catalogMutationVersion += 1;
+        renderState();
+      }
       return;
     }
     if (action === "repair-model-catalog") {

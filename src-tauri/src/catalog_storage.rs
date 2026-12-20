@@ -41,6 +41,7 @@ pub(super) fn status_from_file(
         models,
         changes: diff_models(&baseline, &document),
         difference_counts: super::differences::counts(&document, record, &metadata)?,
+        context: super::context::status(record)?,
         codex_context_limits: record
             .root_fields
             .iter()
@@ -537,6 +538,7 @@ pub(super) fn read_config(path: &Path) -> Result<DocumentMut, CatalogError> {
         .map_err(CatalogError::Toml)
 }
 
+#[cfg(test)]
 pub(super) fn write_catalog_pointer(
     config_path: &Path,
     pointer: Option<&Path>,
@@ -550,11 +552,13 @@ pub(super) fn replace_catalog_pointer(
     expected: Option<&Path>,
     pointer: Option<&Path>,
 ) -> Result<(), CatalogError> {
-    let source = fs::read_to_string(config_path).map_err(CatalogError::Read)?;
-    let mut document = source.parse::<DocumentMut>().map_err(CatalogError::Toml)?;
-    if catalog_pointer(&document, config_path)?.as_deref() != expected {
-        return Err(CatalogError::OwnershipConflict);
-    }
+    edit_config(config_path, expected, |document| {
+        set_pointer(document, pointer);
+        Ok(())
+    })
+}
+
+pub(super) fn set_pointer(document: &mut DocumentMut, pointer: Option<&Path>) {
     match pointer {
         Some(path) => {
             document.insert("model_catalog_json", value(path.display().to_string()));
@@ -563,10 +567,28 @@ pub(super) fn replace_catalog_pointer(
             document.remove("model_catalog_json");
         }
     }
+}
+
+pub(super) fn edit_config(
+    config_path: &Path,
+    expected: Option<&Path>,
+    edit: impl FnOnce(&mut DocumentMut) -> Result<(), CatalogError>,
+) -> Result<(), CatalogError> {
+    let source = fs::read_to_string(config_path).map_err(CatalogError::Read)?;
+    let mut document = source.parse::<DocumentMut>().map_err(CatalogError::Toml)?;
+    if catalog_pointer(&document, config_path)?.as_deref() != expected {
+        return Err(CatalogError::OwnershipConflict);
+    }
+    let before = document.to_string();
+    edit(&mut document)?;
+    let updated = document.to_string();
     if fs::read(config_path).map_err(CatalogError::Read)? != source.as_bytes() {
         return Err(CatalogError::ContentChanged);
     }
-    write_atomic(config_path, document.to_string().as_bytes())
+    if updated != before {
+        write_atomic(config_path, updated.as_bytes())?;
+    }
+    Ok(())
 }
 
 pub(super) fn read_record(path: &Path) -> Result<Option<OwnershipRecord>, CatalogError> {

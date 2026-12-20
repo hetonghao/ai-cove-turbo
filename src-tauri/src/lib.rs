@@ -137,6 +137,7 @@ pub fn run() -> tauri::Result<()> {
             save_model_catalog,
             save_model_settings,
             discover_model_catalog,
+            choose_context_window,
             restore_model_catalog,
             reclaim_model_catalog,
             open_ai_cove,
@@ -558,6 +559,17 @@ async fn discover_model_catalog(
         .discover_model_catalog()
         .await
         .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn choose_context_window(
+    runtime: State<'_, Arc<AppRuntime>>,
+    expected_window: i64,
+    per_model: bool,
+) -> Result<catalog::CatalogStatus, String> {
+    runtime
+        .choose_context_window(expected_window, per_model)
+        .await
 }
 
 #[tauri::command]
