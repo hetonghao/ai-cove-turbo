@@ -1,0 +1,57 @@
+name: Warm Turbo Rust dependencies
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - src-tauri/Cargo.toml
+      - src-tauri/Cargo.lock
+      - rust-toolchain.toml
+      - scripts/rust-cache-key.mjs
+      - .github/actions/rust-dependencies/action.yml
+      - .github/workflows/rust-cache.yml
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      warm: ${{ steps.diff.outputs.warm }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ -z "$BEFORE" ]; then
+            echo 'warm=true' >> "$GITHUB_OUTPUT"
+          else
+            changed=$(node scripts/rust-cache-key.mjs "$BEFORE")
+            echo "warm=$changed" >> "$GITHUB_OUTPUT"
+          fi
+
+  warm:
+    needs: changes
+    if: needs.changes.outputs.warm == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-latest]
+        task: [check, bundle]
+    runs-on: ${{ matrix.os }}
+    concurrency:
+      group: turbo-rust-${{ matrix.os }}-${{ matrix.task }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-dependencies
+        with:
+          task: ${{ matrix.task }}
+          warm: 'true'

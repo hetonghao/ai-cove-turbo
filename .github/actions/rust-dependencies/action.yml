@@ -1,0 +1,62 @@
+name: Turbo Rust dependencies
+description: Restore release dependencies or populate them from main without signing
+inputs:
+  task:
+    description: check or bundle
+    required: true
+  warm:
+    description: Build missing cache entries on main
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - id: cache
+      shell: bash
+      env:
+        TASK: ${{ inputs.task }}
+      run: |
+        case "$TASK" in
+          check) profile=debug ;;
+          bundle) profile=release ;;
+          *) exit 1 ;;
+        esac
+        compiler=$(rustc -Vv | tr -d '\r' | awk '/^commit-hash:/ {print $2}')
+        test -n "$compiler"
+        fingerprint=$(node scripts/rust-cache-key.mjs)
+        echo "key=turbo-$RUNNER_OS-$RUNNER_ARCH-$profile-$compiler-$fingerprint" >> "$GITHUB_OUTPUT"
+        echo "profile=$profile" >> "$GITHUB_OUTPUT"
+
+    - id: restore
+      uses: actions/cache/restore@v5
+      with:
+        key: ${{ steps.cache.outputs.key }}
+        lookup-only: ${{ inputs.warm == 'true' }}
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          src-tauri/target/${{ steps.cache.outputs.profile }}
+
+    - if: inputs.warm == 'true' && github.ref == 'refs/heads/main' && steps.restore.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: src-tauri
+      env:
+        TASK: ${{ inputs.task }}
+        CARGO_PROFILE_DEV_DEBUG: '0'
+        CARGO_PROFILE_TEST_DEBUG: '0'
+      run: |
+        if [ "$TASK" = check ]; then
+          cargo check --locked
+          cargo test --locked --no-run
+        else
+          cargo build --locked --release
+        fi
+        cargo clean -p ai-cove-turbo
+
+    - if: inputs.warm == 'true' && github.ref == 'refs/heads/main' && steps.restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v5
+      with:
+        key: ${{ steps.cache.outputs.key }}
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          src-tauri/target/${{ steps.cache.outputs.profile }}
