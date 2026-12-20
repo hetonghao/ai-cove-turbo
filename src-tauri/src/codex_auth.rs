@@ -40,19 +40,20 @@ fn apply_forwarded_auth(headers: &mut HeaderMap, key: Option<&str>) {
     }
 }
 
-pub(super) fn effective_auth_headers(config_path: Option<&Path>) -> Option<HeaderMap> {
+pub(super) async fn effective_auth_headers(config_path: Option<&Path>) -> Option<HeaderMap> {
     let codex_home = env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .or_else(|| config_path.and_then(Path::parent).map(Path::to_path_buf))
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")))?;
     let config_path = config_path.map_or_else(|| codex_home.join("config.toml"), Path::to_path_buf);
-    let original = ORIGINAL_KEY.get_or_init(|| {
-        Mutex::new(resolve_api_key(&codex_home, &config_path).or_else(|| {
-            env::var("OPENAI_API_KEY")
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-        }))
-    });
+    let original = ORIGINAL_KEY.get_or_init(|| Mutex::new(None));
+    let missing = original.lock().ok()?.is_none();
+    if missing {
+        // 首次读取失败后允许重新发现。读取期间用户保存的密钥优先。
+        if let Some(key) = resolve_api_key(&codex_home, &config_path).await {
+            original.lock().ok()?.get_or_insert(key);
+        }
+    }
     let key = AUTH_OVERRIDE
         .get()
         .and_then(|value| value.lock().ok().and_then(|key| key.clone()))
@@ -84,12 +85,53 @@ pub(super) fn persist_api_key(config_path: &Path, key: &str) -> Result<(), Strin
     Ok(())
 }
 
-fn resolve_api_key(codex_home: &Path, config_path: &Path) -> Option<String> {
-    if let Some(env_key) = provider_env_key(config_path)
-        && let Ok(value) = env::var(env_key)
-        && !value.trim().is_empty()
+#[cfg(target_os = "macos")]
+async fn zsh_env_key(name: &str) -> Option<String> {
+    use std::{process::Stdio, time::Duration};
+    use tokio::{process::Command, time::timeout};
+
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
     {
-        return Some(value.trim().to_owned());
+        return None;
+    }
+    // 非交互 zsh 加载 .zshenv。变量名只作为参数，分隔符排除启动脚本的输出。
+    let mut command = Command::new("/bin/zsh");
+    command
+        .args([
+            "-c",
+            r#"printf '\0'; exec /usr/bin/printenv "$1""#,
+            "turbo",
+            name,
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let output = timeout(Duration::from_secs(2), command.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let marker = output.stdout.iter().rposition(|byte| *byte == 0)?;
+    let value = std::str::from_utf8(&output.stdout[marker + 1..])
+        .ok()?
+        .trim();
+    (!value.is_empty() && !value.contains(['\r', '\n'])).then(|| value.to_owned())
+}
+
+async fn resolve_api_key(codex_home: &Path, config_path: &Path) -> Option<String> {
+    if let Some(env_key) = provider_env_key(config_path) {
+        if let Ok(value) = env::var(&env_key)
+            && !value.trim().is_empty()
+        {
+            return Some(value.trim().to_owned());
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(value) = zsh_env_key(&env_key).await {
+            return Some(value);
+        }
     }
     if let Some(value) = provider_api_key(config_path)
         && !value.trim().is_empty()
@@ -154,8 +196,54 @@ mod tests {
 
     use super::{apply_forwarded_auth, resolve_api_key};
 
-    #[test]
-    fn provider_api_key_is_consumed_from_selected_provider() {
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn desktop_retries_missing_provider_key_from_zshenv() {
+        if std::env::var_os("TURBO_AUTH_TEST_CHILD").is_none() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let config = root.path().join("config.toml");
+            fs::write(
+                &config,
+                "model_provider = 'custom'\n[model_providers.custom]\nenv_key = 'TURBO_TEST_KEY'",
+            )
+            .expect("config");
+            fs::write(
+                root.path().join("fixture.zshenv"),
+                "echo startup\nexport TURBO_TEST_KEY='fixture-key'\n",
+            )
+            .expect("zshenv");
+            let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .arg("desktop_retries_missing_provider_key_from_zshenv")
+                .env_clear()
+                .env("HOME", root.path())
+                .env("ZDOTDIR", root.path())
+                .env("TURBO_AUTH_TEST_CHILD", "1")
+                .status()
+                .expect("child");
+            assert!(status.success());
+            return;
+        }
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").expect("home"));
+        let config = home.join("config.toml");
+        assert!(super::effective_auth_headers(Some(&config)).await.is_none());
+        fs::rename(home.join("fixture.zshenv"), home.join(".zshenv")).expect("install fixture");
+        let headers = super::effective_auth_headers(Some(&config))
+            .await
+            .expect("retry should resolve key");
+        assert_eq!(headers[header::AUTHORIZATION], "Bearer fixture-key");
+        assert!(!home.join("auth.json").exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn rejects_invalid_shell_variable_names() {
+        for name in ["", "-a", "1NAME", "KEY;echo", "KEY=value", "KEY\n"] {
+            assert!(super::zsh_env_key(name).await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_api_key_is_consumed_from_selected_provider() {
         let root = tempfile::tempdir().expect("tempdir");
         let config = root.path().join("config.toml");
         fs::write(
@@ -168,13 +256,13 @@ api_key = "provider-key"
         )
         .expect("config");
         assert_eq!(
-            resolve_api_key(root.path(), &config).as_deref(),
+            resolve_api_key(root.path(), &config).await.as_deref(),
             Some("provider-key")
         );
     }
 
-    #[test]
-    fn experimental_bearer_token_is_consumed_from_selected_provider() {
+    #[tokio::test]
+    async fn experimental_bearer_token_is_consumed_from_selected_provider() {
         let root = tempfile::tempdir().expect("tempdir");
         let config = root.path().join("config.toml");
         fs::write(
@@ -187,13 +275,13 @@ experimental_bearer_token = "sk-provider-token"
         )
         .expect("config");
         assert_eq!(
-            resolve_api_key(root.path(), &config).as_deref(),
+            resolve_api_key(root.path(), &config).await.as_deref(),
             Some("sk-provider-token")
         );
     }
 
-    #[test]
-    fn lowercase_apikey_auth_mode_still_uses_file_key() {
+    #[tokio::test]
+    async fn lowercase_apikey_auth_mode_still_uses_file_key() {
         let root = tempfile::tempdir().expect("tempdir");
         let config = root.path().join("config.toml");
         fs::write(&config, "preferred_auth_method = 'apikey'").expect("config");
@@ -203,13 +291,13 @@ experimental_bearer_token = "sk-provider-token"
         )
         .expect("auth");
         assert_eq!(
-            resolve_api_key(root.path(), &config).as_deref(),
+            resolve_api_key(root.path(), &config).await.as_deref(),
             Some("sk-file-token")
         );
     }
 
-    #[test]
-    fn file_api_key_is_consumed_without_persisting_a_copy() {
+    #[tokio::test]
+    async fn file_api_key_is_consumed_without_persisting_a_copy() {
         let root = tempfile::tempdir().expect("tempdir");
         let config = root.path().join("config.toml");
         fs::write(&config, "cli_auth_credentials_store = 'file'").expect("config");
@@ -219,7 +307,7 @@ experimental_bearer_token = "sk-provider-token"
         )
         .expect("auth");
         assert_eq!(
-            resolve_api_key(root.path(), &config).as_deref(),
+            resolve_api_key(root.path(), &config).await.as_deref(),
             Some("test-key")
         );
     }
@@ -250,8 +338,8 @@ experimental_bearer_token = "sk-provider-token"
         );
     }
 
-    #[test]
-    fn managed_keyring_or_oauth_auth_never_becomes_a_fake_bearer_key() {
+    #[tokio::test]
+    async fn managed_keyring_or_oauth_auth_never_becomes_a_fake_bearer_key() {
         let root = tempfile::tempdir().expect("tempdir");
         let config = root.path().join("config.toml");
         fs::write(&config, "cli_auth_credentials_store = 'auto'").expect("config");
@@ -260,11 +348,11 @@ experimental_bearer_token = "sk-provider-token"
             r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":"must-not-use"}"#,
         )
         .expect("auth");
-        assert!(resolve_api_key(root.path(), &config).is_none());
+        assert!(resolve_api_key(root.path(), &config).await.is_none());
     }
 
-    #[test]
-    fn current_codex_auth_shape_without_auth_mode_is_supported() {
+    #[tokio::test]
+    async fn current_codex_auth_shape_without_auth_mode_is_supported() {
         let root = tempfile::tempdir().expect("tempdir");
         let config = root.path().join("config.toml");
         fs::write(&config, "cli_auth_credentials_store = 'auto'").expect("config");
@@ -274,7 +362,7 @@ experimental_bearer_token = "sk-provider-token"
         )
         .expect("auth");
         assert_eq!(
-            resolve_api_key(root.path(), &config).as_deref(),
+            resolve_api_key(root.path(), &config).await.as_deref(),
             Some("test-key")
         );
     }

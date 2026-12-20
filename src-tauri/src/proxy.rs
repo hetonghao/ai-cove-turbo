@@ -64,8 +64,8 @@ mod transport_capability;
 
 use compression::CompressionScheduler;
 
-pub(crate) fn effective_auth_headers(config_path: Option<&Path>) -> Option<HeaderMap> {
-    codex_auth::effective_auth_headers(config_path)
+pub(crate) async fn effective_auth_headers(config_path: Option<&Path>) -> Option<HeaderMap> {
+    codex_auth::effective_auth_headers(config_path).await
 }
 
 pub(crate) fn persist_api_key(config_path: &Path, key: &str) -> Result<(), String> {
@@ -1175,11 +1175,10 @@ pub(crate) async fn start_proxy_with_policy(
         |parent| parent.join(transport_capability::CAPABILITY_SNAPSHOT_FILE),
     );
     let model_policy = Arc::new(model_policy);
-    let mut startup_auth_headers = if options.ai_cove_private_websocket_zstd {
-        codex_config_path
-            .as_deref()
-            .and_then(|path| codex_auth::effective_auth_headers(Some(path)))
-            .unwrap_or_default()
+    let mut startup_auth_headers = if options.ai_cove_private_websocket_zstd
+        && let Some(path) = codex_config_path.as_deref()
+    {
+        effective_auth_headers(Some(path)).await.unwrap_or_default()
     } else {
         HeaderMap::new()
     };

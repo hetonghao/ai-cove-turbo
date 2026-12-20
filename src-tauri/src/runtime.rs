@@ -1498,6 +1498,7 @@ impl AppRuntime {
     ) -> Result<DiscoveryResult, catalog_discovery::DiscoveryError> {
         let upstream = self.discovery_target()?;
         let headers = effective_auth_headers(Some(&self.paths.config_path))
+            .await
             .ok_or(catalog_discovery::DiscoveryError::MissingCredentials)?;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
