@@ -679,6 +679,21 @@ test("开机自启动保持后台且发布流程收集真实 updater 包", async
   assert.doesNotMatch(workflow, /\.exe\.zip/);
 });
 
+test("双平台检查与打包并行，全部通过才能汇总发布", async () => {
+  const workflow = await readFile(
+    new URL("../.github/workflows/desktop-release.yml", import.meta.url), "utf8",
+  );
+  const [build, assemble] = workflow.split("\n  assemble:");
+  assert.match(build, /task: \[check, bundle\]/);
+  assert.match(build, /platform: \[darwin-aarch64, windows-x86_64\]/);
+  assert.match(build, /Check and test\s+if: matrix.task == 'check'[\s\S]*npm run check\s+npm test/);
+  for (const step of ["Build Tauri bundle", "Collect release artifacts", "Upload platform artifacts"]) {
+    assert.ok(build.includes(step + "\n        if: matrix.task == 'bundle'"));
+  }
+  assert.match(assemble, /needs: build/);
+  assert.doesNotMatch(workflow, /continue-on-error: true|always\(\)/);
+});
+
 test("桌面版本和 updater endpoint 由同一编译期契约驱动", async () => {
   const packageJson = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
   const cargo = await readFile(new URL("../src-tauri/Cargo.toml", import.meta.url), "utf8");
