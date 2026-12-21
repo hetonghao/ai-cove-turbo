@@ -7,6 +7,8 @@ on:
     paths:
       - src-tauri/Cargo.toml
       - src-tauri/Cargo.lock
+      - src-tauri/tauri.conf.json
+      - package-lock.json
       - rust-toolchain.toml
       - scripts/rust-cache-key.mjs
       - .github/actions/rust-dependencies/action.yml
@@ -29,6 +31,7 @@ jobs:
         env:
           BEFORE: ${{ github.event.before }}
         run: |
+          node scripts/desktop-version.mjs
           if [ -z "$BEFORE" ]; then
             echo 'warm=true' >> "$GITHUB_OUTPUT"
           else

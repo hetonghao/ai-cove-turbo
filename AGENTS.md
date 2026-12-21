@@ -1,5 +1,11 @@
 # Turbo Agent 工作规范
 
+## 正式发版
+
+在 AI Cove 多仓库工作区，用户明确指定 Turbo 正式版本后，从平台根目录执行 `./deploy/release-all.sh turbo-publish start "$VERSION" --wait`。脚本负责改版本、测试、推送、跟踪签名构建、发布 COS 和验收。不要手工全局替换版本号、重打标签或重新上传已发布内容。
+
+干净 `main` 上全部本地提交随版推送，Agent 无需判断影响范围。未提交改动先列清单，只暂存已授权内容，核对 `turbo-publish plan "$VERSION"` 再带 `--approve <确认码>` 启动。范围变化时停下核对。中断后用 `turbo-publish status --wait` 查进度，详见 `docs/release/DESKTOP_RELEASE.md`。
+
 ## 运行中 Turbo 保护
 
 开发、调试和验证期间，现有 Turbo 进程是保护对象，优先使用只读检查、单元测试、静态检查和隔离构建完成验证。

@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
+import { desktopVersion } from "./desktop-version.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const releaseDir = path.join(root, "desktop-release");
@@ -69,17 +70,6 @@ async function findBundleArtifact(bundleDir, suffix) {
     throw new Error(`expected one ${suffix} under ${bundleDir}, found ${matches.length}`);
   }
   return matches[0];
-}
-
-async function readVersion() {
-  const packageJson = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"));
-  const cargo = await readFile(path.join(root, "src-tauri", "Cargo.toml"), "utf8");
-  const tauriConfig = JSON.parse(await readFile(path.join(root, "src-tauri", "tauri.conf.json"), "utf8"));
-  const cargoVersion = cargo.match(/^version = "([^"]+)"$/mu)?.[1];
-  if (!cargoVersion || packageJson.version !== cargoVersion || tauriConfig.version !== packageJson.version) {
-    throw new Error("Turbo desktop version facts are not aligned");
-  }
-  return packageJson.version;
 }
 
 async function ensureSigningKey() {
@@ -271,7 +261,7 @@ export async function buildLocalRelease() {
   if (process.platform !== "darwin" || process.arch !== "arm64") {
     throw new Error("local Turbo release requires an arm64 macOS host");
   }
-  const version = await readVersion();
+  const { version } = desktopVersion();
   const signing = await ensureSigningKey();
   const privateKey = (await readFile(signing.keyPath, "utf8")).trim();
   const invocation = createLocalBuildInvocation({ privateKey, publicKey: signing.publicKey });
@@ -300,7 +290,7 @@ export async function buildLocalRelease() {
 
 export async function main(args = process.argv.slice(2)) {
   if (args[0] === "assemble-ci") {
-    const version = await readVersion();
+    const { version } = desktopVersion();
     const directory = path.resolve(root, args[2] ?? "desktop-release");
     const result = await assembleCiDesktopRelease({
       version,

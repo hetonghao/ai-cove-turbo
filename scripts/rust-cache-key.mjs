@@ -6,6 +6,8 @@ import { pathToFileURL } from 'node:url';
 const inputs = [
   'src-tauri/Cargo.toml',
   'src-tauri/Cargo.lock',
+  'src-tauri/tauri.conf.json',
+  'package-lock.json',
   'rust-toolchain.toml',
   '.github/actions/rust-dependencies/action.yml',
   'scripts/rust-cache-key.mjs',
@@ -19,7 +21,13 @@ export function fingerprint(read) {
     if (path.startsWith('src-tauri/Cargo.')) {
       text = text.replace(/^name = "ai-cove-turbo"\nversion = "[^"\n]+"$/m, 'name = "ai-cove-turbo"');
     }
-    hash.update(path).update('\0').update(text).update('\0');
+    if (path === 'src-tauri/tauri.conf.json') {
+      text = JSON.stringify(JSON.parse(text).bundle?.macOS?.minimumSystemVersion);
+    }
+    if (path === 'package-lock.json') {
+      text = JSON.parse(text).packages['node_modules/@tauri-apps/cli'].version;
+    }
+    hash.update(path).update('\0').update(text ?? 'default').update('\0');
   }
   return hash.digest('hex');
 }

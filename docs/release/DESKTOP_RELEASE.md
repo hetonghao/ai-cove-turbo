@@ -2,12 +2,14 @@
 
 ## 构建平台
 
-`.github/workflows/desktop-release.yml` 使用原生 runner：
+`.github/workflows/desktop-release.yml` 使用以下原生运行器。
 
 - `macos-15`：macOS arm64
 - `windows-latest`：Windows x64
 
-每个平台先执行 `npm run check` 和 `npm test`，再执行 Tauri 构建。平台产物上传后，在 Ubuntu 汇总 job 中合并并校验 `latest.json`；Windows 的 NSIS 安装器和 updater 使用同一份 `.exe`，并随包提供 `.exe.sig`。
+两个平台分别并行执行检查测试和签名打包。每项任务在恢复 Rust 缓存前校验应用版本和标签。四项全部成功后，Ubuntu 汇总任务合并并校验 `latest.json`，上传 `ai-cove-turbo-downloads` 并发布 GitHub Release。Windows 的 NSIS 安装器和 updater 共用 `.exe` 及其 `.exe.sig`。
+
+`main` 的 `rust-cache.yml` 在依赖、工具链或缓存配置变化时预热，支持手动补齐。只改应用版本时跳过编译。macOS 发布依赖使用同一 Tauri CLI 的 `--no-bundle` 编译，按正式目标系统版本构建，不签名。保存缓存前按对应构建模式清除应用自身产物。标签任务只读缓存，缺失时从头编译。
 
 ## 签名 Secrets
 
@@ -20,7 +22,7 @@
 
 - `AI_COVE_TURBO_TAURI_SIGNING_PUBLIC_KEY`
 
-签名私钥仍需由仓库管理员在 GitHub 仓库 Secrets 中配置；对应独立公钥放入 Repository Variable，构建时注入 `TURBO_UPDATER_PUBLIC_KEY`。工作流通过 `TAURI_CONFIG` 只在正式构建启用 updater artifacts；本地开发构建不要求私钥，并在未注入公钥时显示“未配置”。
+仓库管理员在 GitHub Secrets 中配置私钥，在 Repository Variable 中配置公钥。打包步骤通过 `--config tauri-release-config.json` 注入公钥并启用更新包。本地开发构建不要求私钥，未注入公钥时显示“未配置”。
 
 ## 正式下载地址
 
@@ -30,19 +32,19 @@
 https://ai-cove.com/downloads/turbo/latest.json
 ```
 
-其中每个平台的 updater URL 固定为同目录下的文件名；安装包和签名文件也应同步到：
-
-```text
-https://ai-cove.com/downloads/turbo/
-```
-
-GitHub Actions 会生成 `ai-cove-turbo-downloads` 汇总 artifact，并在 tag 发布时附加 GitHub Release。将该目录同步到正式静态下载目录的动作需要由现有 AI Cove 发布链路承接。
+平台脚本将清单内的 updater URL 改为 `versions/<版本>/<更新包>`。官网安装包使用固定文件名和 `?channel=stable`。Node1 先上传版本文件和签名，再更新稳定别名，最后写入版本清单和根清单。
 
 ## 正式发版
 
-1. 在 `main` 上提交已通过本地检查的发布版本。推送发布提交与对应的 `turbo-v<版本>` 标签，例如 `turbo-v1.2.0`。标签推送触发 `desktop-release.yml`。
-2. 确认 Actions 的 macOS、Windows 和 Assemble 三个任务全绿，且该次运行的提交与标签一致。下载本次运行的 `ai-cove-turbo-downloads`；本地签名包不能用于正式发布。
-3. 从平台仓库根目录执行 `AI_COVE_TURBO_RELEASE_DIR=<下载目录> ./deploy/release-all.sh turbo-publish`。它先发布并验证安装包、更新包和签名，再更新稳定渠道的 `latest.json`。
+用户指定 `VERSION`（例如 `v2.4.1`）后，在 AI Cove 平台根目录执行一条命令。
+
+```bash
+./deploy/release-all.sh turbo-publish start "$VERSION" --wait
+```
+
+干净 `main` 上的全部本地提交自动随版推送，无需逐笔评估。未提交改动先列清单，仅暂存已授权内容，核对 `turbo-publish plan "$VERSION"` 后在启动命令追加 `--approve <确认码>`。版本、提交或待提交内容变化会使确认码失效。脚本在隔离目录运行版本检查和前端测试，通过后生成版本提交，原子推送 `main` 与新标签。只使用匹配该标签和提交的官方签名产物。
+
+断线后运行 `./deploy/release-all.sh turbo-publish status --wait` 接回进度。故障排除后用 `./deploy/release-all.sh turbo-publish resume --wait` 续发。`cache_mismatch` 表示全部文件内容和类型通过、缓存头未通过严格验收，禁止因此重复上传。完整说明见平台的 `deploy/docs/OPS_MANUAL.md`。
 
 ## 当前客户端接入状态
 
