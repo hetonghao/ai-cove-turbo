@@ -96,6 +96,32 @@ fn jpeg_sampling(raw: &[u8]) -> Option<SamplingFactor> {
     }
 }
 
+fn resize_attachment(img: DynamicImage, side: u32) -> DynamicImage {
+    let filter = image::imageops::FilterType::Lanczos3;
+    if !img.color().has_alpha() {
+        return img.resize(side, side, filter);
+    }
+    // Lanczos expects premultiplied colors. The encoders expect straight alpha.
+    let mut rgba = img.into_rgba8();
+    for pixel in rgba.pixels_mut() {
+        let [r, g, b, a] = pixel.0;
+        let premultiply = |v: u8| ((u16::from(v) * u16::from(a) + 127) / 255) as u8;
+        pixel.0 = [premultiply(r), premultiply(g), premultiply(b), a];
+    }
+    let mut resized = DynamicImage::ImageRgba8(rgba)
+        .resize(side, side, filter)
+        .into_rgba8();
+    for pixel in resized.pixels_mut() {
+        let [r, g, b, a] = pixel.0;
+        if a != 0 && a != 255 {
+            let alpha = u16::from(a);
+            let restore = |v: u8| ((u16::from(v) * 255 + alpha / 2) / alpha).min(255) as u8;
+            pixel.0 = [restore(r), restore(g), restore(b), a];
+        }
+    }
+    DynamicImage::ImageRgba8(resized)
+}
+
 pub(super) fn encode(
     raw: &[u8],
     mime: &'static str,
@@ -142,7 +168,7 @@ pub(super) fn encode(
             return Ok(Encoded::kept(mime, "animated"));
         }
         if limit.max_alloc.is_some_and(|max| png.total_bytes() > max) {
-            return Ok(Encoded::kept(mime, "colorType"));
+            return Err(());
         }
         Box::new(png)
     } else {
@@ -163,8 +189,8 @@ pub(super) fn encode(
     }
     let mut sampling = SamplingFactor::R_4_4_4;
     let mut orientation = image::metadata::Orientation::NoTransforms;
-    let (icc, exif) = if lossy_png {
-        // Bake the display orientation into pixels before dropping the PNG metadata.
+    let (icc, exif) = if !lossless && matches!(fmt, ImageFormat::Png | ImageFormat::WebP) {
+        // Bake the display orientation into pixels before dropping metadata.
         orientation = dec.orientation().map_err(|_| ())?;
         (None, None)
     } else if fmt == ImageFormat::Jpeg && !lossless {
@@ -211,11 +237,7 @@ pub(super) fn encode(
     img.apply_orientation(orientation);
     let resized = !lossless && w.max(h) > cfg.max_side;
     if resized {
-        img = img.resize(
-            cfg.max_side,
-            cfg.max_side,
-            image::imageops::FilterType::Lanczos3,
-        )
+        img = resize_attachment(img, cfg.max_side);
     }
     let mut out = Vec::new();
     let target = if lossless && webp && protected_png.is_none() {

@@ -366,6 +366,41 @@ async fn lossy_jpeg_keeps_metadata_and_reuses_the_first_encoding_in_history()
     Ok(())
 }
 
+#[tokio::test]
+async fn oversized_png_decode_falls_back_without_claiming_the_batch()
+-> Result<(), Box<dyn std::error::Error>> {
+    // The 5120 x 5120 RGBA16 header alone requires 200 MiB, before reading pixel data.
+    let mut request: Value = serde_json::from_slice(&fixture()?)?;
+    request["input"][1]["output"][0]["image_url"] = json!(
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAFAAAABQAEAYAAADmpa/FAAAAAElEQVQ1rwYeAAAAAElFTkSuQmCC"
+    );
+    let body = Bytes::from(serde_json::to_vec(&request)?);
+    let processor = Arc::new(Processor::default());
+    processor.configure(Settings {
+        mode: Mode::Lossy,
+        ..Settings::default()
+    });
+    let (sent, report) = processor.prepare(body.clone(), "a".into(), true).await;
+    let report = report.ok_or("missing report")?;
+    assert!(report.fallback);
+    assert_eq!(report.marker(), None);
+    assert_eq!(sent, body);
+    Ok(())
+}
+
+const AUTO_FORMATS: [(bool, &str); 2] = [(true, "image/webp"), (false, "image/jpeg")];
+
+fn decoded_attachment(
+    part: &Value,
+    mime: &str,
+) -> Result<image::DynamicImage, Box<dyn std::error::Error>> {
+    let encoded = part["image_url"]
+        .as_str()
+        .and_then(|s| s.strip_prefix(&format!("data:{mime};base64,")))
+        .ok_or("unexpected attachment format")?;
+    Ok(image::load_from_memory(&STANDARD.decode(encoded)?)?)
+}
+
 #[tokio::test(start_paused = true)]
 async fn lossy_png_keeps_orientation_and_history_bytes_after_cache_expiry()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -391,7 +426,7 @@ async fn lossy_png_keeps_orientation_and_history_bytes_after_cache_expiry()
     let history = Bytes::from(
         json!({"input":[item, {"role":"user","content":"continue"}, item]}).to_string(),
     );
-    for (webp, mime) in [(true, "image/webp"), (false, "image/jpeg")] {
+    for (webp, mime) in AUTO_FORMATS {
         let processor = Arc::new(Processor::default());
         processor.configure(Settings {
             mode: Mode::Lossy,
@@ -407,11 +442,7 @@ async fn lossy_png_keeps_orientation_and_history_bytes_after_cache_expiry()
         let first: Value = serde_json::from_slice(&first)?;
         let part = &first["input"][0]["content"][0];
         assert_eq!(part["detail"], "high");
-        let encoded = part["image_url"]
-            .as_str()
-            .and_then(|s| s.strip_prefix(&format!("data:{mime};base64,")))
-            .ok_or("unexpected format")?;
-        let decoded = image::load_from_memory(&STANDARD.decode(encoded)?)?;
+        let decoded = decoded_attachment(part, mime)?;
         assert_eq!((decoded.width(), decoded.height()), (64, 128));
         for hits in [2, 1] {
             let (next, report) = processor.prepare(history.clone(), "a".into(), webp).await;
@@ -426,14 +457,49 @@ async fn lossy_png_keeps_orientation_and_history_bytes_after_cache_expiry()
 }
 
 #[tokio::test]
-async fn auto_preserves_transparency_and_only_uses_smaller_images()
+async fn static_webp_with_metadata_respects_lossy_settings()
+-> Result<(), Box<dyn std::error::Error>> {
+    let raw = webpx::EncoderConfig::new()
+        .quality(95.0)
+        .exif(EXIF)
+        .icc_profile(b"test RGB profile")
+        .encode_rgb(&jpeg_pixels(128, 64), 128, 64, webpx::Unstoppable)?;
+    let url = format!("data:image/webp;base64,{}", STANDARD.encode(raw));
+    let body = Bytes::from(
+        json!({"input":[{"role":"user","content":[{"type":"input_image","image_url":url}]}]})
+            .to_string(),
+    );
+    let processor = Arc::new(Processor::default());
+    processor.configure(Settings {
+        mode: Mode::Lossy,
+        max_side: 64,
+        ..Settings::default()
+    });
+    let (sent, report) = processor.prepare(body, "a".into(), true).await;
+    assert_eq!(report.ok_or("missing report")?.changed, 1);
+    let sent: Value = serde_json::from_slice(&sent)?;
+    let image = decoded_attachment(&sent["input"][0]["content"][0], "image/webp")?;
+    assert_eq!((image.width(), image.height()), (32, 64));
+    Ok(())
+}
+
+#[tokio::test]
+async fn auto_keeps_alpha_in_webp_and_blends_on_white_in_jpeg()
 -> Result<(), Box<dyn std::error::Error>> {
     let processor = Arc::new(Processor::default());
     processor.configure(Settings {
         mode: Mode::Lossy,
+        max_side: 32,
         ..Settings::default()
     });
-    let pixels = image::RgbaImage::from_pixel(64, 32, image::Rgba([55, 66, 77, 128]));
+    // Hidden blue must not bleed into visible red when the image is halved.
+    let pixels = image::RgbaImage::from_fn(64, 32, |x, _| {
+        image::Rgba(if x % 2 == 0 {
+            [255, 0, 0, 255]
+        } else {
+            [0, 0, 255, 0]
+        })
+    });
     let mut raw = Vec::new();
     PngEncoder::new_with_quality(
         &mut raw,
@@ -446,21 +512,21 @@ async fn auto_preserves_transparency_and_only_uses_smaller_images()
         json!({"input":[{"role":"user","content":[{"type":"input_image","image_url":url}]}]})
             .to_string(),
     );
-    for (webp, mime) in [(true, "image/webp"), (false, "image/jpeg")] {
+    for (webp, mime) in AUTO_FORMATS {
         let (sent, report) = processor.prepare(body.clone(), "a".into(), webp).await;
         let report = report.ok_or("missing report")?;
         assert!(report.after < report.before);
         let sent_json: Value = serde_json::from_slice(&sent)?;
-        let data = sent_json["input"][0]["content"][0]["image_url"]
-            .as_str()
-            .and_then(|s| s.strip_prefix(&format!("data:{mime};base64,")))
-            .ok_or("wrong transparent image format")?;
-        let output = image::load_from_memory(&STANDARD.decode(data)?)?.into_rgba8();
+        let output = decoded_attachment(&sent_json["input"][0]["content"][0], mime)?.into_rgba8();
+        let [r, g, b, a] = output.get_pixel(16, 8).0;
+        assert!(r > 240, "hidden color bled into the foreground");
         if webp {
-            assert!(output.pixels().all(|pixel| pixel[3] == 128));
+            assert!(a.abs_diff(128) <= 1 && g < 10 && b < 10);
         } else {
-            let red = output.get_pixel(0, 0)[0];
-            assert!(red.abs_diff(155) <= 3, "expected white background");
+            assert!(
+                g.abs_diff(128) < 10 && b.abs_diff(128) < 10,
+                "expected white background"
+            );
         }
         let (again, report) = processor.prepare(sent.clone(), "a".into(), webp).await;
         assert_eq!(report.ok_or("missing report")?.changed, 0);
