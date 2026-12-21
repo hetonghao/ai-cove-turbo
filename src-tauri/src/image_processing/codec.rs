@@ -1,4 +1,4 @@
-use super::{AUTO_WEBP_QUALITY, Encoded, Format, Mode, Settings};
+use super::{Encoded, Format, Mode, Settings};
 use image::{
     AnimationDecoder, DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Limits,
     codecs::{
@@ -117,13 +117,10 @@ pub(super) fn encode(
         return Ok(Encoded::kept(mime, "threshold"));
     }
     let lossless = cfg.mode == Mode::Lossless;
-    let protected_png = if fmt == ImageFormat::Png {
+    let protected_png = if fmt == ImageFormat::Png && lossless {
         let Some(chunks) = PngChunks::read(raw) else {
             return Ok(Encoded::kept(mime, "protectedPng"));
         };
-        if chunks.keep_format && !lossless {
-            return Ok(Encoded::kept(mime, "metadata"));
-        }
         Some(chunks).filter(|chunks| chunks.keep_format)
     } else {
         None
@@ -137,20 +134,40 @@ pub(super) fn encode(
     }
     let mut limit = Limits::default();
     limit.max_alloc = Some(192 * 1024 * 1024);
-    let mut rd = reader();
-    rd.limits(limit.clone());
-    let mut dec = rd.into_decoder().map_err(|_| ())?;
-    if !matches!(
-        dec.color_type(),
-        image::ColorType::Rgb8
-            | image::ColorType::Rgba8
-            | image::ColorType::L8
-            | image::ColorType::La8
-    ) {
+    let lossy_png = fmt == ImageFormat::Png && !lossless;
+    let mut dec: Box<dyn ImageDecoder> = if lossy_png {
+        let png = image::codecs::png::PngDecoder::with_limits(Cursor::new(raw), limit.clone())
+            .map_err(|_| ())?;
+        if png.is_apng().map_err(|_| ())? {
+            return Ok(Encoded::kept(mime, "animated"));
+        }
+        if limit.max_alloc.is_some_and(|max| png.total_bytes() > max) {
+            return Ok(Encoded::kept(mime, "colorType"));
+        }
+        Box::new(png)
+    } else {
+        let mut rd = reader();
+        rd.limits(limit.clone());
+        Box::new(rd.into_decoder().map_err(|_| ())?)
+    };
+    if !lossy_png
+        && !matches!(
+            dec.color_type(),
+            image::ColorType::Rgb8
+                | image::ColorType::Rgba8
+                | image::ColorType::L8
+                | image::ColorType::La8
+        )
+    {
         return Ok(Encoded::kept(mime, "colorType"));
     }
     let mut sampling = SamplingFactor::R_4_4_4;
-    let (icc, exif) = if fmt == ImageFormat::Jpeg && !lossless {
+    let mut orientation = image::metadata::Orientation::NoTransforms;
+    let (icc, exif) = if lossy_png {
+        // Bake the display orientation into pixels before dropping the PNG metadata.
+        orientation = dec.orientation().map_err(|_| ())?;
+        (None, None)
+    } else if fmt == ImageFormat::Jpeg && !lossless {
         let options = DecoderOptions::default()
             .set_max_width(w as usize)
             .set_max_height(h as usize)
@@ -191,6 +208,7 @@ pub(super) fn encode(
     } else {
         DynamicImage::from_decoder(dec).map_err(|_| ())?
     };
+    img.apply_orientation(orientation);
     let resized = !lossless && w.max(h) > cfg.max_side;
     if resized {
         img = img.resize(
@@ -202,12 +220,7 @@ pub(super) fn encode(
     let mut out = Vec::new();
     let target = if lossless && webp && protected_png.is_none() {
         "image/webp"
-    } else if lossless
-        || cfg.format == Format::Png
-        || (cfg.format == Format::Auto
-            && img.color().has_alpha()
-            && img.to_rgba8().pixels().any(|p| p.0[3] != 255))
-    {
+    } else if lossless || cfg.format == Format::Png {
         "image/png"
     } else {
         "image/jpeg"
@@ -218,17 +231,26 @@ pub(super) fn encode(
             && img.as_luma8().is_none()
             && img.width().max(img.height()) <= 16_383
         {
-            let mut config = webpx::EncoderConfig::new().quality(f32::from(AUTO_WEBP_QUALITY));
+            let mut config = webpx::EncoderConfig::new().quality(f32::from(cfg.quality));
             if let Some(profile) = &icc {
                 config = config.icc_profile(profile.as_slice());
             }
             if let Some(metadata) = &exif {
                 config = config.exif(metadata.as_slice());
             }
-            // Only opaque images reach this branch. Keep JPEG as the fallback on failure or growth.
-            let rgb = img.into_rgb8();
-            if let Ok(bytes) =
-                config.encode_rgb(&rgb, rgb.width(), rgb.height(), webpx::Unstoppable)
+            let encoded = if img.color().has_alpha() {
+                let rgba = img.into_rgba8();
+                let result =
+                    config.encode_rgba(&rgba, rgba.width(), rgba.height(), webpx::Unstoppable);
+                img = DynamicImage::ImageRgba8(rgba);
+                result
+            } else {
+                let rgb = img.into_rgb8();
+                let result = config.encode_rgb(&rgb, rgb.width(), rgb.height(), webpx::Unstoppable);
+                img = DynamicImage::ImageRgb8(rgb);
+                result
+            };
+            if let Ok(bytes) = encoded
                 && bytes.len() < raw.len()
             {
                 return Ok(Encoded {
@@ -237,7 +259,6 @@ pub(super) fn encode(
                     reason: if resized { "resized" } else { "lossy" },
                 });
             }
-            img = DynamicImage::ImageRgb8(rgb);
         }
         if img.color().has_alpha() {
             let mut rgba = img.into_rgba8();

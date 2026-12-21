@@ -63,7 +63,6 @@ pub(crate) fn ws_metadata(payload: Vec<u8>, marker: Option<&str>) -> Vec<u8> {
     serde_json::to_vec(&obj).unwrap_or(payload)
 }
 const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
-const AUTO_WEBP_QUALITY: u8 = 88;
 const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const WORK_BUDGET: Duration = Duration::from_secs(12);
 const DEFAULT_CACHE_TTL_MINUTES: u16 = 15;
@@ -98,8 +97,8 @@ impl Default for Settings {
         Self {
             mode: Mode::Lossless,
             min_bytes: 0,
-            max_side: 2048,
-            quality: 85,
+            max_side: 1536,
+            quality: 75,
             format: Format::Auto,
             cache_ttl_minutes: DEFAULT_CACHE_TTL_MINUTES,
         }
@@ -535,8 +534,9 @@ impl Processor {
                 report.after += after;
                 report.details.push(ImageDetail {
                     quality: match result.mime {
-                        "image/jpeg" if after < before => Some(settings.quality),
-                        "image/webp" if !lossless && after < before => Some(AUTO_WEBP_QUALITY),
+                        "image/jpeg" | "image/webp" if !lossless && after < before => {
+                            Some(settings.quality)
+                        }
                         _ => None,
                     },
                     from: mime.to_owned(),

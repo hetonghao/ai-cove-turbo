@@ -6,6 +6,18 @@ use image::{
 use serde_json::json;
 const EXIF: &[u8] = b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
 
+#[test]
+fn image_preferences_default_only_missing_fields() -> Result<(), serde_json::Error> {
+    let defaults: Settings = serde_json::from_value(json!({}))?;
+    assert_eq!(defaults.mode, Mode::Lossless);
+    assert_eq!((defaults.max_side, defaults.quality), (1536, 75));
+    let saved: Settings =
+        serde_json::from_value(json!({"mode":"lossy","maxSide":2048,"quality":85}))?;
+    assert_eq!(saved.mode, Mode::Lossy);
+    assert_eq!((saved.max_side, saved.quality), (2048, 85));
+    Ok(())
+}
+
 fn fixture() -> Result<Bytes, Box<dyn std::error::Error>> {
     let mut png = Vec::new();
     let pixels: Vec<u8> = (0..256u32 * 128)
@@ -313,11 +325,22 @@ async fn lossy_jpeg_keeps_metadata_and_reuses_the_first_encoding_in_history()
     assert_eq!((report.changed, report.hits), (1, 0));
     assert_eq!(
         report.details.first().ok_or("missing detail")?.quality,
-        Some(88)
+        Some(70)
     );
     let (cached, warm) = processor.prepare(body.clone(), "a".into(), true).await;
     assert_eq!(warm.ok_or("missing WebP cache report")?.hits, 1);
     assert_eq!(cached, webp);
+    processor.configure(Settings {
+        format: Format::Auto,
+        quality: 35,
+        ..settings
+    });
+    let (lower, report) = processor.prepare(body.clone(), "a".into(), true).await;
+    assert_eq!(report.ok_or("missing changed quality report")?.hits, 0);
+    assert!(
+        lower.len() < webp.len(),
+        "WebP must use the selected quality"
+    );
     processor.configure(Settings {
         format: Format::Png,
         max_side: 32,
@@ -343,6 +366,65 @@ async fn lossy_jpeg_keeps_metadata_and_reuses_the_first_encoding_in_history()
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn lossy_png_keeps_orientation_and_history_bytes_after_cache_expiry()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut raw = Vec::new();
+    let mut encoder = PngEncoder::new_with_quality(
+        &mut raw,
+        CompressionType::Uncompressed,
+        FilterType::NoFilter,
+    );
+    encoder.set_exif_metadata(EXIF.to_vec())?;
+    encoder.write_image(
+        &jpeg_pixels(256, 128),
+        256,
+        128,
+        image::ExtendedColorType::Rgb8,
+    )?;
+    // sRGB, perceptual rendering intent, immediately after IHDR.
+    raw.splice(33..33, *b"\0\0\0\x01sRGB\0\xae\xce\x1c\xe9");
+    let url = format!("data:image/png;base64,{}", STANDARD.encode(raw));
+    let item =
+        json!({"role":"user","content":[{"type":"input_image","image_url":url,"detail":"high"}]});
+    let body = Bytes::from(json!({"input":[item]}).to_string());
+    let history = Bytes::from(
+        json!({"input":[item, {"role":"user","content":"continue"}, item]}).to_string(),
+    );
+    for (webp, mime) in [(true, "image/webp"), (false, "image/jpeg")] {
+        let processor = Arc::new(Processor::default());
+        processor.configure(Settings {
+            mode: Mode::Lossy,
+            quality: 64,
+            max_side: 128,
+            cache_ttl_minutes: 1,
+            ..Settings::default()
+        });
+        let (first, report) = processor.prepare(body.clone(), "a".into(), webp).await;
+        let report = report.ok_or("missing PNG report")?;
+        assert_eq!(report.changed, 1);
+        assert!(report.after < report.before);
+        let first: Value = serde_json::from_slice(&first)?;
+        let part = &first["input"][0]["content"][0];
+        assert_eq!(part["detail"], "high");
+        let encoded = part["image_url"]
+            .as_str()
+            .and_then(|s| s.strip_prefix(&format!("data:{mime};base64,")))
+            .ok_or("unexpected format")?;
+        let decoded = image::load_from_memory(&STANDARD.decode(encoded)?)?;
+        assert_eq!((decoded.width(), decoded.height()), (64, 128));
+        for hits in [2, 1] {
+            let (next, report) = processor.prepare(history.clone(), "a".into(), webp).await;
+            assert_eq!(report.ok_or("missing history report")?.hits, hits);
+            let next: Value = serde_json::from_slice(&next)?;
+            assert_eq!(first["input"][0], next["input"][0]);
+            assert_eq!(first["input"][0], next["input"][2]);
+            tokio::time::advance(Duration::from_secs(61)).await;
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn auto_preserves_transparency_and_only_uses_smaller_images()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -364,21 +446,26 @@ async fn auto_preserves_transparency_and_only_uses_smaller_images()
         json!({"input":[{"role":"user","content":[{"type":"input_image","image_url":url}]}]})
             .to_string(),
     );
-    let (sent, report) = processor.prepare(body, "a".into(), true).await;
-    let report = report.ok_or("missing report")?;
-    assert!(report.after < report.before);
-    let sent_json: Value = serde_json::from_slice(&sent)?;
-    let png = sent_json["input"][0]["content"][0]["image_url"]
-        .as_str()
-        .and_then(|s| s.strip_prefix("data:image/png;base64,"))
-        .ok_or("missing PNG")?;
-    assert_eq!(
-        image::load_from_memory(&STANDARD.decode(png)?)?.into_rgba8(),
-        pixels
-    );
-    let (again, report) = processor.prepare(sent.clone(), "a".into(), true).await;
-    assert_eq!(report.ok_or("missing report")?.changed, 0);
-    assert_eq!(again, sent);
+    for (webp, mime) in [(true, "image/webp"), (false, "image/jpeg")] {
+        let (sent, report) = processor.prepare(body.clone(), "a".into(), webp).await;
+        let report = report.ok_or("missing report")?;
+        assert!(report.after < report.before);
+        let sent_json: Value = serde_json::from_slice(&sent)?;
+        let data = sent_json["input"][0]["content"][0]["image_url"]
+            .as_str()
+            .and_then(|s| s.strip_prefix(&format!("data:{mime};base64,")))
+            .ok_or("wrong transparent image format")?;
+        let output = image::load_from_memory(&STANDARD.decode(data)?)?.into_rgba8();
+        if webp {
+            assert!(output.pixels().all(|pixel| pixel[3] == 128));
+        } else {
+            let red = output.get_pixel(0, 0)[0];
+            assert!(red.abs_diff(155) <= 3, "expected white background");
+        }
+        let (again, report) = processor.prepare(sent.clone(), "a".into(), webp).await;
+        assert_eq!(report.ok_or("missing report")?.changed, 0);
+        assert_eq!(again, sent);
+    }
     Ok(())
 }
 

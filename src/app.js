@@ -4310,11 +4310,11 @@
     const submit = form.querySelector("[type='submit']");
     const qualityValue = form.querySelector("[data-image-quality-value]");
     const formatHints = {
-      auto: "优先用 WebP，透明图用 PNG。",
+      auto: "优先用 WebP，转为 JPEG 时透明区域填白。",
       jpeg: "透明区域会填充为白色。",
       png: "保留透明区域，按最长边限制缩放。",
     };
-    const defaults = { mode: "lossless", minBytes: 0, maxSide: 2048, quality: 85, format: "auto", cacheTtlMinutes: 15 };
+    const defaults = { mode: "lossless", minBytes: 0, maxSide: 1536, quality: 75, format: "auto", cacheTtlMinutes: 15 };
     function drawCache() {
       const count = state.imageCacheEntries || 0;
       form.querySelector("[data-image-cache-summary]").textContent = count
@@ -4330,7 +4330,7 @@
         : "达到此大小才尝试压缩，填 0 表示不限。";
       form.querySelector("#image-format-hint").textContent = formatHints[fields.format.value];
       form.querySelector("#image-quality-hint").textContent = fields.format.value === "auto"
-        ? "WebP 质量为 88。仅回退到 JPEG 时使用此值。"
+        ? "同时用于 WebP 和 JPEG，数值越低文件通常越小。"
         : "数值越高，图片越清晰，文件通常越大。";
       fields.maxSide.disabled = !lossy;
       fields.quality.disabled = !lossy || fields.format.value === "png";
