@@ -62,9 +62,7 @@ pub(crate) fn ws_metadata(payload: Vec<u8>, marker: Option<&str>) -> Vec<u8> {
     }
     serde_json::to_vec(&obj).unwrap_or(payload)
 }
-const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
-const WORK_BUDGET: Duration = Duration::from_secs(12);
 const DEFAULT_CACHE_TTL_MINUTES: u16 = 15;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -138,11 +136,10 @@ pub(crate) struct Report {
     pub(crate) after: usize,
     pub(crate) elapsed_ms: u64,
     pub(crate) details: Vec<ImageDetail>,
-    pub(crate) fallback: bool,
 }
 impl Report {
     pub(crate) fn marker(&self) -> Option<String> {
-        if self.fallback || self.count == 0 {
+        if self.count == 0 {
             None
         } else if self.changed > 0 {
             Some(format!("v1/changed/{}", self.changed))
@@ -178,7 +175,7 @@ struct Key {
     quality: u8,
     webp: bool,
 }
-type Slot = Arc<OnceLock<Option<(Encoded, usize)>>>;
+type Slot = Arc<OnceLock<Result<(Encoded, usize), &'static str>>>;
 #[derive(Debug)]
 struct Cache {
     entries: HashMap<Key, (CacheInstant, Slot, usize)>,
@@ -344,49 +341,35 @@ impl Processor {
         body: Bytes,
         scope: String,
         webp: bool,
-    ) -> (Bytes, Option<Report>) {
+    ) -> Result<(Bytes, Option<Report>), String> {
         self.start_cleanup();
         let started = Instant::now();
-        let fallback = || {
-            Some(Report {
-                fallback: true,
-                ..Report::default()
-            })
-        };
-        let Ok(Ok(permit)) = tokio::time::timeout(
-            Duration::from_millis(250),
-            self.workers.clone().acquire_owned(),
-        )
-        .await
-        else {
-            return (body, fallback());
-        };
-        let work = Arc::clone(self);
-        let inp = body.clone();
         let cfg = *self
             .settings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let work = tokio::task::spawn_blocking(move || {
+        let permit = self
+            .workers
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| "图片处理服务已关闭")?;
+        let work = Arc::clone(self);
+        // Dropping the request also stops a running batch at the next image.
+        let (cancel, _request) = tokio::sync::oneshot::channel::<()>();
+        tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            work.prepare_sync(&inp, &scope, cfg, webp, started)
-        });
-        let Ok(result) =
-            tokio::time::timeout(WORK_BUDGET.saturating_sub(started.elapsed()), work).await
-        else {
-            return (body, fallback());
-        };
-        match result {
-            Ok(Ok((replacement, Some(mut report)))) => {
+            let (replacement, mut report) = work.prepare_sync(&body, &scope, cfg, webp, &cancel)?;
+            if let Some(report) = &mut report {
                 report.json_before = body.len();
                 report.json_after = replacement.as_ref().map_or(body.len(), Bytes::len);
                 report.elapsed_ms =
                     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                (replacement.unwrap_or(body), Some(report))
             }
-            Ok(Ok((_, None))) => (body, None),
-            _ => (body, fallback()),
-        }
+            Ok((replacement.unwrap_or(body), report))
+        })
+        .await
+        .map_err(|_| "图片处理任务异常终止")?
     }
     fn prepare_sync(
         &self,
@@ -394,12 +377,11 @@ impl Processor {
         scope: &str,
         settings: Settings,
         webp: bool,
-        start: Instant,
-    ) -> Result<(Option<Bytes>, Option<Report>), ()> {
+        cancel: &tokio::sync::oneshot::Sender<()>,
+    ) -> Result<(Option<Bytes>, Option<Report>), String> {
         let generation = self.lock_cache().generation;
-        let mut root: Value = serde_json::from_slice(body).map_err(|_| ())?;
+        let mut root: Value = serde_json::from_slice(body).map_err(|_| "请求 JSON 无法解析")?;
         let mut report = Report::default();
-        let mut cold = 0;
         let Some(items) = root.get_mut("input").and_then(Value::as_array_mut) else {
             return Ok((None, None));
         };
@@ -425,30 +407,24 @@ impl Processor {
                 if !url.starts_with("data:") {
                     continue;
                 }
-                let (tag, data) = url.split_once(',').ok_or(())?;
-                let name = tag
-                    .strip_prefix("data:")
-                    .and_then(|v| v.strip_suffix(";base64"))
-                    .ok_or(())?;
-                let mime = match name {
-                    "image/png" => "image/png",
-                    "image/jpeg" => "image/jpeg",
-                    "image/webp" => "image/webp",
-                    "image/gif" => "image/gif",
-                    _ => return Err(()),
-                };
-                if data.len() > MAX_IMAGE_BYTES.div_ceil(3) * 4
-                    || report.count >= 256
-                    || start.elapsed() > WORK_BUDGET
-                {
-                    return Err(());
+                if cancel.is_closed() {
+                    return Err("请求已取消".into());
                 }
+                let index = report.count + 1;
+                let failure = |reason: &str| format!("第 {index} 张附图{reason}");
+                let (tag, data) = url.split_once(',').ok_or_else(|| failure("数据地址无效"))?;
+                let mime = match tag {
+                    "data:image/png;base64" => "image/png",
+                    "data:image/jpeg;base64" => "image/jpeg",
+                    "data:image/webp;base64" => "image/webp",
+                    "data:image/gif;base64" => "image/gif",
+                    _ => return Err(failure("格式或编码方式不支持")),
+                };
                 let decode = || {
-                    let raw = STANDARD.decode(data).map_err(|_| ())?;
-                    if raw.len() > MAX_IMAGE_BYTES || raw.is_empty() {
-                        return Err(());
+                    if data.is_empty() {
+                        return Err("数据为空");
                     }
-                    Ok(raw)
+                    STANDARD.decode(data).map_err(|_| "的 Base64 数据无效")
                 };
                 let lossless = settings.mode == Mode::Lossless;
                 let decoded_len = data.len() / 4 * 3;
@@ -461,7 +437,11 @@ impl Processor {
                     && (decoded_len.saturating_sub(padding) < settings.min_bytes as usize
                         || matches!(mime, "image/jpeg" | "image/webp"))
                 {
-                    (Encoded::kept(mime, "policy"), decode()?.len(), false)
+                    (
+                        Encoded::kept(mime, "policy"),
+                        decode().map_err(failure)?.len(),
+                        false,
+                    )
                 } else {
                     let key = Key {
                         scope: scope.to_owned(),
@@ -469,7 +449,7 @@ impl Processor {
                         source: digest(&SHA256, data.as_bytes())
                             .as_ref()
                             .try_into()
-                            .map_err(|_| ())?,
+                            .map_err(|_| failure("缓存键生成失败"))?,
                         mime,
                         mode: settings.mode,
                         format: if lossless {
@@ -498,27 +478,20 @@ impl Processor {
                     let mut hit = true;
                     let value = slot.get_or_init(|| {
                         hit = false;
-                        cold += 1;
-                        if cold > 64 {
-                            return None;
-                        }
-                        let raw = decode().ok()?;
-                        let encoded = codec::encode(&raw, mime, settings, webp).ok()?;
-                        Some((encoded, raw.len()))
+                        let raw = decode()?;
+                        let encoded = codec::encode(&raw, mime, settings, webp)?;
+                        Ok((encoded, raw.len()))
                     });
                     let mut cache = self.lock_cache();
                     let had_entries = !cache.entries.is_empty();
-                    cache.finish(&key, &slot, value.as_ref().map(|(encoded, _)| encoded));
+                    cache.finish(&key, &slot, value.as_ref().ok().map(|(encoded, _)| encoded));
                     if had_entries && cache.entries.is_empty() {
                         self.cache_changes.send_modify(|()| {});
                     }
                     drop(cache);
-                    let (encoded, before) = value.clone().ok_or(())?;
+                    let (encoded, before) = value.clone().map_err(failure)?;
                     (encoded, before, hit)
                 };
-                if start.elapsed() > WORK_BUDGET {
-                    return Err(());
-                }
                 let after = result.bytes.as_ref().map_or(before, |v| v.len());
                 if let Some(encoded) = result.bytes {
                     part["image_url"] = Value::String(format!(
@@ -554,7 +527,9 @@ impl Processor {
         let output = if report.changed == 0 {
             None
         } else {
-            Some(Bytes::from(serde_json::to_vec(&root).map_err(|_| ())?))
+            Some(Bytes::from(
+                serde_json::to_vec(&root).map_err(|_| "压缩后的请求无法序列化")?,
+            ))
         };
         Ok((output, Some(report)))
     }

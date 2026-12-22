@@ -323,6 +323,109 @@ async fn send_create_with_size(client: &mut ClientWebSocket, bytes: usize) -> io
 }
 
 #[tokio::test]
+async fn invalid_image_stays_local_on_http_hybrid_http_and_websocket()
+-> Result<(), Box<dyn std::error::Error>> {
+    let server = FixtureServer::start(FixtureConfig {
+        private: PrivateBehavior::Stateful,
+        delay_http: false,
+    })
+    .await?;
+    let (proxy, metrics) = start_test_proxy(&server).await?;
+    let mut request = serde_json::json!({"model":"gpt-6.2-sol", "input":[{"role":"user","content":[
+        {"type":"input_image", "image_url":"data:image/png;base64,???"}
+    ]}]});
+    let response = reqwest::Client::new()
+        .post(format!("{}/responses", proxy.endpoint()))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(request.to_string())
+        .send()
+        .await?;
+    assert_eq!(response.status(), 422);
+    let error: Value = serde_json::from_slice(&response.bytes().await?)?;
+    let error = error.get("error").ok_or("missing HTTP error")?;
+    let reason = error
+        .get("message")
+        .and_then(Value::as_str)
+        .ok_or("missing local reason")?;
+    assert_eq!(
+        error.get("code").and_then(Value::as_str),
+        Some("compression_failed")
+    );
+    assert!(reason.contains("第 1 张") && reason.contains("Base64"));
+    request
+        .as_object_mut()
+        .ok_or("expected object")?
+        .insert("type".into(), serde_json::json!("response.create"));
+    let mut clients = Vec::new();
+    for transport in [
+        CapabilityTransport::HttpOnly,
+        CapabilityTransport::WebSocket,
+    ] {
+        proxy.set_capability_for_test("gpt-6.2-sol", transport);
+        let (mut client, _) = connect_local(&proxy).await?;
+        client
+            .send(Message::Text(request.to_string().into()))
+            .await?;
+        let event =
+            tokio::time::timeout(Duration::from_secs(4), next_event_value(&mut client)).await??;
+        assert_eq!(event.get("error"), Some(error));
+        clients.push(client);
+    }
+    assert_eq!(server.fixture.private_payloads().await.len(), 0);
+    assert_eq!(server.fixture.http_payloads().await.len(), 0);
+    assert_eq!(metrics.snapshot().sent_bytes, 0);
+    let records = serde_json::to_value(metrics.traffic_snapshot().recent_requests)?;
+    let records = records.as_array().ok_or("missing traffic")?;
+    assert_eq!(records.len(), 3);
+    let routes: Vec<_> = records
+        .iter()
+        .filter_map(|r| r.get("route")?.as_str())
+        .collect();
+    assert!(routes.contains(&"directHttp"));
+    assert!(routes.contains(&"hybridWs"));
+    assert!(
+        routes
+            .iter()
+            .any(|r| r.starts_with("hybrid") && r.ends_with("Http"))
+    );
+    for record in records {
+        assert_eq!(record.get("status").and_then(Value::as_u64), Some(422));
+        assert_eq!(record.get("sentBytes").and_then(Value::as_u64), Some(0));
+        assert!(
+            record
+                .get("rawBytes")
+                .and_then(Value::as_u64)
+                .is_some_and(|n| n > 0)
+        );
+        assert_eq!(
+            record.get("failureReason").and_then(Value::as_str),
+            Some(reason)
+        );
+    }
+    // A local failure must leave each connection ready for a corrected turn.
+    for mut client in clients {
+        client
+            .send(Message::Text(
+                r#"{"type":"response.create","model":"gpt-6.2-sol","input":"retry"}"#.into(),
+            ))
+            .await?;
+        let terminal = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let event = next_event_type(&mut client).await?;
+                if event != "response.created" && event != "response.output_text.delta" {
+                    return Ok::<_, io::Error>(event);
+                }
+            }
+        })
+        .await??;
+        assert_eq!(terminal, "response.completed");
+    }
+    proxy.stop().await;
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn cancel_during_image_preparation_never_submits_a_generation()
 -> Result<(), Box<dyn std::error::Error>> {
     let server = FixtureServer::start(FixtureConfig {

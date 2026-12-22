@@ -356,20 +356,14 @@ impl CapabilityCache {
             .map(|status| state.effective_status(status).transport)
     }
 
-    pub(super) fn image_webp(&self, model: &str) -> Option<bool> {
-        let state = lock(&self.0);
-        if state.expires_at.is_none_or(|v| Instant::now() >= v) {
-            return None;
-        }
-        let item = state.statuses.get(model)?;
-        if !item.allowed {
-            return None;
-        }
-        match item.image_processing.as_deref() {
-            Some("v1") => Some(false),
-            Some("v1/webp") => Some(true),
-            _ => None,
-        }
+    // AI Cove accepts WebP by default. Retain an explicit legacy format even
+    // while the transport snapshot is being refreshed.
+    pub(super) fn image_webp(&self, model: &str) -> bool {
+        lock(&self.0)
+            .statuses
+            .get(model)
+            .and_then(|item| item.image_processing.as_deref())
+            != Some("v1")
     }
 
     pub(super) fn snapshot_response(&self) -> CapabilityResponse {
@@ -433,7 +427,7 @@ impl CapabilityCache {
     }
 
     #[cfg(test)]
-    fn expire_for_test(&self) {
+    pub(super) fn expire_for_test(&self) {
         lock(&self.0).expires_at = Some(Instant::now());
     }
 
@@ -625,6 +619,19 @@ mod tests {
         assert_eq!(response.data[0].model, "gpt-5.6-sol");
         server.abort();
         Ok(())
+    }
+
+    #[test]
+    fn image_format_is_independent_of_transport_expiry() {
+        let cache = CapabilityCache::default();
+        let response = CapabilityResponse::parse(
+            br#"{"success":true,"version":1,"object":"transport_capabilities","data":[{"model":"legacy","allowed":true,"http":true,"image_processing":"v1","responses_websocket":false,"reason_code":"no_responses_websocket_channel"}]}"#,
+        ).expect("valid capability response");
+        cache.apply(&response, Duration::from_secs(30));
+        assert!(!cache.image_webp("legacy"));
+        cache.expire_for_test();
+        assert!(!cache.image_webp("legacy"));
+        assert!(cache.image_webp("unknown"));
     }
 
     #[test]

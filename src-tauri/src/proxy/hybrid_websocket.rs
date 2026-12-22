@@ -98,6 +98,45 @@ impl SendFailure {
     }
 }
 
+async fn prepare_frame(
+    context: &WorkerContext,
+    payload: Vec<u8>,
+    original_binary: bool,
+    image_work: bool,
+) -> Result<
+    (
+        private_websocket::EncodedPrivateMessage,
+        Option<crate::image_processing::Report>,
+        usize,
+    ),
+    String,
+> {
+    let (body, report) = if image_work {
+        context
+            .state
+            .prepare_images(payload.into(), &context.headers, context.model.as_deref())
+            .await?
+    } else {
+        (payload.into(), None)
+    };
+    let marker = report
+        .as_ref()
+        .and_then(crate::image_processing::Report::marker);
+    let payload = crate::image_processing::ws_metadata(body.into(), marker.as_deref());
+    let body_bytes = payload.len();
+    let frame = private_websocket::encode_outbound(
+        payload,
+        original_binary,
+        context
+            .state
+            .compression_enabled
+            .load(std::sync::atomic::Ordering::Relaxed),
+    )
+    .await
+    .map_err(|_| "WebSocket 请求帧编码失败".to_owned())?;
+    Ok((frame, report, body_bytes))
+}
+
 async fn run_websocket_worker(
     context: WorkerContext,
     mut lease: Lease,
@@ -109,32 +148,8 @@ async fn run_websocket_worker(
     let mut waiting = Vec::new();
     let mut waiting_bytes = 0usize;
     let image_work = context.state.may_prepare_images(&payload);
-    let (frame, report, body_bytes) = {
-        let readied = async {
-            let (body, report) = if image_work {
-                context
-                    .state
-                    .prepare_images(payload.into(), &context.headers, context.model.as_deref())
-                    .await
-            } else {
-                (payload.into(), None)
-            };
-            let marker = report
-                .as_ref()
-                .and_then(crate::image_processing::Report::marker);
-            let payload = crate::image_processing::ws_metadata(body.into(), marker.as_deref());
-            let body_bytes = payload.len();
-            let frame = private_websocket::encode_outbound(
-                payload,
-                original_binary,
-                context
-                    .state
-                    .compression_enabled
-                    .load(std::sync::atomic::Ordering::Relaxed),
-            )
-            .await;
-            (frame, report, body_bytes)
-        };
+    let prepared = {
+        let readied = prepare_frame(&context, payload, original_binary, image_work);
         tokio::pin!(readied);
         if !image_work {
             readied.await
@@ -150,16 +165,28 @@ async fn run_websocket_worker(
             }
         }
     };
-    let Ok(frame) = frame else {
-        send_worker_error(&events, &context, 1011, "private websocket encoding failed").await;
-        return;
+    let receipt = WebSocketSendReceipt {
+        raw_bytes: context.original.1 as u64,
+        started_at: Some(context.original.0),
+        ..WebSocketSendReceipt::default()
+    };
+    let (frame, report, body_bytes) = match prepared {
+        Ok(prepared) => prepared,
+        Err(reason) => {
+            let _ = events
+                .send(WorkerEvent::CompressionFailed {
+                    error: super::super::CompressionFailure::new(&reason),
+                    unsent: Some((Box::new(lease), receipt)),
+                })
+                .await;
+            return;
+        }
     };
     let receipt = WebSocketSendReceipt {
         body_bytes,
-        raw_bytes: context.original.1 as u64,
         sent_bytes: frame.bytes.len() as u64,
         compressed: frame.compressed,
-        started_at: Some(context.original.0),
+        ..receipt
     };
     let Some(upstream) = lease.upstream_mut() else {
         send_worker_error(&events, &context, 1011, "private websocket lease is empty").await;

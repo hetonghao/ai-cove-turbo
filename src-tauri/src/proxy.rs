@@ -1311,18 +1311,19 @@ impl ProxyState {
         body: Bytes,
         headers: &HeaderMap,
         model: Option<&str>,
-    ) -> (Bytes, Option<crate::image_processing::Report>) {
-        let Some(model) = model else {
-            return (body, None);
-        };
+    ) -> Result<(Bytes, Option<crate::image_processing::Report>), String> {
         let scope = self.capability_probe.for_headers(headers);
-        let Some(webp) = scope.cache.image_webp(model) else {
-            if scope.cache.needs_refresh_for(model) {
-                scope.refresh_for_request(&[model.to_owned()])
-            }
-            return (body, None);
-        };
+        let webp = model.is_none_or(|model| scope.cache.image_webp(model));
         self.images.prepare(body, scope.scope, webp).await
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CompressionFailure(String);
+
+impl CompressionFailure {
+    fn new(reason: &str) -> Self {
+        Self(format!("本地压缩失败，未发送请求。{reason}"))
     }
 }
 
@@ -1444,17 +1445,43 @@ async fn proxy_http_with_control(
         .flatten();
     let raw_body = prioritised.map_or(raw_body, Bytes::from);
     */
-    let (raw_body, report) =
-        if is_json
-            && (is_responses_path(&path) || path == "/v1/responses/compact")
-            && state.may_prepare_images(&raw_body)
+    let compression_failure = |reason: &str, metadata| {
+        let error = CompressionFailure::new(reason);
+        let status = StatusCode::UNPROCESSABLE_ENTITY;
+        record_http_without_stream(
+            &state.metrics,
+            started_at,
+            HttpRequestMetric {
+                path: &path,
+                status: status.as_u16(),
+                raw_bytes: raw_len,
+                sent_bytes: 0,
+                compressed: false,
+                result: traffic.result,
+                route: traffic.route,
+                failure_reason: Some(&error.0),
+            },
+            Some(metadata),
+        );
+        let body = axum::Json(
+            serde_json::json!({"error":{"code":"compression_failed", "message":error.0}}),
+        );
+        (status, axum::Extension(error), body).into_response()
+    };
+    let (raw_body, report) = if is_json
+        && (is_responses_path(&path) || path == "/v1/responses/compact")
+        && state.may_prepare_images(&raw_body)
+    {
+        match state
+            .prepare_images(raw_body, &parts.headers, metadata.model.as_deref())
+            .await
         {
-            state
-                .prepare_images(raw_body, &parts.headers, metadata.model.as_deref())
-                .await
-        } else {
-            (raw_body, None)
-        };
+            Ok(prepared) => prepared,
+            Err(reason) => return compression_failure(&reason, metadata),
+        }
+    } else {
+        (raw_body, None)
+    };
     let marker = report
         .as_ref()
         .and_then(crate::image_processing::Report::marker);
@@ -1468,24 +1495,7 @@ async fn proxy_http_with_control(
         {
             Ok(Some(compressed)) => (compressed, true),
             Ok(None) => (raw_body, false),
-            Err(()) => {
-                record_http_without_stream(
-                    &state.metrics,
-                    started_at,
-                    HttpRequestMetric {
-                        path: &path,
-                        status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                        raw_bytes: raw_len,
-                        sent_bytes: 0,
-                        compressed: false,
-                        result: traffic.result,
-                        route: traffic.route,
-                        failure_reason: None,
-                    },
-                    Some(metadata.clone()),
-                );
-                return json_error(StatusCode::INTERNAL_SERVER_ERROR, "compression failed");
-            }
+            Err(()) => return compression_failure("HTTP 请求体编码失败", metadata),
         }
     } else {
         (raw_body, false)
@@ -2956,7 +2966,7 @@ data: {"type":"response.completed"}
             max_request_body_bytes: 1024 * 1024,
         })
         .await?;
-        proxy.set_capability_for_test("fixture", CapabilityTransport::HttpOnly);
+        // Neither a cold capability cache nor an expired one may bypass image compression.
         let mut png = std::io::Cursor::new(Vec::new());
         image::RgbImage::from_pixel(256, 256, image::Rgb([41, 110, 86]))
             .write_to(&mut png, image::ImageFormat::Png)?;
@@ -2975,6 +2985,10 @@ data: {"type":"response.completed"}
             (&pictures, false, None, false),
             (&text, true, None, true),
         ] {
+            if body == &escaped_pictures {
+                proxy.set_capability_for_test("fixture", CapabilityTransport::HttpOnly);
+                proxy.current_capability_probe().cache.expire_for_test();
+            }
             enabled.store(active, Ordering::Relaxed);
             let reply = client
                 .post(format!("{}/responses", proxy.endpoint()))

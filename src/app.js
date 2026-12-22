@@ -622,7 +622,13 @@
       && Number(request?.status) === 502;
   }
 
+  function isLocalCompressionFailure(request) {
+    return request?.status === 422 && request.sentBytes === 0 && request.result === "error"
+      && request.failureStage !== "upstreamHttp";
+  }
+
   function requestFailureLabel(request) {
+    if (isLocalCompressionFailure(request)) return "本地压缩失败";
     if (isNetworkIssue(request)) return "网络异常";
     return REQUEST_FAILURE_LABELS[Number(request?.status)] ?? "请求失败";
   }
@@ -633,6 +639,7 @@
       return stage ? `${NETWORK_ERROR_MESSAGE}\n诊断阶段：${stage}` : NETWORK_ERROR_MESSAGE;
     }
     const reason = String(request?.failureReason ?? "").trim();
+    if (isLocalCompressionFailure(request)) return reason || "本地压缩失败，未发送请求。";
     if (recovering) {
       const prefix = releaseRebuild
         ? "连接正在随版本发布重建，Turbo 会自动发起恢复连接，可以忽略此错误。"

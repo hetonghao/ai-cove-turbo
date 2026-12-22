@@ -52,7 +52,7 @@ tauri-plugin-single-instance = "~2.4.5"
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
 
-# Keep multi-image requests within the same processing deadline in debug builds.
+# Keep multi-image encoding fast in debug builds.
 [profile.dev.package.libwebp-sys]
 opt-level = 3
 

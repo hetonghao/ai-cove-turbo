@@ -30,27 +30,100 @@ fn fixture() -> Result<Bytes, Box<dyn std::error::Error>> {
         &json!({"input":[{"role":"user","content":[{"type":"input_image","image_url":url,"detail":"high"}]},{"type":"function_call_output","call_id":"call1","output":[{"type":"input_image","image_url":url}]}]}),
     )?))
 }
-#[tokio::test]
-async fn image_report_includes_details_beyond_the_first_sixteen()
+#[tokio::test(start_paused = true)]
+async fn image_batch_waits_for_capacity_and_compresses_all_cold_and_repeated_images()
 -> Result<(), Box<dyn std::error::Error>> {
     let processor = Arc::new(Processor::default());
-    let mut request: Value = serde_json::from_slice(&fixture()?)?;
-    let image = request["input"][0]["content"][0].clone();
-    request["input"] = json!([{ "role": "user", "content": vec![image; 20] }]);
-    let body = Bytes::from(serde_json::to_vec(&request)?);
-    let (_, report) = processor.prepare(body, "a".into(), true).await;
+    processor.configure(Settings {
+        mode: Mode::Lossy,
+        quality: 4,
+        ..Settings::default()
+    });
+    let mut parts = Vec::new();
+    for color in 0..122u8 {
+        let mut png = Vec::new();
+        PngEncoder::new_with_quality(
+            &mut png,
+            CompressionType::Uncompressed,
+            FilterType::NoFilter,
+        )
+        .write_image(
+            &[color; 32 * 32 * 3],
+            32,
+            32,
+            image::ExtendedColorType::Rgb8,
+        )?;
+        parts.push(json!({"type":"input_image","image_url":format!("data:image/png;base64,{}", STANDARD.encode(png))}));
+    }
+    let parts: Vec<_> = parts.iter().cycle().take(257).collect();
+    let body = Bytes::from(serde_json::to_vec(
+        &json!({"input":[{"role":"user","content":parts}]}),
+    )?);
+    let permit = processor.hold_encoders_for_test().await?;
+    let task = processor.prepare(body, "a".into(), true);
+    tokio::pin!(task);
+    tokio::select! {
+        biased;
+        _ = &mut task => return Err("compression bypassed the busy workers".into()),
+        () = tokio::time::sleep(Duration::from_secs(15)) => {}
+    }
+    drop(permit);
+    let (_, report) = task.await?;
     let report = report.ok_or("missing report")?;
-    assert_eq!(report.count, 20);
+    assert_eq!((report.count, report.hits), (257, 135));
+    assert_eq!(report.marker().as_deref(), Some("v1/changed/257"));
     assert_eq!(report.details.len(), report.count);
+    assert!(
+        report
+            .details
+            .iter()
+            .all(|item| item.quality == Some(4) && item.to == "image/webp")
+    );
     Ok(())
 }
 
 #[tokio::test]
-async fn client_images_reuse_results_across_turns_and_roll_back_as_one_request()
+async fn image_larger_than_twenty_mib_is_resized_with_the_configured_quality()
+-> Result<(), Box<dyn std::error::Error>> {
+    let processor = Arc::new(Processor::default());
+    processor.configure(Settings {
+        mode: Mode::Lossy,
+        max_side: 256,
+        quality: 42,
+        ..Settings::default()
+    });
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(
+        &mut png,
+        CompressionType::Uncompressed,
+        FilterType::NoFilter,
+    )
+    .write_image(
+        &vec![82; 2800 * 2500 * 3],
+        2800,
+        2500,
+        image::ExtendedColorType::Rgb8,
+    )?;
+    assert!(png.len() > 20 * 1024 * 1024);
+    let url = format!("data:image/png;base64,{}", STANDARD.encode(png));
+    let body = Bytes::from(serde_json::to_vec(
+        &json!({"input":[{"content":[{"type":"input_image","image_url":url}]}]}),
+    )?);
+    let (sent, report) = processor.prepare(body, "a".into(), true).await?;
+    let report = report.ok_or("missing report")?;
+    let detail = report.details.first().ok_or("missing detail")?;
+    assert_eq!(detail.quality, Some(42));
+    assert_eq!(detail.reason, "resized");
+    assert!(sent.len() < 10_000);
+    Ok(())
+}
+
+#[tokio::test]
+async fn client_images_reuse_results_and_reject_invalid_data_without_caching_errors()
 -> Result<(), Box<dyn std::error::Error>> {
     let processor = Arc::new(Processor::default());
     let raw = fixture()?;
-    let (a, first) = processor.prepare(raw.clone(), "a".into(), true).await;
+    let (a, first) = processor.prepare(raw.clone(), "a".into(), true).await?;
     let first = first.ok_or("missing report")?;
     assert_eq!(first.marker().as_deref(), Some("v1/changed/2"));
     assert_eq!(first.hits, 1);
@@ -70,16 +143,16 @@ async fn client_images_reuse_results_across_turns_and_roll_back_as_one_request()
     let escaped = std::str::from_utf8(&raw)?.replace("data:", r"\u0064\u0061\u0074\u0061\u003a");
     let (b, warm) = processor
         .prepare(Bytes::from(escaped), "a".into(), true)
-        .await;
+        .await?;
     assert!(a == b, "JSON escaping changed the processed output");
     assert_eq!(warm.ok_or("missing warm")?.hits, 2);
-    let (_, isolated) = processor.prepare(raw.clone(), "b".into(), true).await;
+    let (_, isolated) = processor.prepare(raw.clone(), "b".into(), true).await?;
     assert_eq!(isolated.ok_or("missing isolated")?.hits, 1);
     processor.configure(Settings {
         min_bytes: 20_480_000,
         ..Settings::default()
     });
-    let (same, kept) = processor.prepare(raw.clone(), "a".into(), true).await;
+    let (same, kept) = processor.prepare(raw.clone(), "a".into(), true).await?;
     assert_eq!(raw, same);
     assert_eq!(
         kept.ok_or("missing kept")?.marker().as_deref(),
@@ -91,9 +164,11 @@ async fn client_images_reuse_results_across_turns_and_roll_back_as_one_request()
     let bad = Bytes::from(serde_json::to_vec(&broken)?);
     let before = processor.usage();
     for _ in 0..2 {
-        let (unchanged, err) = processor.prepare(bad.clone(), "a".into(), true).await;
-        assert!(unchanged == bad, "invalid image changed original JSON");
-        assert!(err.ok_or("missing failure")?.fallback);
+        let error = processor
+            .prepare(bad.clone(), "a".into(), true)
+            .await
+            .unwrap_err();
+        assert_eq!(error, "第 2 张附图的 Base64 数据无效");
     }
     assert_eq!(processor.usage(), before);
     let lossy = Settings {
@@ -110,7 +185,7 @@ async fn client_images_reuse_results_across_turns_and_roll_back_as_one_request()
         max_side: 2048,
         ..Settings::default()
     });
-    let (_, high) = processor.prepare(raw.clone(), "c".into(), true).await;
+    let (_, high) = processor.prepare(raw.clone(), "c".into(), true).await?;
     assert_eq!(high.ok_or("missing high")?.changed, 0);
     processor.configure(Settings {
         mode: Mode::Lossy,
@@ -118,7 +193,7 @@ async fn client_images_reuse_results_across_turns_and_roll_back_as_one_request()
         max_side: 2048,
         ..Settings::default()
     });
-    let (_, low) = processor.prepare(raw.clone(), "c".into(), true).await;
+    let (_, low) = processor.prepare(raw.clone(), "c".into(), true).await?;
     let low = low.ok_or("missing low")?;
     assert_ne!(
         low.details.first().ok_or("missing detail")?.reason,
@@ -126,14 +201,14 @@ async fn client_images_reuse_results_across_turns_and_roll_back_as_one_request()
     );
     assert_eq!(low.hits, 1);
     processor.configure(lossy);
-    let (_, scaled) = processor.prepare(raw.clone(), "c".into(), true).await;
+    let (_, scaled) = processor.prepare(raw.clone(), "c".into(), true).await?;
     assert_eq!(scaled.ok_or("missing resized")?.changed, 2);
     processor.configure(Settings {
         format: Format::Jpeg,
         quality: 60,
         ..lossy
     });
-    let (_, jpeg) = processor.prepare(raw.clone(), "c".into(), true).await;
+    let (_, jpeg) = processor.prepare(raw.clone(), "c".into(), true).await?;
     let jpeg = jpeg.ok_or("missing jpeg")?;
     assert_eq!(jpeg.changed, 2);
     assert_eq!(jpeg.hits, 1);
@@ -174,7 +249,7 @@ async fn jpeg_with_unpreservable_metadata_keeps_the_original()
         encoder.add_app_segment(segment, payload.to_vec())?;
         encoder.encode(&jpeg_pixels(128, 64), 128, 64, jpeg_encoder::ColorType::Rgb)?;
         let body = jpeg_request(&raw);
-        let (sent, report) = processor.prepare(body.clone(), "a".into(), false).await;
+        let (sent, report) = processor.prepare(body.clone(), "a".into(), false).await?;
         assert_eq!(
             report.ok_or("missing report")?.marker().as_deref(),
             Some("v1/kept")
@@ -197,7 +272,7 @@ async fn long_jpeg_is_resized_instead_of_cancelling_the_attachment_batch()
     });
     let (_, report) = processor
         .prepare(jpeg_request(&raw), "a".into(), false)
-        .await;
+        .await?;
     assert_eq!(
         report.ok_or("missing report")?.marker().as_deref(),
         Some("v1/changed/1")
@@ -247,7 +322,7 @@ async fn lossy_jpeg_respects_source_chroma_sampling_and_original_detail()
         }
         let (sent, report) = processor
             .prepare(jpeg_request(&raw), "a".into(), false)
-            .await;
+            .await?;
         assert_eq!(report.ok_or("missing report")?.changed, 1);
         let sent: Value = serde_json::from_slice(&sent)?;
         let part = &sent["input"][0]["content"][0];
@@ -289,7 +364,7 @@ async fn lossy_jpeg_keeps_metadata_and_reuses_the_first_encoding_in_history()
     let item = json!({"type":"function_call_output", "output":[{"type":"input_image", "image_url":url, "detail":"high"}]});
     let body = Bytes::from(serde_json::to_vec(&json!({"input":[item]}))?);
     let processor = Arc::new(Processor::default());
-    let (unchanged, _) = processor.prepare(body.clone(), "a".into(), true).await;
+    let (unchanged, _) = processor.prepare(body.clone(), "a".into(), true).await?;
     assert_eq!(unchanged, body);
     let settings = Settings {
         mode: Mode::Lossy,
@@ -298,7 +373,7 @@ async fn lossy_jpeg_keeps_metadata_and_reuses_the_first_encoding_in_history()
         ..Settings::default()
     };
     processor.configure(settings);
-    let (first, report) = processor.prepare(body.clone(), "a".into(), true).await;
+    let (first, report) = processor.prepare(body.clone(), "a".into(), true).await?;
     let report = report.ok_or("missing report")?;
     assert_eq!((report.changed, report.hits), (1, 0));
     assert_eq!(
@@ -310,7 +385,7 @@ async fn lossy_jpeg_keeps_metadata_and_reuses_the_first_encoding_in_history()
     let history = json!({"input":[item, {"role":"user","content":"continue"}]});
     let (next, warm) = processor
         .prepare(Bytes::from(serde_json::to_vec(&history)?), "a".into(), true)
-        .await;
+        .await?;
     assert_eq!(warm.ok_or("missing report")?.hits, 1);
     let next: Value = serde_json::from_slice(&next)?;
     assert_eq!(first["input"][0], next["input"][0]);
@@ -318,16 +393,16 @@ async fn lossy_jpeg_keeps_metadata_and_reuses_the_first_encoding_in_history()
         format: Format::Auto,
         ..settings
     });
-    let (legacy, _) = processor.prepare(body.clone(), "a".into(), false).await;
+    let (legacy, _) = processor.prepare(body.clone(), "a".into(), false).await?;
     assert_eq!(serde_json::from_slice::<Value>(&legacy)?, first);
-    let (webp, report) = processor.prepare(body.clone(), "a".into(), true).await;
+    let (webp, report) = processor.prepare(body.clone(), "a".into(), true).await?;
     let report = report.ok_or("missing WebP report")?;
     assert_eq!((report.changed, report.hits), (1, 0));
     assert_eq!(
         report.details.first().ok_or("missing detail")?.quality,
         Some(70)
     );
-    let (cached, warm) = processor.prepare(body.clone(), "a".into(), true).await;
+    let (cached, warm) = processor.prepare(body.clone(), "a".into(), true).await?;
     assert_eq!(warm.ok_or("missing WebP cache report")?.hits, 1);
     assert_eq!(cached, webp);
     processor.configure(Settings {
@@ -335,7 +410,7 @@ async fn lossy_jpeg_keeps_metadata_and_reuses_the_first_encoding_in_history()
         quality: 35,
         ..settings
     });
-    let (lower, report) = processor.prepare(body.clone(), "a".into(), true).await;
+    let (lower, report) = processor.prepare(body.clone(), "a".into(), true).await?;
     assert_eq!(report.ok_or("missing changed quality report")?.hits, 0);
     assert!(
         lower.len() < webp.len(),
@@ -346,7 +421,7 @@ async fn lossy_jpeg_keeps_metadata_and_reuses_the_first_encoding_in_history()
         max_side: 32,
         ..settings
     });
-    let (png, _) = processor.prepare(body, "a".into(), true).await;
+    let (png, _) = processor.prepare(body, "a".into(), true).await?;
     for (sent, prefix) in [
         (first, "data:image/jpeg;base64,"),
         (serde_json::from_slice(&webp)?, "data:image/webp;base64,"),
@@ -367,7 +442,7 @@ async fn lossy_jpeg_keeps_metadata_and_reuses_the_first_encoding_in_history()
 }
 
 #[tokio::test]
-async fn oversized_png_decode_falls_back_without_claiming_the_batch()
+async fn oversized_png_decode_fails_locally_with_image_index()
 -> Result<(), Box<dyn std::error::Error>> {
     // The 5120 x 5120 RGBA16 header alone requires 200 MiB, before reading pixel data.
     let mut request: Value = serde_json::from_slice(&fixture()?)?;
@@ -380,11 +455,8 @@ async fn oversized_png_decode_falls_back_without_claiming_the_batch()
         mode: Mode::Lossy,
         ..Settings::default()
     });
-    let (sent, report) = processor.prepare(body.clone(), "a".into(), true).await;
-    let report = report.ok_or("missing report")?;
-    assert!(report.fallback);
-    assert_eq!(report.marker(), None);
-    assert_eq!(sent, body);
+    let error = processor.prepare(body, "a".into(), true).await.unwrap_err();
+    assert_eq!(error, "第 2 张附图解码内存超过 192 MiB");
     Ok(())
 }
 
@@ -435,7 +507,7 @@ async fn lossy_png_keeps_orientation_and_history_bytes_after_cache_expiry()
             cache_ttl_minutes: 1,
             ..Settings::default()
         });
-        let (first, report) = processor.prepare(body.clone(), "a".into(), webp).await;
+        let (first, report) = processor.prepare(body.clone(), "a".into(), webp).await?;
         let report = report.ok_or("missing PNG report")?;
         assert_eq!(report.changed, 1);
         assert!(report.after < report.before);
@@ -445,7 +517,7 @@ async fn lossy_png_keeps_orientation_and_history_bytes_after_cache_expiry()
         let decoded = decoded_attachment(part, mime)?;
         assert_eq!((decoded.width(), decoded.height()), (64, 128));
         for hits in [2, 1] {
-            let (next, report) = processor.prepare(history.clone(), "a".into(), webp).await;
+            let (next, report) = processor.prepare(history.clone(), "a".into(), webp).await?;
             assert_eq!(report.ok_or("missing history report")?.hits, hits);
             let next: Value = serde_json::from_slice(&next)?;
             assert_eq!(first["input"][0], next["input"][0]);
@@ -475,7 +547,7 @@ async fn static_webp_with_metadata_respects_lossy_settings()
         max_side: 64,
         ..Settings::default()
     });
-    let (sent, report) = processor.prepare(body, "a".into(), true).await;
+    let (sent, report) = processor.prepare(body, "a".into(), true).await?;
     assert_eq!(report.ok_or("missing report")?.changed, 1);
     let sent: Value = serde_json::from_slice(&sent)?;
     let image = decoded_attachment(&sent["input"][0]["content"][0], "image/webp")?;
@@ -513,7 +585,7 @@ async fn auto_keeps_alpha_in_webp_and_blends_on_white_in_jpeg()
             .to_string(),
     );
     for (webp, mime) in AUTO_FORMATS {
-        let (sent, report) = processor.prepare(body.clone(), "a".into(), webp).await;
+        let (sent, report) = processor.prepare(body.clone(), "a".into(), webp).await?;
         let report = report.ok_or("missing report")?;
         assert!(report.after < report.before);
         let sent_json: Value = serde_json::from_slice(&sent)?;
@@ -528,7 +600,7 @@ async fn auto_keeps_alpha_in_webp_and_blends_on_white_in_jpeg()
                 "expected white background"
             );
         }
-        let (again, report) = processor.prepare(sent.clone(), "a".into(), webp).await;
+        let (again, report) = processor.prepare(sent.clone(), "a".into(), webp).await?;
         assert_eq!(report.ok_or("missing report")?.changed, 0);
         assert_eq!(again, sent);
     }
@@ -565,7 +637,9 @@ async fn lossless_png_shrinks_a_screenshot_without_losing_its_color_or_orientati
 
     let processor = Arc::new(Processor::default());
     for webp in [false, true] {
-        let (out, report) = processor.prepare(body.clone(), "scope".into(), webp).await;
+        let (out, report) = processor
+            .prepare(body.clone(), "scope".into(), webp)
+            .await?;
         let report = report.ok_or("missing report")?;
         assert_eq!(report.marker().as_deref(), Some("v1/changed/1"));
         assert!(report.after < raw.len());
@@ -585,7 +659,9 @@ async fn lossless_png_shrinks_a_screenshot_without_losing_its_color_or_orientati
         );
         assert!(png.windows(COLOR.len()).any(|chunk| chunk == COLOR));
 
-        let (cached, warm) = processor.prepare(body.clone(), "scope".into(), webp).await;
+        let (cached, warm) = processor
+            .prepare(body.clone(), "scope".into(), webp)
+            .await?;
         assert_eq!(cached, out);
         assert_eq!(warm.ok_or("missing cached report")?.hits, 1);
     }
@@ -600,10 +676,10 @@ async fn image_cache_renews_on_hit_and_releases_each_entry_after_its_idle_timeou
     let body = fixture()?;
     processor
         .prepare(body.clone(), "renewed".into(), true)
-        .await;
+        .await?;
     processor
         .prepare(body.clone(), "untouched".into(), true)
-        .await;
+        .await?;
     let (bytes, entries) = processor.usage();
     assert_eq!(entries, 2);
     assert!(bytes > 0);
@@ -611,14 +687,14 @@ async fn image_cache_renews_on_hit_and_releases_each_entry_after_its_idle_timeou
     tokio::time::advance(Duration::from_secs(45)).await;
     let (_, report) = processor
         .prepare(body.clone(), "renewed".into(), true)
-        .await;
+        .await?;
     assert_eq!(report.ok_or("missing cached report")?.hits, 2);
     tokio::time::sleep(Duration::from_secs(16)).await;
     assert_eq!(processor.usage(), (bytes / 2, 1));
 
     tokio::time::sleep(Duration::from_secs(45)).await;
     assert_eq!(processor.usage(), (0, 0));
-    let (_, report) = processor.prepare(body, "renewed".into(), true).await;
+    let (_, report) = processor.prepare(body, "renewed".into(), true).await?;
     assert_eq!(report.ok_or("missing cold report")?.hits, 1);
     Ok(())
 }

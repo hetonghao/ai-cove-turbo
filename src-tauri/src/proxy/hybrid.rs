@@ -146,6 +146,10 @@ enum WorkerCommand {
 }
 
 enum WorkerEvent {
+    CompressionFailed {
+        error: super::CompressionFailure,
+        unsent: Option<(Box<Lease>, WebSocketSendReceipt)>,
+    },
     ImagesPrepared(crate::image_processing::Report),
     PlatformRequestId(String),
     Message(Message),

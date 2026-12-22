@@ -122,20 +122,23 @@ fn resize_attachment(img: DynamicImage, side: u32) -> DynamicImage {
     DynamicImage::ImageRgba8(resized)
 }
 
+const DECODE_FAILED: &str = "解码失败，请检查图片是否损坏";
+const ENCODE_FAILED: &str = "编码失败";
+
 pub(super) fn encode(
     raw: &[u8],
     mime: &'static str,
     cfg: Settings,
     webp: bool,
-) -> Result<Encoded, ()> {
-    let fmt = image::guess_format(raw).map_err(|_| ())?;
+) -> Result<Encoded, &'static str> {
+    let fmt = image::guess_format(raw).map_err(|_| DECODE_FAILED)?;
     if fmt.to_mime_type() != mime {
-        return Err(());
+        return Err("格式与声明不符");
     }
     let reader = || ImageReader::with_format(Cursor::new(raw), fmt);
-    let (w, h) = reader().into_dimensions().map_err(|_| ())?;
+    let (w, h) = reader().into_dimensions().map_err(|_| DECODE_FAILED)?;
     if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 40_000_000 {
-        return Err(());
+        return Err("尺寸无效或超过 4000 万像素");
     }
     if raw.len() < cfg.min_bytes as usize
         && (cfg.mode == Mode::Lossless || w.max(h) <= cfg.max_side)
@@ -153,7 +156,7 @@ pub(super) fn encode(
     };
     if fmt == ImageFormat::WebP
         && image::codecs::webp::WebPDecoder::new(Cursor::new(raw))
-            .map_err(|_| ())?
+            .map_err(|_| DECODE_FAILED)?
             .has_animation()
     {
         return Ok(Encoded::kept(mime, "animated"));
@@ -163,18 +166,18 @@ pub(super) fn encode(
     let lossy_png = fmt == ImageFormat::Png && !lossless;
     let mut dec: Box<dyn ImageDecoder> = if lossy_png {
         let png = image::codecs::png::PngDecoder::with_limits(Cursor::new(raw), limit.clone())
-            .map_err(|_| ())?;
-        if png.is_apng().map_err(|_| ())? {
+            .map_err(|_| DECODE_FAILED)?;
+        if png.is_apng().map_err(|_| DECODE_FAILED)? {
             return Ok(Encoded::kept(mime, "animated"));
         }
         if limit.max_alloc.is_some_and(|max| png.total_bytes() > max) {
-            return Err(());
+            return Err("解码内存超过 192 MiB");
         }
         Box::new(png)
     } else {
         let mut rd = reader();
         rd.limits(limit.clone());
-        Box::new(rd.into_decoder().map_err(|_| ())?)
+        Box::new(rd.into_decoder().map_err(|_| DECODE_FAILED)?)
     };
     if !lossy_png
         && !matches!(
@@ -191,7 +194,7 @@ pub(super) fn encode(
     let mut orientation = image::metadata::Orientation::NoTransforms;
     let (icc, exif) = if !lossless && matches!(fmt, ImageFormat::Png | ImageFormat::WebP) {
         // Bake the display orientation into pixels before dropping metadata.
-        orientation = dec.orientation().map_err(|_| ())?;
+        orientation = dec.orientation().map_err(|_| DECODE_FAILED)?;
         (None, None)
     } else if fmt == ImageFormat::Jpeg && !lossless {
         let options = DecoderOptions::default()
@@ -199,8 +202,8 @@ pub(super) fn encode(
             .set_max_height(h as usize)
             .set_strict_mode(false);
         let mut jpeg = JpegDecoder::new_with_options(ZCursor::new(raw), options);
-        jpeg.decode_headers().map_err(|_| ())?;
-        let info = jpeg.info().ok_or(())?;
+        jpeg.decode_headers().map_err(|_| DECODE_FAILED)?;
+        let info = jpeg.info().ok_or("缺少图片数据")?;
         let icc = jpeg.icc_profile();
         if info.components > 3
             || info.multi_picture_information.is_some()
@@ -215,24 +218,27 @@ pub(super) fn encode(
         (icc, info.exif_data)
     } else {
         if protected_png.is_none()
-            && (dec.icc_profile().map_err(|_| ())?.is_some()
-                || dec.exif_metadata().map_err(|_| ())?.is_some())
+            && (dec.icc_profile().map_err(|_| DECODE_FAILED)?.is_some()
+                || dec.exif_metadata().map_err(|_| DECODE_FAILED)?.is_some())
         {
             return Ok(Encoded::kept(mime, "metadata"));
         }
         (None, None)
     };
     let mut img = if fmt == ImageFormat::Gif {
-        let mut gif = GifDecoder::new(Cursor::new(raw)).map_err(|_| ())?;
-        gif.set_limits(limit).map_err(|_| ())?;
+        let mut gif = GifDecoder::new(Cursor::new(raw)).map_err(|_| DECODE_FAILED)?;
+        gif.set_limits(limit).map_err(|_| DECODE_FAILED)?;
         let mut frames = gif.into_frames();
-        let first = frames.next().ok_or(())?.map_err(|_| ())?;
+        let first = frames
+            .next()
+            .ok_or("缺少图片数据")?
+            .map_err(|_| DECODE_FAILED)?;
         if frames.next().is_some() {
             return Ok(Encoded::kept(mime, "animated"));
         }
         DynamicImage::ImageRgba8(first.into_buffer())
     } else {
-        DynamicImage::from_decoder(dec).map_err(|_| ())?
+        DynamicImage::from_decoder(dec).map_err(|_| DECODE_FAILED)?
     };
     img.apply_orientation(orientation);
     let resized = !lossless && w.max(h) > cfg.max_side;
@@ -272,9 +278,8 @@ pub(super) fn encode(
                 img = DynamicImage::ImageRgb8(rgb);
                 result
             };
-            if let Ok(bytes) = encoded
-                && bytes.len() < raw.len()
-            {
+            let bytes = encoded.map_err(|_| "的 WebP 编码失败")?;
+            if bytes.len() < raw.len() {
                 return Ok(Encoded {
                     mime: "image/webp",
                     bytes: Some(Arc::from(bytes)),
@@ -302,19 +307,23 @@ pub(super) fn encode(
             encoder.set_optimized_huffman_tables(true);
         }
         if let Some(profile) = icc {
-            encoder.add_icc_profile(&profile).map_err(|_| ())?;
+            encoder
+                .add_icc_profile(&profile)
+                .map_err(|_| ENCODE_FAILED)?;
         }
         if let Some(metadata) = exif {
-            encoder.add_exif_metadata(&metadata).map_err(|_| ())?;
+            encoder
+                .add_exif_metadata(&metadata)
+                .map_err(|_| ENCODE_FAILED)?;
         }
-        let width = u16::try_from(img.width()).map_err(|_| ())?;
-        let height = u16::try_from(img.height()).map_err(|_| ())?;
+        let width = u16::try_from(img.width()).map_err(|_| ENCODE_FAILED)?;
+        let height = u16::try_from(img.height()).map_err(|_| ENCODE_FAILED)?;
         if let Some(gray) = img.as_luma8() {
             encoder.encode(gray, width, height, ColorType::Luma)
         } else {
             encoder.encode(&img.into_rgb8(), width, height, ColorType::Rgb)
         }
-        .map_err(|_| ())?;
+        .map_err(|_| ENCODE_FAILED)?;
     } else if target == "image/webp" {
         let pixels = img.to_rgba8();
         WebPEncoder::new_lossless(&mut out)
@@ -324,15 +333,19 @@ pub(super) fn encode(
                 img.height(),
                 image::ExtendedColorType::Rgba8,
             )
-            .map_err(|_| ())?;
+            .map_err(|_| ENCODE_FAILED)?;
     } else {
         let mut encoder =
             PngEncoder::new_with_quality(&mut out, CompressionType::Best, FilterType::Adaptive);
         if let Some(profile) = icc {
-            encoder.set_icc_profile(profile).map_err(|_| ())?;
+            encoder
+                .set_icc_profile(profile)
+                .map_err(|_| ENCODE_FAILED)?;
         }
         if let Some(metadata) = exif {
-            encoder.set_exif_metadata(metadata).map_err(|_| ())?;
+            encoder
+                .set_exif_metadata(metadata)
+                .map_err(|_| ENCODE_FAILED)?;
         }
         encoder
             .write_image(
@@ -341,10 +354,10 @@ pub(super) fn encode(
                 img.height(),
                 img.color().into(),
             )
-            .map_err(|_| ())?;
+            .map_err(|_| ENCODE_FAILED)?;
     }
     if let Some(original) = protected_png {
-        let new = PngChunks::read(&out).ok_or(())?;
+        let new = PngChunks::read(&out).ok_or("PNG 编码结果无效")?;
         // Replace only pixel data, and only when the full PNG header still agrees.
         // This keeps color and orientation chunks byte for byte.
         if original.before_idat.first_chunk::<33>() != new.before_idat.first_chunk::<33>() {

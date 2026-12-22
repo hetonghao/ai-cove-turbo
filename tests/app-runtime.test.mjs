@@ -2178,6 +2178,17 @@ test("认证失败列表只显示短标签，hover 保留上游原因且不归�
   assert.doesNotMatch(requestStream.innerHTML, /检查 API 密钥/);
 });
 
+test("本地压缩失败显示出错的附图和未发送状态，区分上游 422", async () => {
+  const failure = { id: 1, timestampMs: 1000, status: 422, result: "error", path: "/v1/responses",
+    transport: "HTTP", route: "directHttp", rawBytes: 1000, sentBytes: 0,
+    failureReason: "本地压缩失败，未发送请求。第 2 张附图的 Base64 数据无效" };
+  const { requestStream } = await liveTailHarness({ recentRequests: [failure] });
+  assert.match(requestStream.innerHTML, /本地压缩失败，未发送请求。第 2 张附图的 Base64 数据无效/);
+  assert.doesNotMatch(requestStream.innerHTML, /上游返回状态码|上游原因|网络异常/);
+  const remote = await liveTailHarness({ recentRequests: [{ ...failure, sentBytes: 500, failureReason: "invalid argument" }] });
+  assert.match(remote.requestStream.innerHTML, /上游返回状态码 422/);
+});
+
 test("请求详情显示真实首帧/耗时并移除首字指标", async () => {
   const { requestStream } = await liveTailHarness({
     recentRequests: [{

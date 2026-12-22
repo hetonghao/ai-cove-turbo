@@ -102,6 +102,18 @@ pub(super) async fn handle_worker_event(
         return super::transport_fallback::handle_stopped_worker(client).await;
     };
     match event {
+        WorkerEvent::CompressionFailed { error, unsent } => {
+            active.take();
+            session.clear_pending_deepseek_tool_calls();
+            session.abort_http_continuation();
+            if let Some((lease, receipt)) = unsent {
+                session.websocket_receipt = Some(receipt);
+                record_websocket_outcome(session, 422, Some(&error.0));
+                session.ready = Some(*lease);
+                session.observe_idle().await;
+            }
+            send_error(client, "compression_failed", &error.0).await
+        }
         WorkerEvent::ImagesPrepared(report) => {
             if let Some(meta) = session.request_metadata.as_mut() {
                 meta.image_compression = Some(report);

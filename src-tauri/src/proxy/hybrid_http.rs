@@ -165,6 +165,18 @@ async fn run_http_worker(
     };
     if !response.status().is_success() {
         control.complete();
+        if let Some(error) = response
+            .extensions()
+            .get::<super::super::CompressionFailure>()
+        {
+            let _ = events
+                .send(WorkerEvent::CompressionFailed {
+                    error: error.clone(),
+                    unsent: None,
+                })
+                .await;
+            return;
+        }
         let status = response.status().as_u16();
         let message = format!("HTTP upstream returned status {status}");
         let error = if super::super::is_context_length_exceeded(status) {
