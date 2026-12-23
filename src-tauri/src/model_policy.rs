@@ -135,22 +135,6 @@ impl ModelPolicy {
             .unwrap_or(self.default)
     }
 
-    pub(super) fn transport_for_payload(&self, payload: &[u8]) -> Transport {
-        let model = Self::model_from_payload(payload);
-        self.transport_for(model.as_deref())
-    }
-
-    pub(super) fn model_from_payload(payload: &[u8]) -> Option<String> {
-        serde_json::from_slice::<serde_json::Value>(payload)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("model")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            })
-    }
-
     pub(super) fn model_slugs(&self) -> Vec<String> {
         let mut models = self.models.keys().cloned().collect::<Vec<_>>();
         models.sort_unstable();
@@ -442,10 +426,7 @@ mod tests {
     fn auto_policy_remains_auto_without_capability_override() {
         let policy = ModelPolicy::default();
 
-        assert_eq!(
-            policy.transport_for_payload(br#"{"model":"gpt"}"#),
-            Transport::Auto
-        );
+        assert_eq!(policy.transport_for(Some("gpt")), Transport::Auto);
     }
 
     #[test]

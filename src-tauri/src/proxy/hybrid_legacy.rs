@@ -120,6 +120,7 @@ async fn take_private(session: &mut Session) -> Option<super::super::hybrid_pool
 }
 
 async fn connect_standard(session: &Session) -> Option<ClientWebSocket> {
+    const UPSTREAM_RESPONSE_LIMIT: usize = 128 * 1024 * 1024;
     let target_uri = session.target.as_str().parse().ok()?;
     let outbound = super::super::build_websocket_request(
         axum::http::Method::GET,
@@ -140,7 +141,7 @@ async fn connect_standard(session: &Session) -> Option<ClientWebSocket> {
         WebSocketStream::from_raw_socket(
             super::TokioIo::new(upgraded),
             Role::Client,
-            Some(WebSocketConfig::default().max_message_size(Some(super::WEBSOCKET_MESSAGE_LIMIT))),
+            Some(WebSocketConfig::default().max_message_size(Some(UPSTREAM_RESPONSE_LIMIT))),
         )
         .await,
     )

@@ -119,7 +119,6 @@ impl LiveContext<'_> {
                 ai_cove_private_websocket_zstd: websocket_enabled,
                 metrics: Arc::clone(&metrics),
                 listen_port: 0,
-                max_request_body_bytes: 128 * 1024 * 1024,
             })
             .await
             .map_err(benchmark_error)?;

@@ -6,7 +6,6 @@ use super::types::{ArtifactMetadata, FixtureMetadata, StrategyConstants};
 const MAX_OUTPUT_TOKENS: u64 = 16;
 const COMPRESSION_LEVEL: u8 = 3;
 const MIN_COMPRESSION_INPUT_BYTES: u64 = 1_024;
-const MAX_REQUEST_BODY_BYTES: u64 = 128 * 1024 * 1024;
 const REFERENCE_UPLINK_MBPS: f64 = 10.0;
 
 pub(super) fn metadata(settings: &BenchmarkSettings) -> ArtifactMetadata {
@@ -64,7 +63,7 @@ pub(super) const fn strategy_constants() -> StrategyConstants {
         max_output_tokens: MAX_OUTPUT_TOKENS,
         compression_level: COMPRESSION_LEVEL,
         min_compression_input_bytes: MIN_COMPRESSION_INPUT_BYTES,
-        max_request_body_bytes: MAX_REQUEST_BODY_BYTES,
+        max_request_body_bytes: None,
         reference_uplink_mbps: REFERENCE_UPLINK_MBPS,
     }
 }

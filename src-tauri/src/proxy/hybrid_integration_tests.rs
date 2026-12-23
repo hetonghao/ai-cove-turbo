@@ -23,6 +23,9 @@ type ClientWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 #[path = "hybrid_continuation_tests.rs"]
 mod continuation_tests;
 
+#[path = "large_request_tests.rs"]
+mod large_request_tests;
+
 #[path = "hybrid_legacy_integration_tests.rs"]
 mod legacy_integration_tests;
 
@@ -164,7 +167,6 @@ async fn start_test_proxy_with_policy(
         ai_cove_private_websocket_zstd: true,
         metrics: Arc::clone(&metrics),
         listen_port: 0,
-        max_request_body_bytes: 64 * 1024 * 1024,
     };
     let policy_path = policy_path.unwrap_or_else(|| server.directory.path().join("policy.json"));
     let policy = crate::proxy::ModelPolicyStore::new(policy_path);

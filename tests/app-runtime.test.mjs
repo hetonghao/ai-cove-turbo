@@ -2178,6 +2178,24 @@ test("认证失败列表只显示短标签，hover 保留上游原因且不归�
   assert.doesNotMatch(requestStream.innerHTML, /检查 API 密钥/);
 });
 
+test("本机接收中断、读取失败及旧版误报的 413 都与上游 413 分开显示", async () => {
+  const base = { timestampMs: 1000, result: "error", path: "/v1/responses", transport: "HTTP",
+    route: "directHttp", rawBytes: 2, sentBytes: 0, failureStage: "localRequestBody" };
+  const { requestStream } = await liveTailHarness({ recentRequests: [
+    { ...base, id: 1, status: 499, failureReason: "客户端在请求发送完成前断开了连接。" },
+    { ...base, id: 2, status: 400, failureReason: "Turbo 未能完整读取本地请求。" },
+    { ...base, id: 3, status: 413, rawBytes: 0, failureStage: undefined, failureReason: "local request body limit exceeded" },
+    { ...base, id: 4, status: 413, rawBytes: 5000, sentBytes: 1000, failureStage: "upstreamHttp", failureReason: "HTTP upstream returned status 413" },
+  ] });
+  const rows = requestStream.innerHTML.match(/<tr\b.*?<\/tr>/g) ?? [];
+  assert.equal(rows.length, 4);
+  assert.match(rows[0], /本地接收中断.*客户端在请求发送完成前断开了连接。.*已接收 2 B，未转发到上游/);
+  assert.match(rows[1], /本地读取失败.*Turbo 未能完整读取本地请求/);
+  assert.match(rows[2], /本地读取失败.*旧版 Turbo.*未转发到上游/);
+  for (const row of rows.slice(0, 3)) assert.doesNotMatch(row, /上游返回状态码|上游原因|网络异常|内容过大/);
+  assert.match(rows[3], /内容过大.*上游返回状态码 413/);
+});
+
 test("本地压缩失败显示出错的附图和未发送状态，区分上游 422", async () => {
   const failure = { id: 1, timestampMs: 1000, status: 422, result: "error", path: "/v1/responses",
     transport: "HTTP", route: "directHttp", rawBytes: 1000, sentBytes: 0,

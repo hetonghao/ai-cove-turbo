@@ -58,7 +58,7 @@ use session::Session;
 type ClientWebSocket = WebSocketStream<TokioIo<Upgraded>>;
 type PrivateWebSocket = private_websocket::PrivateUpstream;
 
-const WEBSOCKET_MESSAGE_LIMIT: usize = 128 * 1024 * 1024;
+// 只影响上游传输方式。完整的大请求仍通过 HTTP 压缩并返回到同一条本地连接。
 const MAX_HYBRID_WEBSOCKET_REQUEST_BYTES: usize = 15 * 1024 * 1024;
 
 pub(super) fn spawn(state: ProxyState, request: &mut AxumRequest, target: Url, path: String) {
@@ -94,8 +94,8 @@ async fn run_after_upgrade(
         return;
     };
     let config = WebSocketConfig::default()
-        .max_message_size(Some(WEBSOCKET_MESSAGE_LIMIT))
-        .max_frame_size(Some(WEBSOCKET_MESSAGE_LIMIT));
+        .max_message_size(None)
+        .max_frame_size(None);
     let client =
         WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config)).await;
     let mut session = Session::open(state, client_headers, request_uri, target, path).await;

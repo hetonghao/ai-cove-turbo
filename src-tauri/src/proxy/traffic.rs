@@ -149,6 +149,7 @@ impl RequestEvent {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RequestMetadata {
+    pub(crate) failure_stage: Option<FailureStage>,
     pub(crate) body_bytes: Option<usize>,
     pub(crate) image_compression: Option<crate::image_processing::Report>,
     pub(crate) platform_request_id: Option<String>,
@@ -513,9 +514,9 @@ impl TrafficStore {
             route: record.route,
             failure_phase: record.failure_phase,
             failure_reason: record.failure_reason.map(str::to_owned),
-            failure_stage: super::network_diagnostics::failure_stage_from_reason(
-                record.failure_reason,
-            ),
+            failure_stage: metadata.as_ref().and_then(|m| m.failure_stage).or_else(|| {
+                super::network_diagnostics::failure_stage_from_reason(record.failure_reason)
+            }),
             first_frame_ms,
             first_token_ms,
             duration_ms,

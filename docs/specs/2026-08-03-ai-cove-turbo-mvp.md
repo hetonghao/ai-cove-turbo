@@ -105,7 +105,7 @@ Turbo 以 AI Cove 为主要兼容上游。用户可以继续使用其他 HTTPS �
 - 默认上游是 AI Cove API。其他 HTTPS 上游允许在持续警告和首次确认后使用。
 - 回环地址不能作为导入上游，以免 Turbo 把请求转发回自身。
 - HTTP 压缩只针对符合条件、尚未编码的 JSON 请求体，并且仅在 zstd 结果更小时启用；初始压缩等级为 3。
-- MVP 请求体上限为 128 MiB。
+- 本机 HTTP 和 WebSocket 入口接收完整请求，对压缩前的请求体、消息和单帧均不设固定大小上限。大请求可通过 HTTP 发送到上游，客户端继续使用原 WebSocket 会话。
 - 认证、模型选择和 AI Cove 端到端自定义头会被转发；hop-by-hop 头按出站协议过滤或重建。
 - SSE 响应逐步流式透传，不做整段缓冲。
 - 标准 Responses WebSocket 回退路径透明转发并保留 Codex 原始 `permessage-deflate` 协商；私有模式的 Codex→Turbo 回环腿明确不返回 `Sec-WebSocket-Extensions`，Turbo→AI Cove 私有腿也不提出该扩展，避免 zstd envelope 被二次压缩。
@@ -129,7 +129,7 @@ Turbo 以 AI Cove 为主要兼容上游。用户可以继续使用其他 HTTPS �
 
 - 测试只断言外部可观察行为，不绑定内部函数结构。高质量测试从三个最高层 seam 之一进入，观察配置、网络、进程或更新包结果。
 - 配置接管与恢复 seam 覆盖默认路径发现、解析失败、Provider 选择、最小字段修改、原子写入、正常恢复、残留状态修复和外部编辑冲突。
-- 本地 HTTP/WebSocket 代理 seam 覆盖回环绑定、动态端口、健康后写配置、可压缩与不可压缩请求、zstd 行为、请求体上限、header 转发、hop-by-hop 过滤、SSE 流式透传、WebSocket Upgrade、私有握手不提出/不接受 `permessage-deflate`、拒绝私有能力后的透明协商恢复和 HTTP 回退。
+- 本地 HTTP/WebSocket 代理 seam 覆盖回环绑定、动态端口、健康后写配置、可压缩与不可压缩请求、zstd 行为、超过 128 MiB 的本地请求、上传中断、header 转发、hop-by-hop 过滤、SSE 流式透传、WebSocket Upgrade、私有握手不提出/不接受 `permessage-deflate`、拒绝私有能力后的透明协商恢复和 HTTP 回退。
 - 桌面生命周期与更新 seam 覆盖首次启动默认值、托盘/菜单栏行为、隐藏窗口与退出的区别、开机自启动、Dock 可见性、Codex Desktop 检测与安全重启、更新清单解析、签名拒绝、下载/安装进度、应用重启和跨平台打包。
 - 配置测试使用临时用户目录和代表性 TOML fixture，检查最终文件和恢复状态，不测试私有解析辅助函数。
 - 代理测试使用本地 HTTP、SSE、WebSocket 模拟上游，从公共监听入口发请求，并观察两端真实字节与 header。

@@ -46,7 +46,8 @@ fn repair_input(input: &mut Vec<Value>, cached_calls: &[Value]) -> bool {
     let output_ids = call_ids(input, &["function_call_output", "custom_tool_call_output"]);
     let mut present_call_ids = call_ids(input, &["function_call", "custom_tool_call"]);
     let cache_by_id = cached_call_map(cached_calls);
-    let source = input.clone();
+    // 历史消息可能包含整批 Base64 附图。重排时移动消息，避免深拷贝。
+    let source = std::mem::take(input);
     let mut repaired = Vec::with_capacity(source.len() + cache_by_id.len());
     let mut changed = false;
     for item in source {
@@ -79,11 +80,8 @@ fn repair_input(input: &mut Vec<Value>, cached_calls: &[Value]) -> bool {
         }
         repaired.push(item);
     }
-    if !changed {
-        return false;
-    }
     *input = repaired;
-    true
+    changed
 }
 
 fn call_ids(input: &[Value], types: &[&str]) -> HashSet<String> {

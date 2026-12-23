@@ -627,7 +627,15 @@
       && request.failureStage !== "upstreamHttp";
   }
 
+  function isLocalBodyReadFailure(request) {
+    return request?.result === "error" && request.sentBytes === 0 && (
+      request.failureStage === "localRequestBody"
+      || (!request.failureStage && request.status === 413 && request.failureReason === "local request body limit exceeded")
+    );
+  }
+
   function requestFailureLabel(request) {
+    if (isLocalBodyReadFailure(request)) return request.status === 499 ? "本地接收中断" : "本地读取失败";
     if (isLocalCompressionFailure(request)) return "本地压缩失败";
     if (isNetworkIssue(request)) return "网络异常";
     return REQUEST_FAILURE_LABELS[Number(request?.status)] ?? "请求失败";
@@ -639,6 +647,10 @@
       return stage ? `${NETWORK_ERROR_MESSAGE}\n诊断阶段：${stage}` : NETWORK_ERROR_MESSAGE;
     }
     const reason = String(request?.failureReason ?? "").trim();
+    if (isLocalBodyReadFailure(request)) {
+      if (!request.failureStage) return "旧版 Turbo 未能完整读取请求，未转发到上游。";
+      return (reason || "本地请求读取失败。") + "\n已接收 " + telemetry.formatBytes(request.rawBytes) + "，未转发到上游。";
+    }
     if (isLocalCompressionFailure(request)) return reason || "本地压缩失败，未发送请求。";
     if (recovering) {
       const prefix = releaseRebuild
@@ -3537,7 +3549,7 @@
     const releaseRebuild = recovering && status === 1012 && request.failureReason === "service restarting";
     const failed = request.result === "error" && !recovering;
     const route = REQUEST_ROUTE_LABELS[request.route];
-    const protocol = route ?? request.transport;
+    const protocol = isLocalBodyReadFailure(request) ? "HTTP" : route ?? request.transport;
     const networkIssue = isNetworkIssue(request);
     const detail = requestFailureDetail(request, { releaseRebuild, recovering });
     const tooltipId = requestDetailTooltipId(request.id);

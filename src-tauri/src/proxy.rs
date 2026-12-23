@@ -12,7 +12,7 @@ use std::{
 
 use axum::{
     Router,
-    body::{Body, Bytes, to_bytes},
+    body::{Body, Bytes},
     extract::{Request as AxumRequest, State},
     http::{HeaderMap, HeaderName, Method, Response, StatusCode, Uri, Version, header},
     response::IntoResponse,
@@ -56,6 +56,7 @@ mod private_websocket;
 #[cfg(test)]
 #[path = "proxy/private_websocket_benchmark.rs"]
 pub(crate) mod private_websocket_benchmark;
+mod request_body;
 mod session_name_hint;
 mod timing;
 pub(crate) mod traffic;
@@ -89,7 +90,6 @@ use private_websocket::{
     encode_private_message,
 };
 
-const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 128 * 1024 * 1024;
 const SESSION_NAME_HINT_LIMIT: usize = 256;
 pub(crate) const MIN_COMPRESSION_INPUT_BYTES: usize = 1024;
 const PRIVATE_TLS_SESSION_CACHE_SIZE: usize = 256;
@@ -127,7 +127,6 @@ pub(crate) struct ProxyOptions {
     pub(crate) ai_cove_private_websocket_zstd: bool,
     pub(crate) metrics: Arc<Metrics>,
     pub(crate) listen_port: u16,
-    pub(crate) max_request_body_bytes: usize,
 }
 
 #[derive(Debug, Default)]
@@ -975,7 +974,6 @@ struct ProxyState {
     client: reqwest::Client,
     websocket_client: WebSocketClient,
     hybrid_pool: hybrid_pool::HybridPool,
-    max_request_body_bytes: usize,
     model_policy: Arc<model_policy::ModelPolicyStore>,
     capability_cache: Arc<transport_capability::CapabilityCache>,
     capability_probe: CapabilityProbe,
@@ -1233,11 +1231,6 @@ pub(crate) async fn start_proxy_with_policy(
         client,
         websocket_client: Client::builder(TokioExecutor::new()).build(websocket_connector),
         hybrid_pool: hybrid_pool.clone(),
-        max_request_body_bytes: if options.max_request_body_bytes == 0 {
-            DEFAULT_MAX_REQUEST_BODY_BYTES
-        } else {
-            options.max_request_body_bytes
-        },
         model_policy: Arc::clone(&model_policy),
         capability_cache: Arc::clone(&capability_cache),
         capability_probe: capability_probe.clone(),
@@ -1403,24 +1396,32 @@ async fn proxy_http_with_control(
     let started_at = Instant::now();
     let (parts, body) = request.into_parts();
     let path = parts.uri.path().to_owned();
-    let raw_body = to_bytes(body, state.max_request_body_bytes).await;
-    let Ok(raw_body) = raw_body else {
-        record_http_without_stream(
-            &state.metrics,
-            started_at,
-            HttpRequestMetric {
-                path: &path,
-                status: StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
-                raw_bytes: 0,
-                sent_bytes: 0,
-                compressed: false,
-                result: traffic.result,
-                route: traffic.route,
-                failure_reason: Some("local request body limit exceeded"),
-            },
-            None,
-        );
-        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+    let raw_body = match request_body::read(body).await {
+        Ok(body) => body,
+        Err(error) => {
+            record_http_without_stream(
+                &state.metrics,
+                started_at,
+                HttpRequestMetric {
+                    path: &path,
+                    status: error.status.as_u16(),
+                    raw_bytes: error.received,
+                    sent_bytes: 0,
+                    compressed: false,
+                    result: traffic.result,
+                    route: traffic.route,
+                    failure_reason: Some(error.message),
+                },
+                Some(traffic::RequestMetadata {
+                    failure_stage: Some(network_diagnostics::FailureStage::LocalRequestBody),
+                    ..traffic::request_metadata(&parts.headers, &[])
+                }),
+            );
+            let body = axum::Json(serde_json::json!({"error": {
+                "code": error.code, "message": error.message, "received_bytes": error.received,
+            }}));
+            return (error.status, body).into_response();
+        }
     };
     let raw_len = raw_body.len();
     let mut metadata = traffic::request_metadata(&parts.headers, &raw_body);
@@ -2769,7 +2770,6 @@ data: {"type":"response.completed"}
             ai_cove_private_websocket_zstd: false,
             metrics: Arc::clone(&metrics),
             listen_port: 0,
-            max_request_body_bytes: 1024 * 1024,
         })
         .await?;
         let mut local = Url::parse(proxy.endpoint())?;
@@ -2852,7 +2852,6 @@ data: {"type":"response.completed"}
             ai_cove_private_websocket_zstd: false,
             metrics: Arc::new(Metrics::default()),
             listen_port: 0,
-            max_request_body_bytes: 1024 * 1024,
         })
         .await?;
         let body = r#"{"model":"gemini-3.8-flash","input":[{"type":"function_call","call_id":"call-1"},{"type":"message","role":"assistant","content":"working"},{"type":"function_call_output","call_id":"call-1","output":"ok"}]}"#;
@@ -2909,7 +2908,6 @@ data: {"type":"response.completed"}
             ai_cove_private_websocket_zstd: false,
             metrics: Arc::new(Metrics::default()),
             listen_port: 0,
-            max_request_body_bytes: 1024 * 1024,
         })
         .await?;
         let body = r#"{"model":"deepseek-v4.1-flash","input":[{"type":"message","role":"user","content":"hi"},{"type":"function_call","call_id":"call-1","name":"exec_command","arguments":"{}"}]}"#;
@@ -2963,7 +2961,6 @@ data: {"type":"response.completed"}
             ai_cove_private_websocket_zstd: true,
             metrics: Arc::default(),
             listen_port: 0,
-            max_request_body_bytes: 1024 * 1024,
         })
         .await?;
         // Neither a cold capability cache nor an expired one may bypass image compression.
@@ -3051,7 +3048,6 @@ data: {"type":"response.completed"}
             ai_cove_private_websocket_zstd: false,
             metrics: Arc::clone(&metrics),
             listen_port: 0,
-            max_request_body_bytes: 128 * 1024 * 1024,
         })
         .await?;
         let input = serde_json::json!({
@@ -3147,7 +3143,6 @@ data: {"type":"response.completed"}
             ai_cove_private_websocket_zstd: false,
             metrics: Arc::clone(&metrics),
             listen_port: 0,
-            max_request_body_bytes: 1024 * 1024,
         })
         .await?;
         let input = serde_json::json!({ "input": "repeat ".repeat(2000) }).to_string();
@@ -3327,7 +3322,6 @@ data: {"type":"response.completed"}
             ai_cove_private_websocket_zstd: false,
             metrics: Arc::new(Metrics::default()),
             listen_port: 0,
-            max_request_body_bytes: 1024,
         })
         .await?;
         let input = r#"{"input":"plain"}"#;
@@ -3356,60 +3350,59 @@ data: {"type":"response.completed"}
     }
 
     #[tokio::test]
-    async fn request_limit_returns_413_before_reaching_upstream() -> Result<(), Box<dyn Error>> {
-        let captured = CapturedRequest::default();
+    async fn failed_uploads_are_local_and_record_only_received_bytes() -> Result<(), Box<dyn Error>>
+    {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let address = listener.local_addr()?;
-        let app = Router::new()
-            .route("/v1/responses", post(upstream))
-            .with_state(Arc::clone(&captured));
-        let task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
         let metrics = Arc::new(Metrics::default());
         let proxy = start_proxy(ProxyOptions {
-            upstream: Url::parse(&format!("http://{address}/v1"))?,
-            compression_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            websocket_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            upstream: Url::parse(&format!("http://{}/v1", listener.local_addr()?))?,
+            compression_enabled: Arc::new(AtomicBool::new(true)),
+            websocket_enabled: Arc::new(AtomicBool::new(true)),
             ai_cove_private_websocket_zstd: false,
             metrics: Arc::clone(&metrics),
             listen_port: 0,
-            max_request_body_bytes: 4,
         })
         .await?;
-
-        let response = reqwest::Client::new()
-            .post(format!("{}/responses", proxy.endpoint()))
-            .header("content-type", "application/json")
-            .body("12345")
-            .send()
-            .await?;
-
-        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        assert!(captured.lock().await.is_none());
-        let event = metrics
-            .traffic_snapshot()
-            .recent_requests
-            .into_iter()
-            .next()
-            .ok_or("413 traffic event missing")?;
-        let event = serde_json::to_value(event)?;
-        assert_eq!(
-            event.get("status").and_then(serde_json::Value::as_u64),
-            Some(413)
-        );
-        assert_eq!(
-            event.get("result").and_then(serde_json::Value::as_str),
-            Some("error")
-        );
-        assert_eq!(
-            event
-                .get("failureReason")
-                .and_then(serde_json::Value::as_str),
-            Some("local request body limit exceeded")
+        let port = Url::parse(proxy.endpoint())?.port().ok_or("missing port")?;
+        for (body, status, code) in [
+            (
+                "Content-Length: 1000\r\n\r\n{}",
+                499,
+                "request_body_interrupted",
+            ),
+            (
+                "Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\nZ\r\n",
+                400,
+                "request_body_read_failed",
+            ),
+        ] {
+            let mut client = TcpStream::connect(("127.0.0.1", port)).await?;
+            let request = format!(
+                "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{body}"
+            );
+            client.write_all(request.as_bytes()).await?;
+            client.shutdown().await?;
+            let mut response = String::new();
+            tokio::time::timeout(Duration::from_secs(3), client.read_to_string(&mut response))
+                .await??;
+            let events = metrics.traffic_snapshot().recent_requests;
+            let event = serde_json::to_value(events.last().ok_or("missing request")?)?;
+            assert_eq!(event.get("status"), Some(&serde_json::json!(status)));
+            assert_eq!(
+                event.get("failureStage"),
+                Some(&serde_json::json!("localRequestBody"))
+            );
+            assert_eq!(event.get("rawBytes"), Some(&serde_json::json!(2)));
+            assert_eq!(event.get("sentBytes"), Some(&serde_json::json!(0)));
+            assert_eq!(event.get("result"), Some(&serde_json::json!("error")));
+            assert!(response.contains(code));
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), listener.accept())
+                .await
+                .is_err()
         );
         proxy.stop().await;
-        task.abort();
         Ok(())
     }
 
@@ -3430,7 +3423,6 @@ data: {"type":"response.completed"}
             ai_cove_private_websocket_zstd: false,
             metrics: Arc::clone(&metrics),
             listen_port: 0,
-            max_request_body_bytes: 1024,
         })
         .await?;
         let response = reqwest::Client::new()
@@ -3497,7 +3489,6 @@ data: {"type":"response.completed"}
             ai_cove_private_websocket_zstd: true,
             metrics: Arc::clone(&metrics),
             listen_port: 0,
-            max_request_body_bytes: 1024,
         })
         .await?;
         let endpoint = Url::parse(proxy.endpoint())?;
@@ -3602,7 +3593,6 @@ data: {"type":"response.completed"}
             ai_cove_private_websocket_zstd: true,
             metrics: Arc::clone(&metrics),
             listen_port: 0,
-            max_request_body_bytes: 1024,
         })
         .await?;
         let endpoint = Url::parse(proxy.endpoint())?;
@@ -3701,7 +3691,6 @@ data: {"type":"response.completed"}
             ai_cove_private_websocket_zstd: true,
             metrics: Arc::clone(&metrics),
             listen_port: 0,
-            max_request_body_bytes: 1024,
         })
         .await?;
         let endpoint = Url::parse(proxy.endpoint())?;
@@ -3756,7 +3745,6 @@ data: {"type":"response.completed"}
             ai_cove_private_websocket_zstd: true,
             metrics: Arc::new(Metrics::default()),
             listen_port: 0,
-            max_request_body_bytes: 1024,
         })
         .await?;
         let endpoint = Url::parse(proxy.endpoint())?;
@@ -3811,7 +3799,6 @@ data: {"type":"response.completed"}
             ai_cove_private_websocket_zstd: true,
             metrics: Arc::new(Metrics::default()),
             listen_port: 0,
-            max_request_body_bytes: 1024,
         })
         .await?;
         let endpoint = Url::parse(proxy.endpoint())?;
@@ -3874,7 +3861,6 @@ data: {"type":"response.completed"}
             ai_cove_private_websocket_zstd: false,
             metrics: Arc::clone(&metrics),
             listen_port: 0,
-            max_request_body_bytes: 1024,
         })
         .await?;
         let endpoint = Url::parse(proxy.endpoint())?;
@@ -3963,7 +3949,6 @@ data: {"type":"response.completed"}
             ai_cove_private_websocket_zstd: false,
             metrics: Arc::clone(&metrics),
             listen_port: 0,
-            max_request_body_bytes: 1024 * 1024,
         })
         .await?;
         let endpoint = Url::parse(proxy.endpoint())?;
@@ -4044,7 +4029,6 @@ data: {"type":"response.completed"}
                 ai_cove_private_websocket_zstd: true,
                 metrics: Arc::new(Metrics::default()),
                 listen_port: 0,
-                max_request_body_bytes: 1024 * 1024,
             },
             ModelPolicyStore::automatic(directory.path().join("policy.json")),
             None,
@@ -4083,7 +4067,6 @@ data: {"type":"response.completed"}
             ai_cove_private_websocket_zstd: true,
             metrics: Arc::clone(&metrics),
             listen_port: 0,
-            max_request_body_bytes: 1024,
         })
         .await?;
         let endpoint = Url::parse(proxy.endpoint())?;
@@ -4123,7 +4106,6 @@ data: {"type":"response.completed"}
             ai_cove_private_websocket_zstd: true,
             metrics: Arc::clone(&metrics),
             listen_port: 0,
-            max_request_body_bytes: 128 * 1024 * 1024,
         })
         .await?;
         let codex_home = tempfile::tempdir()?;

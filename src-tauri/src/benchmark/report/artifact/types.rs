@@ -39,7 +39,7 @@ pub(super) struct StrategyConstants {
     pub(super) max_output_tokens: u64,
     pub(super) compression_level: u8,
     pub(super) min_compression_input_bytes: u64,
-    pub(super) max_request_body_bytes: u64,
+    pub(super) max_request_body_bytes: Option<u64>,
     pub(super) reference_uplink_mbps: f64,
 }
 

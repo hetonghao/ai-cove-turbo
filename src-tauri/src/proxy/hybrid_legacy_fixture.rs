@@ -68,7 +68,6 @@ pub(super) async fn start_standard_proxy(
             ai_cove_private_websocket_zstd: true,
             metrics: Arc::clone(&metrics),
             listen_port: 0,
-            max_request_body_bytes: 1024 * 1024,
         },
         crate::proxy::ModelPolicyStore::new(fixture.directory.path().join("policy.json")),
         None,

@@ -94,7 +94,7 @@ pub(super) async fn upstream_request(
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned),
     );
-    let Ok(body) = to_bytes(request.into_body(), 64 * 1024 * 1024).await else {
+    let Ok(body) = to_bytes(request.into_body(), usize::MAX).await else {
         return Response::new(Body::empty());
     };
     fixture.record(|counts| counts.http_requests += 1).await;

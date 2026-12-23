@@ -261,7 +261,6 @@ async fn live_transport_ack_benchmark() -> AckResult<()> {
         ai_cove_private_websocket_zstd: false,
         metrics: Arc::clone(&http_metrics),
         listen_port: 0,
-        max_request_body_bytes: 1 << 20,
     })
     .await
     .map_err(ack_error)?;

@@ -32,11 +32,7 @@ pub(crate) fn may_have_inline_image(body: &[u8]) -> bool {
 
 /// Keep our private metadata out of user-controlled generations, the HTTP fallback, and the connection pool.
 pub(crate) fn ws_metadata(payload: Vec<u8>, marker: Option<&str>) -> Vec<u8> {
-    if marker.is_none()
-        && !payload
-            .windows(HEADER.len())
-            .any(|b| b == HEADER.as_bytes())
-    {
+    if marker.is_none() && memchr::memmem::find(&payload, HEADER.as_bytes()).is_none() {
         return payload;
     }
     let Ok(mut obj) = serde_json::from_slice::<Value>(&payload) else {

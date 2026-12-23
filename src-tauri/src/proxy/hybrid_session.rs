@@ -236,18 +236,15 @@ impl Session {
         self.pending_deepseek_tool_calls.clear();
     }
 
-    pub(super) fn refresh_capability(&self, payload: &[u8]) {
-        let Some(model) = ModelPolicy::model_from_payload(payload) else {
-            return;
-        };
-        if self.policy.transport_for(Some(&model)) == super::super::model_policy::Transport::Http
-            || !self.state.capability_cache.needs_refresh_for(&model)
+    pub(super) fn refresh_capability(&self, model: &str) {
+        if self.policy.transport_for(Some(model)) == super::super::model_policy::Transport::Http
+            || !self.state.capability_cache.needs_refresh_for(model)
         {
             return;
         }
         let mut models = self.policy.model_slugs();
-        if !models.iter().any(|candidate| candidate == &model) {
-            models.push(model);
+        if !models.iter().any(|candidate| candidate == model) {
+            models.push(model.to_owned());
         }
         models.sort_unstable();
         models.dedup();
@@ -275,11 +272,13 @@ impl Session {
         self.connection_id = None;
     }
 
-    pub(super) fn auto_uses_http(&self, payload: &[u8]) -> bool {
-        Self::capability_requires_http(
-            &self.state,
-            ModelPolicy::model_from_payload(payload).as_deref(),
-        )
+    pub(super) fn http_route(&self, model: Option<&str>) -> Option<HttpTraffic> {
+        if self.policy.transport_for(model) == super::super::model_policy::Transport::Http {
+            Some(HttpTraffic::HYBRID_POLICY)
+        } else {
+            Self::capability_requires_http(&self.state, model)
+                .then_some(HttpTraffic::HYBRID_CAPABILITY)
+        }
     }
 
     fn capability_requires_http(state: &ProxyState, model: Option<&str>) -> bool {

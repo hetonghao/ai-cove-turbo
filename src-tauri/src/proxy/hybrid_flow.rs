@@ -7,7 +7,6 @@ use crate::proxy::HttpTraffic;
 
 use super::super::{
     hybrid_pool::{Lease, LeaseRetirement},
-    model_policy::Transport,
     traffic,
 };
 use super::{
@@ -105,10 +104,17 @@ pub(super) async fn handle_idle_client_message(
             false
         }
         Message::Text(text) => {
-            start_response(client, session, active, text.as_bytes().to_vec(), false).await
+            start_response(
+                client,
+                session,
+                active,
+                bytes::Bytes::from(text).into(),
+                false,
+            )
+            .await
         }
         Message::Binary(payload) => {
-            start_response(client, session, active, payload.to_vec(), true).await
+            start_response(client, session, active, payload.into(), true).await
         }
     }
 }
@@ -155,15 +161,12 @@ async fn start_response(
         &session.last_deepseek_tool_calls,
     )
     .unwrap_or(payload);
-    session.capture_deepseek_tool_calls = serde_json::from_slice::<serde_json::Value>(&payload)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("model")
-                .and_then(serde_json::Value::as_str)
-                .map(|model| model.starts_with("deepseek"))
-        })
-        .unwrap_or(false);
+    // 只提取一次本帧指定的模型，避免路由和能力检查反复解析整段附图历史。
+    let mut metadata = traffic::request_metadata(&session.client_headers, &payload);
+    let frame_model = metadata.model.clone();
+    session.capture_deepseek_tool_calls = frame_model
+        .as_deref()
+        .is_some_and(|m| m.starts_with("deepseek"));
     let Ok(prepared) = http_request_payload(&payload) else {
         let _ = send_error(
             client,
@@ -179,7 +182,6 @@ async fn start_response(
     if !session.bind_thread_id(prepared.thread_id).await {
         return reject_thread_switch(client).await;
     }
-    let mut metadata = traffic::request_metadata(&session.client_headers, &payload);
     if metadata.model.is_none() {
         metadata.model.clone_from(&session.last_completed_model);
     }
@@ -207,24 +209,23 @@ async fn start_response(
     {
         return close_missing_continuation(client).await;
     }
-    if previous_response_id.is_none() {
-        session.refresh_capability(&payload);
+    if previous_response_id.is_none()
+        && let Some(model) = frame_model.as_deref()
+    {
+        session.refresh_capability(model);
     }
+    let http_route = session.http_route(frame_model.as_deref());
     if previous_response_id.is_some()
         && session.last_response_transport == Some(super::ResponseTransport::Http)
     {
-        let traffic = if policy_requires_http(session, &payload) {
-            HttpTraffic::HYBRID_POLICY
-        } else if session.auto_uses_http(&payload) {
-            HttpTraffic::HYBRID_CAPABILITY
-        } else {
+        let traffic = http_route.unwrap_or_else(|| {
             session
                 .last_http_traffic
                 .filter(|traffic| {
                     !matches!(traffic.route, traffic::TrafficRoute::HybridRecoveryHttp)
                 })
                 .unwrap_or(HttpTraffic::HYBRID_CAPABILITY)
-        };
+        });
         let Some(http_payload) =
             session.expand_http_continuation(&payload, previous_response_id.as_deref())
         else {
@@ -234,19 +235,13 @@ async fn start_response(
         start_http_response(session, active, http_payload, traffic);
         return true;
     }
-    if previous_response_id.is_none() {
-        let explicit_http = policy_requires_http(session, &payload);
-        let capability_http = !explicit_http && session.auto_uses_http(&payload);
-        if explicit_http || capability_http {
-            let traffic = if explicit_http {
-                HttpTraffic::HYBRID_POLICY
-            } else {
-                HttpTraffic::HYBRID_CAPABILITY
-            };
-            session.release_idle_websocket().await;
-            start_http_only_response(session, active, fallback, traffic);
-            return true;
-        }
+    if previous_response_id.is_none()
+        && let Some(traffic) = http_route
+    {
+        drop(payload);
+        session.release_idle_websocket().await;
+        start_http_only_response(session, active, fallback, traffic);
+        return true;
     }
     let large_http_request = payload.len() >= session.max_websocket_request_bytes
         && matches!(&fallback, HttpFallback::Request(_));
@@ -282,6 +277,7 @@ async fn start_response(
         return true;
     }
 
+    drop(payload);
     let traffic = if large_http_request {
         HttpTraffic::HYBRID_LARGE_REQUEST
     } else if session.handle.has_initialized().await {
@@ -325,11 +321,6 @@ fn start_http_response(
     traffic: HttpTraffic,
 ) {
     *active = Some(http::start_http_worker(session, payload, traffic));
-}
-
-fn policy_requires_http(session: &Session, payload: &[u8]) -> bool {
-    // 实际路由只由用户配置的模型策略决定。
-    session.policy.transport_for_payload(payload) == Transport::Http
 }
 
 async fn checkout_handoff_websocket(session: &mut Session, previous_response_id: Option<&str>) {
