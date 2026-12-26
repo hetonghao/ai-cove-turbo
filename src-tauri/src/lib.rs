@@ -14,6 +14,7 @@ pub(crate) mod config;
 mod desktop_instance;
 mod image_processing;
 pub(crate) mod proxy;
+mod routing;
 pub(crate) mod runtime;
 mod session_names;
 pub(crate) mod skills;

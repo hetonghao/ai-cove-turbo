@@ -1,0 +1,367 @@
+//! Only edits explicitly selected paths. Current contents are always the starting point.
+use super::{
+    Result, digest,
+    transaction::{Plan, read_current},
+    upstreams::{Vault, random_id},
+};
+use crate::cc_switch::{
+    jsonc_document::JsoncDocument,
+    patch::{
+        KeyPath, LivePatch,
+        dotenv::{self, DotenvPatch},
+        json::{self, JsonPatch},
+        toml::{self, TomlPatch},
+    },
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) enum Kind {
+    Json,
+    Jsonc,
+    Toml,
+    Env,
+}
+#[derive(Clone, Serialize, Deserialize)]
+enum Original {
+    Missing,
+    Plain(Value),
+    Protected(String),
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct OwnedField {
+    path: Vec<String>,
+    before: Original,
+    written: String,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Ownership {
+    pub path: PathBuf,
+    pub kind: Kind,
+    existed: bool,
+    fields: Vec<OwnedField>,
+    parents: BTreeSet<Vec<String>>,
+}
+impl Ownership {
+    pub(crate) fn cleanup(&self, vault: &Vault) {
+        for field in &self.fields {
+            if let Original::Protected(id) = &field.before {
+                let _ = vault.remove(id);
+            }
+        }
+    }
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &[String]> {
+        self.fields.iter().map(|field| field.path.as_slice())
+    }
+}
+
+pub(super) struct Document {
+    pub path: PathBuf,
+    kind: Kind,
+    bytes: Option<Vec<u8>>,
+    existed: bool,
+    original: Value,
+    pub value: Value,
+    touched: BTreeSet<Vec<String>>,
+    parents: BTreeSet<Vec<String>>,
+    managed: BTreeSet<Vec<String>>,
+}
+
+fn field_hash(v: Option<&Value>) -> String {
+    v.map_or_else(String::new, |v| digest(v.to_string().as_bytes()))
+}
+fn protected(key: &[String]) -> bool {
+    key.last().is_some_and(|k| {
+        matches!(
+            k.as_str(),
+            "apiKey"
+                | "experimental_bearer_token"
+                | "ANTHROPIC_AUTH_TOKEN"
+                | "ANTHROPIC_API_KEY"
+                | "GEMINI_API_KEY"
+        )
+    })
+}
+fn read_toml(item: &toml_edit::Item) -> Value {
+    if let Some(table) = item.as_table_like() {
+        return Value::Object(
+            table
+                .iter()
+                .map(|(key, val)| (key.to_owned(), read_toml(val)))
+                .collect(),
+        );
+    }
+    if let Some(s) = item.as_str() {
+        return json!(s);
+    }
+    if let Some(b) = item.as_bool() {
+        return json!(b);
+    }
+    Value::Null
+}
+fn at<'a>(doc: &'a Value, path: &[String]) -> Option<&'a Value> {
+    path.iter().try_fold(doc, |node, k| node.get(k))
+}
+fn apply(doc: &mut Value, path: &Path, keys: &[String], value: Option<Value>) -> Result<()> {
+    let mut patch = JsonPatch::default();
+    let key = KeyPath(keys.to_vec());
+    if let Some(value) = value {
+        patch.set.push((key, value));
+    } else {
+        patch.remove.push(key);
+    }
+    patch
+        .apply_to(path, doc)
+        .map_err(|_| "配置层级不匹配，已保留原文件".to_owned())
+}
+impl Document {
+    pub(crate) fn load(path: &Path, kind: Kind) -> Result<Self> {
+        let bytes = read_current(path)?;
+        Self::parse(path, kind, bytes)
+    }
+    pub(crate) fn blank(path: &Path, kind: Kind) -> Result<Self> {
+        Self::parse(path, kind, None)
+    }
+    fn parse(path: &Path, kind: Kind, bytes: Option<Vec<u8>>) -> Result<Self> {
+        let fail = || format!("无法安全解析 {}，已保留原文件", path.display());
+        let current = bytes.as_deref();
+        let value = match kind {
+            Kind::Json => json::parse(path, current).map_err(|_| fail())?.0,
+            Kind::Jsonc => {
+                let text = std::str::from_utf8(current.unwrap_or(b"{}\n")).map_err(|_| fail())?;
+                let doc = JsoncDocument::parse(text).map_err(|_| fail())?;
+                for key in ["provider", "providers", "agents", "agent", "model"] {
+                    if doc.root_key_count(key).map_err(|_| fail())? > 1 {
+                        return Err(fail());
+                    }
+                }
+                doc.value().clone()
+            }
+            Kind::Toml => read_toml(toml::parse(path, current).map_err(|_| fail())?.as_item()),
+            Kind::Env => {
+                let text = std::str::from_utf8(current.unwrap_or_default()).map_err(|_| fail())?;
+                Value::Object(
+                    dotenv::entries(text)
+                        .into_iter()
+                        .map(|(k, v)| (k, Value::String(v)))
+                        .collect(),
+                )
+            }
+        };
+        Ok(Self {
+            path: path.to_path_buf(),
+            kind,
+            existed: bytes.is_some(),
+            bytes,
+            original: value.clone(),
+            value,
+            touched: BTreeSet::new(),
+            parents: BTreeSet::new(),
+            managed: BTreeSet::new(),
+        })
+    }
+    pub(crate) fn set(&mut self, path: &[&str], value: Value) -> Result<()> {
+        if path.is_empty() || path.iter().any(|k| k.is_empty()) {
+            return Err("配置路径不能为空".into());
+        }
+        let key = KeyPath::new(path).0;
+        for n in 1..key.len() {
+            if let Some(prefix) = key.get(..n)
+                && at(&self.value, prefix).is_none()
+            {
+                self.parents.insert(prefix.to_vec());
+            }
+        }
+        self.touched.insert(key.clone());
+        self.managed.insert(key.clone());
+        apply(&mut self.value, &self.path, &key, Some(value))
+    }
+    pub(crate) fn restore(&mut self, owner: &Ownership, vault: &Vault) -> Result<bool> {
+        if owner.path != self.path || owner.kind != self.kind {
+            return Err("受管配置位置已变更".into());
+        }
+        let mut conflict = false;
+        for f in &owner.fields {
+            if field_hash(at(&self.value, &f.path)) != f.written {
+                conflict = true;
+                continue;
+            }
+            let previous = match &f.before {
+                Original::Missing => None,
+                Original::Plain(v) => Some(v.clone()),
+                Original::Protected(id) => {
+                    Some(serde_json::from_str(&vault.get(id)?).map_err(|_| "原凭据不可用")?)
+                }
+            };
+            apply(&mut self.value, &self.path, &f.path, previous)?;
+            self.touched.insert(f.path.clone());
+        }
+        for path in owner.parents.iter().rev() {
+            if at(&self.value, path)
+                .and_then(Value::as_object)
+                .is_some_and(serde_json::Map::is_empty)
+            {
+                apply(&mut self.value, &self.path, path, None)?;
+                self.touched.insert(path.clone());
+            }
+        }
+        self.original = self.value.clone();
+        self.existed = owner.existed;
+        Ok(conflict)
+    }
+    pub(crate) fn revision(&self) -> Option<String> {
+        self.bytes.as_deref().map(digest)
+    }
+    pub(crate) fn changes(&self) -> Vec<String> {
+        self.touched
+            .iter()
+            .filter(|k| {
+                !self
+                    .touched
+                    .iter()
+                    .any(|other| other.len() > k.len() && other.starts_with(k))
+            })
+            .map(|k| k.join("."))
+            .collect()
+    }
+    pub(crate) fn prepare(self, vault: &Vault, commit: bool) -> Result<(Plan, Ownership)> {
+        let after = if !self.existed
+            && self
+                .value
+                .as_object()
+                .is_some_and(serde_json::Map::is_empty)
+        {
+            None
+        } else {
+            Some(self.render()?)
+        };
+        let mut fields = vec![];
+        for key in self.managed {
+            let previous = at(&self.original, &key);
+            let next = at(&self.value, &key);
+            if previous == next {
+                continue;
+            }
+            let before = match previous {
+                None => Original::Missing,
+                Some(v) if protected(&key) => {
+                    let id = format!("previous-{}", random_id()?);
+                    if commit {
+                        vault.set(&id, &v.to_string())?;
+                    }
+                    Original::Protected(id)
+                }
+                Some(v) => Original::Plain(v.clone()),
+            };
+            fields.push(OwnedField {
+                path: key,
+                before,
+                written: field_hash(next),
+            });
+        }
+        let receipt = Ownership {
+            path: self.path.clone(),
+            kind: self.kind,
+            existed: self.existed,
+            fields,
+            parents: self.parents,
+        };
+        Ok((Plan::new(self.path, self.bytes, after), receipt))
+    }
+    pub(crate) fn render(&self) -> Result<Vec<u8>> {
+        let fail = || format!("无法保留 {} 原有的设置，已停止写入", self.path.display());
+        let pre = self.bytes.as_deref();
+        let path = &self.path;
+        let bytes = match self.kind {
+            Kind::Json => json::serialize(
+                path,
+                &self.value,
+                &json::parse(path, pre).map_err(|_| fail())?.1,
+            )
+            .map_err(|_| fail())?,
+            Kind::Jsonc => {
+                let mut doc = JsoncDocument::parse(
+                    std::str::from_utf8(pre.unwrap_or(b"{}\n")).map_err(|_| fail())?,
+                )
+                .map_err(|_| fail())?;
+                doc.apply(&self.value).map_err(|_| fail())?;
+                doc.validated_source().map_err(|_| fail())?.into_bytes()
+            }
+            Kind::Toml => {
+                let mut patch = TomlPatch::default();
+                for key in &self.touched {
+                    let path = KeyPath(key.clone());
+                    let v = match at(&self.value, key) {
+                        Some(Value::String(s)) => toml_edit::value(s),
+                        Some(Value::Bool(b)) => toml_edit::value(*b),
+                        Some(Value::Object(_)) => continue,
+                        None => {
+                            patch.remove.push(path);
+                            continue;
+                        }
+                        _ => return Err(fail()),
+                    };
+                    patch.set.push((path, v));
+                }
+                patch.apply(path, pre).map_err(|_| fail())?
+            }
+            Kind::Env => {
+                let mut patch = DotenvPatch::default();
+                for key in &self.touched {
+                    let name = key.first().ok_or_else(fail)?.clone();
+                    match at(&self.value, key) {
+                        Some(Value::String(v)) if !v.contains(['\n', '\r', '\0']) => {
+                            patch.set.push((name, v.clone()))
+                        }
+                        None => patch.remove.push(name),
+                        _ => return Err(fail()),
+                    }
+                }
+                patch.apply(path, pre).map_err(|_| fail())?
+            }
+        };
+        let reread = Self::parse(path, self.kind, Some(bytes.clone()))?;
+        if self
+            .touched
+            .iter()
+            .any(|p| at(&self.value, p) != at(&reread.value, p))
+        {
+            return Err(fail());
+        }
+        Ok(bytes)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exclusive_fields_leave_only_when_unchanged() -> Result<()> {
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let path = tmp.path().join("settings.json");
+        let before =
+            br#"{"permissions":{"allow":["read"]},"env":{"ANTHROPIC_AUTH_TOKEN":"former-secret"}}"#;
+        std::fs::write(&path, before).map_err(|e| e.to_string())?;
+        let vault = Vault::default();
+        let mut doc = Document::load(&path, Kind::Json)?;
+        doc.set(&["env", "ANTHROPIC_AUTH_TOKEN"], json!("temporary"))?;
+        doc.set(&["env", "ANTHROPIC_BASE_URL"], json!("local"))?;
+        let (plan, receipt) = doc.prepare(&vault, true)?;
+        let record = serde_json::to_string(&receipt).map_err(|e| e.to_string())?;
+        assert!(!record.contains("former-secret") && !record.contains("temporary"));
+        let mut changed: Value =
+            serde_json::from_slice(&plan.after.ok_or("missing")?).map_err(|e| e.to_string())?;
+        changed["env"]["ANTHROPIC_BASE_URL"] = json!("user-edit");
+        std::fs::write(&path, changed.to_string()).map_err(|e| e.to_string())?;
+        let mut doc = Document::load(&path, Kind::Json)?;
+        assert!(doc.restore(&receipt, &vault)?);
+        assert_eq!(doc.value["env"]["ANTHROPIC_AUTH_TOKEN"], "former-secret");
+        assert_eq!(doc.value["env"]["ANTHROPIC_BASE_URL"], "user-edit");
+        assert_eq!(doc.value["permissions"]["allow"], json!(["read"]));
+        Ok(())
+    }
+}

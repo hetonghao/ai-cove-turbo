@@ -1,0 +1,373 @@
+use super::{ApiFormat, Result, digest, read_json, save_json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    path::Path,
+};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct Candidate {
+    pub candidate_id: String,
+    pub upstream_id: String,
+    pub raw_model_id: String,
+    pub display_name: String,
+    pub api_format: Option<ApiFormat>,
+    pub advertised_formats: Vec<String>,
+    pub context_window: Option<u64>,
+    pub input_modalities: Vec<String>,
+    pub reasoning_levels: Vec<String>,
+    pub reasoning: Option<String>,
+    pub tools: Option<bool>,
+    pub source: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl Candidate {
+    pub(crate) fn from_entry(upstream: &str, id: &str, entry: &Value, source: &str) -> Self {
+        let text = |name: &str| entry.get(name).and_then(Value::as_str).map(str::to_owned);
+        let strings = |name: &str| {
+            entry
+                .get(name)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().or_else(|| v.get("effort")?.as_str()))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let advertised_formats = strings("supported_endpoint_types");
+        let api_format = match advertised_formats.as_slice() {
+            [one] => ApiFormat::parse(one).ok(),
+            _ => None,
+        };
+        Self {
+            candidate_id: Self::id(upstream, id),
+            upstream_id: upstream.to_owned(),
+            raw_model_id: id.to_owned(),
+            display_name: text("display_name")
+                .or_else(|| text("displayName"))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| id.to_owned()),
+            api_format,
+            advertised_formats,
+            context_window: entry
+                .get("context_window")
+                .or_else(|| entry.get("inputTokenLimit"))
+                .and_then(Value::as_u64),
+            input_modalities: strings("input_modalities"),
+            reasoning_levels: strings("supported_reasoning_levels"),
+            reasoning: text("default_reasoning_level"),
+            tools: entry
+                .get("supports_parallel_tool_calls")
+                .and_then(Value::as_bool),
+            source: source.to_owned(),
+            ..Self::default()
+        }
+    }
+    fn id(upstream: &str, id: &str) -> String {
+        digest(format!("{upstream}\0{id}").as_bytes())
+    }
+    pub(crate) fn validate(&mut self) -> Result<()> {
+        self.raw_model_id = self.raw_model_id.trim().to_owned();
+        let id = &self.raw_model_id;
+        if id.is_empty()
+            || id.chars().any(char::is_control)
+            || self.upstream_id.is_empty()
+            || self.upstream_id.chars().any(char::is_control)
+        {
+            return Err("请填写上游和有效的模型 ID".into());
+        }
+        if self.context_window == Some(0) {
+            return Err("上下文窗口必须大于零".into());
+        }
+        if let Some(effort) = &self.reasoning
+            && !self.reasoning_levels.is_empty()
+            && !self.reasoning_levels.contains(effort)
+        {
+            return Err("所选推理档位不在模型支持范围内".into());
+        }
+        self.candidate_id = Self::id(&self.upstream_id, id);
+        if self.display_name.trim().is_empty() {
+            self.display_name = id.clone();
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Catalog {
+    schema_version: u32,
+    pub revision: u64,
+    pub models: Vec<Candidate>,
+    pub legacy_digest: Option<String>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+impl Catalog {
+    pub(crate) fn open(path: &Path, legacy: &Path, source: &str) -> Result<Self> {
+        if let Some(book) = read_json::<Self>(path)? {
+            if book.schema_version != 1 {
+                return Err("模型候选由其他版本写入，已保留原文件".into());
+            }
+            return Ok(book);
+        }
+        let mut book = Self {
+            schema_version: 1,
+            revision: 0,
+            models: vec![],
+            legacy_digest: None,
+            extra: BTreeMap::new(),
+        };
+        if legacy.try_exists().map_err(|e| e.to_string())? {
+            let bytes = fs::read(legacy).map_err(|e| e.to_string())?;
+            let doc: Value = serde_json::from_slice(&bytes)
+                .map_err(|_| "旧版候选文件损坏，请先修复 Codex 目录")?;
+            let rows = doc
+                .get("models")
+                .and_then(Value::as_array)
+                .ok_or("无法识别旧版模型目录")?;
+            let mut seen = HashSet::new();
+            for row in rows {
+                let id = row
+                    .get("slug")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .ok_or("旧版候选缺少模型 ID")?;
+                if !seen.insert(id) {
+                    return Err(format!("旧版目录中有重复模型 {id}，请先修复目录"));
+                }
+                let mut item = Candidate::from_entry(source, id, row, "legacy");
+                item.api_format = Some(ApiFormat::OpenAiResponses);
+                book.models.push(item);
+            }
+            book.legacy_digest = Some(digest(&bytes));
+        }
+        save_json(path, &book)?;
+        Ok(book)
+    }
+    pub(crate) fn replace(
+        &self,
+        path: &Path,
+        revision: u64,
+        mut models: Vec<Candidate>,
+    ) -> Result<Self> {
+        if self.revision != revision
+            || read_json::<Self>(path)?
+                .is_none_or(|v| v.schema_version != 1 || v.revision != revision)
+        {
+            return Err("候选清单已更新，请刷新后再保存".into());
+        }
+        let mut ids = HashSet::new();
+        for item in &mut models {
+            item.validate()?;
+            if !ids.insert(&item.candidate_id) {
+                return Err(format!("该上游已添加 {}", item.raw_model_id));
+            }
+        }
+        if self.models == models {
+            return Ok(self.clone());
+        }
+        let next = Self {
+            revision: revision.checked_add(1).ok_or("版本超限")?,
+            models,
+            ..self.clone()
+        };
+        save_json(path, &next)?;
+        Ok(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn candidate_migration_preserves_legacy_and_removal() -> Result<()> {
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let path = tmp.path().join("candidates.json");
+        let legacy = tmp.path().join("ai_cove_turbo.json");
+        let rows:Vec<_>=(0..15).map(|i| json!({"slug":format!("Model-{i}"),"display_name":format!("Model {i}"),"context_window":872_000,"extension":"keep","visibility":if i<4 {"list"}else{"hide"}})).collect();
+        let original = json!({"models":rows}).to_string();
+        fs::write(&legacy, &original).map_err(|e| e.to_string())?;
+        let book = Catalog::open(&path, &legacy, "ai-cove")?;
+        assert_eq!(book.models.len(), 15);
+        let mut next = book.models.clone();
+        next.remove(0);
+        next.first_mut().ok_or("empty")?.api_format = Some(ApiFormat::OpenAiChat);
+        let saved = book.replace(&path, book.revision, next)?;
+        assert!(book.replace(&path, book.revision, vec![]).is_err());
+        let again = Catalog::open(&path, &legacy, "ai-cove")?;
+        assert_eq!(again.models, saved.models);
+        assert_eq!(again.models.len(), 14);
+        assert_eq!(
+            again.models.first().map(|m| m.raw_model_id.as_str()),
+            Some("Model-1")
+        );
+        assert_eq!(
+            fs::read_to_string(legacy).map_err(|e| e.to_string())?,
+            original
+        );
+        Ok(())
+    }
+}
+
+#[test]
+fn discovery_retains_formats_without_adding_candidates() -> Result<()> {
+    let doc = serde_json::json!({"data":[{"id":"one","supported_endpoint_types":["openai-response","openai"]},{"id":"two","supported_endpoint_types":["openai"]},{"id":"three","supported_endpoint_types":["alien"]}]});
+    let rows = discovered("server", &doc)?;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.first().and_then(|r| r.api_format), None);
+    assert_eq!(
+        rows.get(1).and_then(|r| r.api_format),
+        Some(ApiFormat::OpenAiChat)
+    );
+    assert_eq!(
+        rows.last().map(|r| r.advertised_formats.clone()),
+        Some(vec!["alien".to_string()])
+    );
+    let google = discovered(
+        "alt",
+        &serde_json::json!({"models":[{"name":"models/gemini-sample","inputTokenLimit":65536}]}),
+    )?;
+    assert_eq!(
+        google.first().map(|m| m.raw_model_id.as_str()),
+        Some("gemini-sample")
+    );
+    Ok(())
+}
+
+pub(super) fn discovered(upstream: &str, doc: &Value) -> Result<Vec<Candidate>> {
+    let rows = doc
+        .get("data")
+        .or_else(|| doc.get("models"))
+        .and_then(Value::as_array)
+        .ok_or("无法识别该上游的模型列表，可手动添加")?;
+    let mut ids = HashSet::new();
+    Ok(rows
+        .iter()
+        .filter_map(|row| {
+            let id = row
+                .get("id")
+                .or_else(|| row.get("slug"))
+                .or_else(|| row.get("name"))?
+                .as_str()?
+                .trim();
+            let google =
+                row.get("name").is_some() && row.get("id").is_none() && id.starts_with("models/");
+            let id = if google {
+                id.strip_prefix("models/")?
+            } else {
+                id
+            };
+            if id.is_empty() || !ids.insert(id) {
+                return None;
+            }
+            let mut entry = Candidate::from_entry(upstream, id, row, "discovery");
+            if entry.advertised_formats.is_empty() {
+                if google {
+                    entry.api_format = Some(ApiFormat::GeminiNative);
+                } else if row.get("slug").is_some() {
+                    entry.api_format = Some(ApiFormat::OpenAiResponses);
+                } else if row.get("type").and_then(Value::as_str) == Some("model")
+                    && doc.get("has_more").is_some()
+                {
+                    entry.api_format = Some(ApiFormat::Anthropic);
+                }
+            }
+            Some(entry)
+        })
+        .collect())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Discovery {
+    models: Vec<Candidate>,
+    truncated: bool,
+}
+
+pub(super) async fn discover(
+    source: &super::upstreams::Upstream,
+    mut headers: axum::http::HeaderMap,
+) -> Result<Discovery> {
+    use super::upstreams::Auth;
+    use axum::http::{HeaderValue, StatusCode};
+    let path = match source.auth {
+        Auth::Anthropic => {
+            headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+            "/v1/models"
+        }
+        Auth::Google => "/v1beta/models",
+        Auth::Bearer => "/v1/models",
+    };
+    if source.is_preset() {
+        headers.insert("x-ai-cove-client", HeaderValue::from_static("turbo"));
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .map_err(|_| "无法建立模型发现连接")?;
+    let response = client
+        .get(format!("{}{path}", source.root))
+        .headers(headers)
+        .send()
+        .await
+        .map_err(|_| "模型发现请求失败，请检查上游连接")?;
+    match response.status() {
+        StatusCode::UNAUTHORIZED => return Err("上游拒绝了该凭据（401）".into()),
+        StatusCode::FORBIDDEN => return Err("当前凭据无权查看模型（403）".into()),
+        status if !status.is_success() => {
+            return Err(format!(
+                "该上游未提供可用的模型列表（{}），可手动添加",
+                status.as_u16()
+            ));
+        }
+        _ => {}
+    }
+    let bytes = response.bytes().await.map_err(|_| "读取上游模型列表失败")?;
+    let doc: Value = serde_json::from_slice(&bytes).map_err(|_| "返回的模型列表格式错误")?;
+    let truncated = doc.get("has_more").and_then(Value::as_bool) == Some(true)
+        || doc
+            .get("nextPageToken")
+            .and_then(Value::as_str)
+            .is_some_and(|t| !t.is_empty())
+        || doc
+            .get("next_page_token")
+            .and_then(Value::as_str)
+            .is_some_and(|t| !t.is_empty());
+    Ok(Discovery {
+        models: discovered(&source.id, &doc)?,
+        truncated,
+    })
+}
+
+#[test]
+fn candidate_migration_recovers_interruption_and_invalid_catalog() -> Result<()> {
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let path = tmp.path().join("candidates.json");
+    let file = tmp.path().join("legacy.json");
+    fs::write(&file, "{").map_err(|e| e.to_string())?;
+    assert!(Catalog::open(&path, &file, "local").is_err());
+    assert!(!path.exists());
+    fs::remove_file(&file).map_err(|e| e.to_string())?;
+    let book = Catalog::open(&path, &file, "local")?;
+    assert!(book.models.is_empty());
+    let rows: Vec<_> = ["a", "b"]
+        .into_iter()
+        .map(|s| Candidate::from_entry(s, "same", &Value::Null, "manual"))
+        .collect();
+    let saved = book.replace(&path, 0, rows)?;
+    assert_ne!(
+        saved.models.first().map(|v| &v.candidate_id),
+        saved.models.last().map(|v| &v.candidate_id)
+    );
+    Ok(())
+}

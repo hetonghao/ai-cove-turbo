@@ -207,6 +207,12 @@ pub(crate) fn model_from_discovery(value: &Value, slug: String) -> CatalogModel 
     catalog_storage::model_from_value(value, slug)
 }
 
+pub(crate) fn client_model(model: CatalogModel) -> Value {
+    let mut value = serde_json::json!({});
+    write_model_fields(&mut value, &model.with_safe_defaults());
+    value
+}
+
 pub(crate) fn starting_status(home: &Path) -> CatalogStatus {
     CatalogStatus {
         path: fixed_catalog_path(home).display().to_string(),

@@ -1,0 +1,178 @@
+use super::*;
+use serde_json::json;
+fn sample(agent: Agent) -> Result<Selection> {
+    let mut models = vec![];
+    for (slug, format) in [
+        ("writer", ApiFormat::OpenAiResponses),
+        ("reviewer", ApiFormat::OpenAiChat),
+    ] {
+        let mut model = Candidate::from_entry("ai-cove", slug, &Value::Null, "manual");
+        model.api_format = Some(format);
+        models.push(model);
+    }
+    Ok(Selection {
+        agent,
+        upstream_id: "ai-cove".into(),
+        models,
+        default_id: None,
+        roles: BTreeMap::new(),
+        project: None,
+        dialect: Dialect::Auto,
+    })
+}
+#[test]
+fn pi_merges_models_without_changing_defaults() -> Result<()> {
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let home = tmp.path();
+    let sel = sample(Agent::Pi)?;
+    let files = sel.files(home)?;
+    let (path, _) = files.first().ok_or("missing Pi models")?;
+    std::fs::create_dir_all(path.parent().ok_or("missing parent")?).map_err(|e| e.to_string())?;
+    std::fs::write(
+        path,
+        "{ // keep\n \"providers\":{\"custom\":{\"extension\":true}}}",
+    )
+    .map_err(|e| e.to_string())?;
+    let mut docs = sel.documents(home, false)?;
+    sel.project_into(&mut docs, "http://127.0.0.1:1234/t/binding", "local-test")?;
+    let doc = docs.first().ok_or("missing")?;
+    let provider = sel.provider_id();
+    let native = &doc.value["providers"][&provider];
+    assert_eq!(native["models"][0]["api"], "openai-responses");
+    assert_eq!(native["models"][1]["api"], "openai-completions");
+    assert_eq!(doc.value["providers"]["custom"]["extension"], true);
+    assert!(
+        String::from_utf8(doc.render()?)
+            .map_err(|e| e.to_string())?
+            .contains("// keep")
+    );
+    assert!(docs.get(1).is_none_or(|doc| doc.changes().is_empty()));
+    Ok(())
+}
+
+#[test]
+fn opencode_projects_mixed_apis_and_roles() -> Result<()> {
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let mut s = sample(Agent::Opencode)?;
+    s.roles.insert(
+        "plan".into(),
+        s.models.first().ok_or("missing")?.candidate_id.clone(),
+    );
+    s.roles.insert(
+        "build".into(),
+        s.models.last().ok_or("missing")?.candidate_id.clone(),
+    );
+    let key = s.provider_id();
+    for dialect in [Dialect::V2, Dialect::V1] {
+        s.dialect = dialect;
+        let mut docs = s.documents(tmp.path(), false)?;
+        s.project_into(&mut docs, "http://127.0.0.1:1234/t/binding", "local-test")?;
+        let cfg = &docs.first().ok_or("missing")?.value;
+        if dialect == Dialect::V2 {
+            let models = &cfg["providers"][&key]["models"];
+            assert_eq!(
+                models["writer"]["package"],
+                "@opencode/ai/providers/openai-compatible/responses"
+            );
+            assert_eq!(
+                models["reviewer"]["package"],
+                "@opencode/ai/providers/openai-compatible"
+            );
+            assert_eq!(cfg["agents"]["plan"]["model"], format!("{key}/writer"));
+        } else {
+            assert_eq!(
+                cfg["provider"][format!("{key}-responses")]["npm"],
+                "@ai-sdk/openai"
+            );
+            assert_eq!(
+                cfg["agent"]["build"]["model"],
+                format!("{key}-chat/reviewer")
+            );
+        }
+        assert!(cfg.get("model").is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn claude_assignment_preserves_hooks_and_other_aliases() -> Result<()> {
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let mut s = sample(Agent::Claude)?;
+    s.models = vec![Candidate::from_entry(
+        "ai-cove",
+        "claude-test",
+        &json!({"supported_endpoint_types":["anthropic"]}),
+        "manual",
+    )];
+    s.default_id = Some(s.models[0].candidate_id.clone());
+    s.roles
+        .insert("sonnet".into(), s.models[0].candidate_id.clone());
+    let mut docs = s.documents(tmp.path(), false)?;
+    docs[0].value = json!({"hooks":{"UserPromptSubmit":[1]},"env":{"ANTHROPIC_DEFAULT_HAIKU_MODEL":"keep","AWS_REGION":"local"}});
+    s.project_into(&mut docs, "http://localhost:9/t/one", "local-token")?;
+    assert_eq!(docs[0].value["hooks"]["UserPromptSubmit"], json!([1]));
+    assert_eq!(
+        docs[0].value["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"],
+        "claude-test"
+    );
+    assert_eq!(
+        docs[0].value["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"],
+        "keep"
+    );
+    assert_eq!(docs[0].value["env"]["AWS_REGION"], "local");
+    Ok(())
+}
+
+#[test]
+fn gemini_settings_and_env_apply_as_one() -> Result<()> {
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let mut s = sample(Agent::Gemini)?;
+    s.models = vec![Candidate::from_entry(
+        "ai-cove",
+        "gemini-test",
+        &json!({"supported_endpoint_types":["gemini"]}),
+        "manual",
+    )];
+    s.default_id = Some(s.models[0].candidate_id.clone());
+    let home = tmp.path().join(".gemini");
+    std::fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+    std::fs::write(home.join(".env"), b"# keep\r\nGOOGLE_PROJECT=old\r\n")
+        .map_err(|e| e.to_string())?;
+    let mut docs = s.documents(tmp.path(), false)?;
+    s.project_into(&mut docs, "http://127.0.0.1:9/t/binding", "temporary")?;
+    let content = String::from_utf8(docs[0].render()?).map_err(|e| e.to_string())?;
+    assert!(content.contains("# keep\r\nGOOGLE_PROJECT=old\r\n"));
+    assert!(content.contains("GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:9/t/binding\r\n"));
+    assert_eq!(
+        docs[1].value["security"]["auth"]["selectedType"],
+        "gemini-api-key"
+    );
+    assert_eq!(docs[1].value["model"]["name"], "gemini-test");
+    Ok(())
+}
+
+#[test]
+fn codex_projection_roundtrips_user_owned_fields() -> Result<()> {
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let mut s = sample(Agent::Codex)?;
+    assert!(s.validate().is_err());
+    s.models.truncate(1);
+    s.default_id = Some(s.models[0].candidate_id.clone());
+    let home = tmp.path().join(".codex");
+    std::fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+    std::fs::write(
+        home.join("config.toml"),
+        "# keep\nmodel_provider = 'old'\n[mcp_servers.demo]\ncommand = 'tool'\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let mut docs = s.documents(tmp.path(), false)?;
+    s.project_into(&mut docs, "http://127.0.0.1:9/t/binding", "test-token")?;
+    let cfg = String::from_utf8(docs[0].render()?).map_err(|e| e.to_string())?;
+    assert!(
+        cfg.contains("# keep")
+            && cfg.contains("mcp_servers.demo")
+            && cfg.contains("wire_api = \"responses\"")
+    );
+    assert_eq!(docs[1].value["models"][0]["slug"], "writer");
+    Ok(())
+}
