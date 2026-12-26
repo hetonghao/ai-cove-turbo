@@ -32,3 +32,13 @@ test("候选删除、重新排序和重复 ID 不会改写已应用版本", () =
   assert.deepEqual(candidates.remove(rows, "1"), [other]);
   assert.deepEqual(rows, [base, other]);
 });
+
+test("discovery_must_not_apply_or_erase_draft", () => {
+  const draft = { ...base, apiFormat: null, contextWindow: 88000 };
+  const apps = [{ selection: { agent: "pi", models: [base] } }];
+  const added = candidates.add([draft], [{ ...base, apiFormat: "openai_chat" }]);
+  assert.equal(added[0], draft);
+  assert.equal(added[0].contextWindow, 88000);
+  assert.deepEqual(candidates.usage(draft, apps), [{ agent: "pi", changed: true }]);
+  assert.equal(apps[0].selection.models[0].apiFormat, "openai_responses");
+});

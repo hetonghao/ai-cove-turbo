@@ -43,7 +43,7 @@ node scripts/agent-client-qa.mjs native-matrix
 TURBO_QA_EVIDENCE="$E" node --test tests/agent-support-docs.test.mjs
 ```
 
-最后一项需在已提交且干净的当前版本上运行，核对两版 OpenCode 和其他客户端的哈希、版本、角色、工具回合、协议和出站路径。证据保存在 `$E/22-native` 与 `$E/opencode-v2/22-native`。确认构建、测试和文件占用已结束后，清理本次任务的 `CARGO_TARGET_DIR`。未覆盖的系统或真实服务保持未验证标记。
+最后一项按 `tests/agent-support-docs.test.mjs` 记录的 macOS arm64 客户端入口文件 SHA-256 逐条核验。更新客户端时先独立计算受测文件摘要，再更新版本和测试常量。最后一项需在已提交且干净的当前版本上运行，核对两版 OpenCode 和其他客户端的哈希、版本、角色、工具回合、协议和出站路径。证据保存在 `$E/22-native` 与 `$E/opencode-v2/22-native`。确认构建、测试和文件占用已结束后，清理本次任务的 `CARGO_TARGET_DIR`。未覆盖的系统或真实服务保持未验证标记。
 
 ## 签名 Secrets
 

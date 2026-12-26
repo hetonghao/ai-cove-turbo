@@ -78,7 +78,15 @@ export function install(mode) {
         if (command === "save_upstream") throw Error("系统凭据库不可用");
         if (command === "preview_application") {
           const r = args.request;
-          if (r.agent === "codex") throw Error("Codex 不支持 Chat Completions");
+          if (r.agent === "codex") {
+            window.agentTest.codex = r;
+            if (
+              r.modelIds.some(
+                (id) => catalog.models.find((m) => m.candidateId === id)?.apiFormat !== "openai_responses",
+              )
+            )
+              throw Error("Codex 不支持 Chat Completions");
+          }
           const prior = routing.targets.find((t) => t.id === r.agent)?.selection.models || [];
           const retained = prior.filter(
             (m) => !r.modelIds.includes(m.candidateId) && !r.removeIds.includes(m.candidateId),
@@ -122,7 +130,6 @@ export function install(mode) {
 export async function exercise(page, mode, snap) {
   const role = (role, name) => page.getByRole(role, { name, exact: true });
   const button = (name) => role("button", name);
-  const tab = (name) => role("tab", name);
   const dialog = page.getByRole("dialog");
   await page.locator('[data-candidate="writer"]').waitFor();
   await snap("catalog");
@@ -131,6 +138,15 @@ export async function exercise(page, mode, snap) {
     await page.locator('[data-config-view="catalog"][role=tab]').press("ArrowRight");
     await page.locator("[data-routing-agents] .rt-agent").first().waitFor();
     await snap("agents");
+    await page.evaluate(() => {
+      window.agentTest.routing.agents[0].error = "Permission denied (os error 13)";
+    });
+    await button("重新检测").click();
+    await page.getByText(/没有权限访问配置/).waitFor();
+    const detail = page.locator("[data-routing-agents] details");
+    assert.equal(await detail.locator("code").isVisible(), false);
+    await detail.locator("summary").click();
+    assert.equal(await detail.locator("code").innerText(), "Permission denied (os error 13)");
     return;
   }
   await button("从上游发现").click();
@@ -143,6 +159,24 @@ export async function exercise(page, mode, snap) {
     () => window.agentTest.routing.catalog.models[2].apiFormat === "openai_responses",
   );
   await role("checkbox", "选择 writer").check();
+  await role("checkbox", "选择 editor").check();
+  await button("应用到智能体").click();
+  const codex = dialog.locator("[data-agent=codex]");
+  await codex.locator("[data-choose-agent]").check();
+  await codex.locator("summary").click();
+  await codex.locator("[data-model-id=writer] [data-visible-model]").uncheck();
+  await codex.locator("[data-model-id=editor] [data-window]").fill("64000");
+  await codex.locator("[data-model-id=editor] [data-up]").click();
+  await snap("codex-options");
+  await button("预览变更").click();
+  await button("确认应用").waitFor();
+  assert.deepEqual(await page.evaluate(() => window.agentTest.codex.catalogOptions), [
+    { id: "editor", window: 64000, visible: true },
+    { id: "writer", window: null, visible: false },
+  ]);
+  assert.match(await dialog.innerText(), /隐藏/);
+  await page.keyboard.press("Escape");
+  await role("checkbox", "选择 editor").uncheck();
   await role("checkbox", "选择 reviewer").check();
   await button("应用到智能体").click();
   for (const id of ["opencode", "pi"])
@@ -211,7 +245,9 @@ export async function exercise(page, mode, snap) {
   assert.match(await dialog.innerText(), /editor/);
   await page.keyboard.press("Escape");
   await page.locator("[data-rt=release][data-id=pi]").click();
-  await dialog.getByRole("button", { name: "解除接入" }).click();
+  const confirm = dialog.getByRole("button", { name: "解除接入" });
+  assert.equal(await confirm.evaluate((el) => getComputedStyle(el).backgroundColor), "rgb(255, 123, 116)");
+  await confirm.click();
   await page.waitForFunction(() => window.agentTest.routing.targets.length === 1);
   assert.equal(await page.evaluate(() => window.agentTest.routing.targets[0].id), "opencode");
   await page.locator('[data-config-view="catalog"][role=tab]').click();

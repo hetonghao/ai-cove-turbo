@@ -15,7 +15,6 @@ AI Cove Turbo 在本机为多个编程智能体提供请求中转、模型配置
 **绑定** 把目标、已授权的上游凭据、模型、端点和配置版本关联起来。每次实际更新后换发仅限本机使用的随机令牌。
 
 **API 端点** 表示模型使用的原生接口。可选 Responses、Chat Completions、Messages 和 Gemini Native。HTTP 或 WebSocket 是独立的传输方式。
-_Avoid_: 网关、脚本、代理（这些只表示 Turbo 的组成部分）。
 
 **压缩模式** 让符合条件的请求在本机以 zstd 压缩后发往 AI Cove。可独立于 WebSocket 模式启用或关闭。
 _Avoid_: Codex 原生压缩、传输压缩（当前模式由 Turbo 管理）。

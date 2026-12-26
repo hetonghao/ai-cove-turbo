@@ -59,13 +59,7 @@
     return;
   }
   const list = window.TurboCandidates;
-  const names = {
-    codex: "Codex",
-    opencode: "OpenCode",
-    pi: "Pi",
-    claude: "Claude Code",
-    gemini: "Gemini CLI",
-  };
+  const names = Object.create(null);
   const roles = {
     codex: { review: "审查", subagent: "子智能体" },
     opencode: { plan: "Plan", build: "Build" },
@@ -85,7 +79,8 @@
     Object.entries(list.formats)
       .map(([id, label]) => option(id, label, current))
       .join("");
-  const submit = (label) => `<button class="rt-button primary" type="submit">${esc(label)}</button>`;
+  const submit = (label, style = "primary") =>
+    `<button class="rt-button ${style}" type="submit">${esc(label)}</button>`;
   const title = (tag, name, note, actions = "") =>
     `<header class="rt-header"><div><span class="eyebrow">${tag}</span><h2>${name}</h2><p>${note}</p></div><div class="rt-actions">${actions}</div></header>`;
   const tag = (label, style = "") => `<span class="rt-tag ${style}">${esc(label)}</span>`;
@@ -117,10 +112,23 @@
       if (!invoke) throw new Error("请在 Turbo 桌面应用中管理本机配置。");
       return invoke(command, args);
     };
+    function problem(error) {
+      const message = String(error?.message ?? error).replace(/^Error: /, "");
+      const code = message.match(/os error (\d+)/i)?.[1];
+      if (!code && /[㐀-鿿]/.test(message)) return esc(message);
+      const note =
+        /permission|access.*denied|not permitted/i.test(message) || ["1", "5", "13"].includes(code)
+          ? "没有权限访问配置。请检查文件权限和系统授权后重试。"
+          : /not found|no such file/i.test(message)
+            ? "找不到配置位置。请检查目录后重新检测。"
+            : "操作未完成。请检查配置路径和磁盘空间后重试。";
+      return `<span>${note}</span><details><summary>技术详情</summary><code>${esc(message)}</code></details>`;
+    }
     function tell(message, error = false) {
       const node = dialog.open ? ui("[data-form-feedback]") : notice;
       if (!node) return;
-      node.textContent = message || "";
+      if (error) node.innerHTML = problem(message);
+      else node.textContent = message || "";
       node.dataset.error = String(error);
       node.hidden = !message;
     }
@@ -133,14 +141,14 @@
     function show(heading, note, body, actions, save) {
       ++requestVersion;
       dialog.innerHTML = `<form><header><div><h2 id="rt-form-heading">${esc(heading)}</h2><p>${esc(note)}</p></div><button class="rt-close" type="button" data-rt="close" aria-label="关闭">×</button></header>
-        <div class="rt-body">${body}</div><p role="alert" data-form-feedback hidden></p>
+        <div class="rt-body">${body}</div><div role="alert" data-form-feedback hidden></div>
         <footer>${button("close", "取消")}${actions}</footer></form>`;
       onSubmit = save;
       if (!dialog.open) dialog.showModal();
       ui("[autofocus]")?.focus();
     }
     function confirmAction(heading, note, label, action) {
-      show(heading, note, "", submit(label), action);
+      show(heading, note, "", submit(label, "danger"), action);
     }
     async function run(action) {
       if (busy) return;
@@ -159,6 +167,7 @@
     async function reload(message) {
       const data = await call("get_routing_state");
       state = data;
+      for (const agent of state.agents) names[agent.id] = agent.name;
       const filter = document.querySelector('[data-filter="upstream"]');
       if (filter) filter.innerHTML = option("all", "全部上游", filter.value) + sources(filter.value);
       document.querySelector("[data-candidate-count]").textContent = data.catalog.models.length;
@@ -213,7 +222,7 @@
             "当前清单只读。请先检查目录，修复后重新加载。",
             button("reload", "重新加载"),
           ) +
-          `<p class="rt-error">${esc(state.problems.catalog)}</p>` +
+          `<div class="rt-error">${problem(state.problems.catalog)}</div>` +
           button("codex", "Codex 目录设置", "plain");
         return;
       }
@@ -408,12 +417,12 @@
                 ) => `<div class="rt-target"><div class="rt-name"><b>${esc(sourceName(t.selection.upstreamId))} · ${t.selection.models.length} 个模型</b>
             <small>${esc(t.selection.models.map(appliedLabel).join("，"))}</small>
             ${t.selection.project ? `<small>${esc(t.selection.project)}</small>` : ""}
-            ${t.problem ? `<small class="rt-error">${esc(t.problem)}</small>` : ""}</div>
+            ${t.problem ? `<div class="rt-error">${problem(t.problem)}</div>` : ""}</div>
             <span class="rt-tag" data-verify="${esc(t.id)}">${esc(verificationLabel(t))}</span>
             <div class="rt-actions">${t.problem ? button("retry", "重试", "", t.id) : ""}${button("configure", "调整", "", t.id)}${button("release", "解除接入", "plain", t.id)}</div></div>`,
               )
               .join("");
-            return `<article class="rt-agent"><div class="rt-line"><span class="rt-monogram" aria-hidden="true">${esc(agent.name[0])}</span><div class="rt-name"><b>${esc(agent.name)}</b><small title="${esc(agent.paths.join(" · "))}">${esc(agent.error || agent.paths.join(" · "))}</small></div>
+            return `<article class="rt-agent"><div class="rt-line"><span class="rt-monogram" aria-hidden="true">${esc(agent.name[0])}</span><div class="rt-name"><b>${esc(agent.name)}</b><div class="rt-location">${agent.error ? problem(agent.error) : `<small title="${esc(agent.paths.join(" · "))}">${esc(agent.paths.join(" · "))}</small>`}</div></div>
             ${tag(agent.detected ? "检测到配置" : "未找到配置")}
             <div class="rt-actions">${agent.id === "codex" ? button("codex", "目录设置", "plain") : ""}${button("select-agent", "选择模型", "", agent.id)}</div></div>${items}</article>`;
           })
@@ -450,6 +459,16 @@
         },
       );
     }
+    function codexOptions(model, selection) {
+      const option = selection?.catalogOptions?.find((row) => row.id === model.candidateId);
+      const name = esc(model.rawModelId);
+      return `<div class="rt-codex-options">
+          <label><input type="checkbox" aria-label="显示 ${name}" data-visible-model ${option?.visible === false ? "" : "checked"}>显示</label>
+          <label>上下文<input type="number" min="1" step="1" data-window aria-label="${name} 的 Codex 上下文" placeholder="${esc(model.contextWindow || "跟随候选")}" value="${esc(option?.window)}"></label>
+          <button type="button" class="rt-button" aria-label="上移 ${name}" data-up>↑</button>
+          <button type="button" class="rt-button" aria-label="下移 ${name}" data-down>↓</button>
+        </div>`;
+    }
     function targetForm(agent, items, current, preselect, refreshIds) {
       const defaults = (id, none = "保留原设置") =>
         option("", id ? "恢复接入前的设置" : none, id) +
@@ -471,7 +490,7 @@
         <div class="rt-grid" ${preselect ? "" : "hidden"}>
         <label>默认模型<select name="defaultId">${defaults(prefs?.defaultId, agent === "gemini" ? "请选择默认模型" : "不指定默认项")}</select></label>${aliasInputs}${dialect}
         ${agent === "gemini" ? '<p class="rt-wide rt-note">确认应用会改用 Gemini API Key 方式，原登录会保留。</p>' : ""}
-        <details class="rt-wide"><summary>逐模型端点与移除设置</summary>${items
+        <details class="rt-wide"><summary>${agent === "codex" ? "端点、显示顺序与上下文" : "逐模型端点与移除设置"}</summary>${items
           .map((m) => {
             const saved = prefs?.models.find((o) => o.candidateId === m.candidateId);
             const candidate = find(m.candidateId);
@@ -489,7 +508,7 @@
                 : "",
               ...Object.entries(list.formats).map(([id, label]) => option(id, label)),
             ].join("");
-            return `<div class="rt-override" data-model-id="${esc(m.candidateId)}"><code>${esc(m.rawModelId)}</code><select aria-label="${esc(m.rawModelId)} 的目标端点">${choices}</select>${saved ? '<label><input type="checkbox" data-remove> 移除</label>' : ""}</div>`;
+            return `<div class="rt-override" data-model-id="${esc(m.candidateId)}"><code>${esc(m.rawModelId)}</code><select aria-label="${esc(m.rawModelId)} 的目标端点">${choices}</select>${saved ? '<label><input type="checkbox" data-remove> 移除</label>' : ""}${agent === "codex" ? codexOptions(m, prefs) : ""}</div>`;
           })
           .join("")}</details></div></section>`;
     }
@@ -509,7 +528,7 @@
                 t.selection.upstreamId === base.upstreamId &&
                 !t.selection.project,
             );
-          const items = list.add(rows, current?.selection.models || []);
+          const items = list.add(current?.selection.models || [], rows);
           return targetForm(id, items, current, id === agentId, refreshIds);
         })
         .join("");
@@ -523,6 +542,16 @@
       for (const choice of fields("[data-choose-agent]"))
         choice.onchange = () => {
           ui(".rt-grid", choice.closest("section")).hidden = !choice.checked;
+        };
+      for (const control of fields("[data-up],[data-down]"))
+        control.onclick = () => {
+          const model = control.closest("[data-model-id]");
+          const up = control.hasAttribute("data-up");
+          const other = up ? model.previousElementSibling : model.nextElementSibling;
+          if (!other?.hasAttribute("data-model-id")) return;
+          if (up) other.before(model);
+          else other.after(model);
+          control.focus();
         };
       function read(section) {
         const agent = section.dataset.agent;
@@ -544,6 +573,16 @@
         }
         return {
           ...base,
+          catalogOptions:
+            agent === "codex"
+              ? fields("[data-model-id]", section)
+                  .filter((el) => !removeIds.includes(el.dataset.modelId))
+                  .map((el) => ({
+                    id: el.dataset.modelId,
+                    visible: ui("[data-visible-model]", el).checked,
+                    window: Number(ui("[data-window]", el).value) || null,
+                  }))
+              : null,
           modelIds,
           agent,
           removeIds,
@@ -572,7 +611,7 @@
           const content = results
             .map(
               ({ request, value, error }) =>
-                `<section class="rt-choice"><b>${names[request.agent]}</b>${error ? `<p class="rt-error">${esc(error)}</p>` : value.map((v) => `<p>${esc(v.path)}</p><pre>${esc(v.content)}</pre>${button("copy-text", "复制片段", "plain")}`).join("")}</section>`,
+                `<section class="rt-choice"><b>${names[request.agent]}</b>${error ? `<div class="rt-error">${problem(error)}</div>` : value.map((v) => `<p>${esc(v.path)}</p><pre>${esc(v.content)}</pre>${button("copy-text", "复制片段", "plain")}`).join("")}</section>`,
             )
             .join("");
           show(
@@ -601,7 +640,7 @@
         .map(({ request, value, error }, index) => {
           const target = names[request.agent];
           if (error)
-            return `<section class="rt-choice"><b>${target}</b><p class="rt-error">${esc(error)}</p></section>`;
+            return `<section class="rt-choice"><b>${target}</b><div class="rt-error">${problem(error)}</div></section>`;
           const defaults = value.selection.models.find(
             (m) => m.candidateId === value.selection.defaultId,
           )?.rawModelId;
@@ -610,16 +649,24 @@
             .filter(([, ids]) => ids.length)
             .map(([key, ids]) => tag(groups[key] + " " + ids.join("、")))
             .join("");
+          const catalogOptions = (value.selection.catalogOptions ?? [])
+            .map((row, i) => {
+              const id = value.selection.models.find((m) => m.candidateId === row.id)?.rawModelId;
+              return tag(
+                `${i + 1}. ${id} · ${row.visible ? "显示" : "隐藏"} · ${row.window ? Number(row.window).toLocaleString("zh-CN") : "跟随候选"}`,
+              );
+            })
+            .join("");
           const roles = Object.entries(value.selection.roles).map(
             ([role, id]) =>
               role + " → " + value.selection.models.find((m) => m.candidateId === id)?.rawModelId,
           );
           return `<section class="rt-choice" data-preview="${index}"><label class="rt-pick"><input type="checkbox" name="apply" value="${index}" ${value.warnings.length ? "" : "checked"}><b>${target}</b>${tag(value.unchanged ? "无变化" : value.warnings.length ? "需确认" : "待应用")}</label>
-          <div class="rt-list">${changes}</div>
+          <div class="rt-list">${changes}${catalogOptions}</div>
           <p>默认模型　${esc(defaults || "保留原设置")}　${esc(roles.join(" · "))}</p>
           ${value.routes.map((route) => `<div class="rt-route"><b>${esc(route.model)}</b><small>${esc(list.formats[route.apiFormat] || "")} · ${esc(route.transport || "HTTP")}</small><code>${esc(route.url)}</code></div>`).join("")}
           ${value.files.map((file) => `<details><summary>${esc(file.path)}</summary><code>${esc(file.fields.join(" · "))}</code></details>`).join("")}
-          ${value.warnings.map((w) => `<p class="rt-error">${esc(w)}</p>`).join("")}<p role="status" data-outcome></p></section>`;
+          ${value.warnings.map((w) => `<p class="rt-error">${esc(w)}</p>`).join("")}<div role="status" data-outcome></div></section>`;
         })
         .join("");
       show(
@@ -643,7 +690,7 @@
               count++;
             } catch (error) {
               outcome.className = "rt-error";
-              outcome.textContent = String(error);
+              outcome.innerHTML = problem(error);
               const retry = document.createElement("button");
               retry.className = "rt-button";
               retry.type = "button";

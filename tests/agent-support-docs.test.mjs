@@ -44,6 +44,68 @@ function validate(text) {
     assert.ok(text.includes(term), term);
 }
 
+// Independently computed over the macOS arm64 entry points used for this release check.
+const sha256 = {
+  "Codex CLI": "dff4bebb18d09865a49a8175b4872cbeebeef752e60cdce0d061fa94ad5ab7bf",
+  Pi: "db7a4181052ad7e1e9bfa4525039119ef1379870cb5c05d1cf5346b95a2dbbf1",
+  "OpenCode V1": "caf965f08f58574a79a9b5b579856d1cf443e8ed55d310e3529ddd5ae8cf5698",
+  "OpenCode V2": "c9590fb67689521185e5f7d640c34ac40a7bde4a4cd5bc11aefb5c73d78e2edc",
+  "Claude Code": "82c0947e258f28cc8531d6d37fb367f06f2731c9bc06368a54038250c34b8d89",
+  "Gemini CLI": "2e1e776ff2f706a0a4f06b53c82cdd1d073e7d72db8c48ee3c01ef42287cf830",
+};
+function expectedClients(dialect) {
+  const expected = [];
+  for (const [client, version, agent, routes] of matrix) {
+    if (agent === "opencode" && !client.toLowerCase().endsWith(dialect)) continue;
+    const cases = routes.map((kind) =>
+      ["opencode", "pi"].includes(agent) ? agent + "-" + endpoints[kind][0] : agent,
+    );
+    if (agent === "opencode") cases.push("opencode-plan", "opencode-build");
+    if (agent === "pi") cases.push("pi-tool");
+    for (const name of cases) expected.push({ name, version, sha256: sha256[client] });
+  }
+  return expected;
+}
+function checkClients(clients, dialect) {
+  const expected = expectedClients(dialect);
+  assert.equal(clients.length, expected.length);
+  for (const { name, version, sha256 } of expected) {
+    const row = clients.find((entry) => entry.name === name);
+    assert.equal(row?.verified, true, name);
+    assert.equal(row.code, 0, name);
+    assert.equal(row.version.match(/\d+\.\d+\.\d+/)?.[0], version, name);
+    assert.equal(row.sha256, sha256, name);
+  }
+}
+
+test("client attestation rejects omitted roles, failures and changed file digests", () => {
+  for (const dialect of ["v1", "v2"]) {
+    const clients = expectedClients(dialect).map((row) => ({ ...row, verified: true, code: 0 }));
+    checkClients(clients, dialect);
+    for (const id of ["opencode-plan", "opencode-build", "pi-tool", "codex"]) {
+      assert.throws(() =>
+        checkClients(
+          clients.filter((row) => row.name !== id),
+          dialect,
+        ),
+      );
+      for (const change of [
+        { verified: false },
+        { version: "8.8.8" },
+        { code: 1 },
+        { sha256: "1".repeat(64) },
+      ]) {
+        assert.throws(() =>
+          checkClients(
+            clients.map((row) => (row.name === id ? { ...row, ...change } : row)),
+            dialect,
+          ),
+        );
+      }
+    }
+  }
+});
+
 async function verifyEvidence(dir) {
   const read = async (file) => JSON.parse(await readFile(join(dir, "22-native", file), "utf8"));
   const [clients, requests, run] = await Promise.all(["matrix.json", "requests.json", "run.json"].map(read));
@@ -52,21 +114,15 @@ async function verifyEvidence(dir) {
   assert.equal(run.revision, execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim());
   assert.equal(run.dirty, false);
   assert.equal(run.dialect, dir.endsWith("opencode-v2") ? "v2" : "v1");
+  checkClients(clients, run.dialect);
   assert.equal(run.observed.toolCall, 1);
   assert.equal(run.observed.toolResult, 1);
   assert.ok(run.observed.plan > 0 && run.observed.build > 0);
-  for (const [client, version, agent, routes] of matrix) {
+  for (const [client, , agent, routes] of matrix) {
     if (agent === "opencode" && !client.toLowerCase().endsWith(run.dialect)) continue;
     for (const kind of routes) {
       const [model, apiFormat, path] = endpoints[kind];
       const name = ["opencode", "pi"].includes(agent) ? agent + "-" + model : agent;
-      const binary = clients.find((b) => b.name === name);
-      assert.ok(
-        binary?.verified &&
-          binary.version.match(/\d+\.\d+\.\d+/)?.[0] === version &&
-          /^[0-9a-f]{64}$/.test(binary.sha256),
-        name,
-      );
       assert.ok(
         requests.some(
           (r) =>

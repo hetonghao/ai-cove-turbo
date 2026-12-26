@@ -3,12 +3,12 @@
 .rt-notice,
 .rt-button,
 .rt-live-filter {
-  --rt-muted: #a8b9b0;
+  --rt-muted: color-mix(in srgb, var(--turbo-muted) 68%, var(--turbo-ink));
   --rt-edge: var(--turbo-accent-line);
   --rt-action: var(--turbo-accent);
   --rt-bg: var(--turbo-model-editor-input-bg);
-  --rt-spacing: clamp(14px, 2vw, 22px);
-  font: 13px/1.5 var(--font-sans);
+  --rt-spacing: clamp(16px, 2vw, 24px);
+  font: var(--turbo-model-editor-label) / 1.5 var(--font-sans);
   color: var(--turbo-ink);
 }
 .rt-card,
@@ -17,7 +17,7 @@
   background: color-mix(in srgb, var(--turbo-shell-config-bg) 62%, var(--turbo-tooltip-bg));
   border: 1px solid var(--rt-edge);
   border-radius: 16px;
-  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.24);
+  box-shadow: var(--turbo-update-bubble-shadow);
 }
 .rt-card {
   width: 100%;
@@ -53,7 +53,7 @@
 .rt-dialog footer {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
 }
 .rt-header,
@@ -72,8 +72,8 @@
 }
 .rt-card h2,
 .rt-dialog h2 {
-  margin: 3px 0;
-  font-size: 19px;
+  margin: 4px 0;
+  font-size: 1.1875rem;
   font-weight: 650;
   letter-spacing: -0.025em;
 }
@@ -84,7 +84,7 @@
 .rt-note {
   color: var(--rt-muted);
   margin: 0;
-  font-size: 12px;
+  font-size: var(--turbo-type-status);
 }
 .rt-actions,
 .rt-list,
@@ -106,7 +106,7 @@
   background: var(--rt-bg);
   border: 1px solid var(--rt-edge);
   border-radius: var(--turbo-radius-sm);
-  padding: 7px 10px;
+  padding: 8px;
   min-height: 34px;
   min-width: 0;
   max-width: 100%;
@@ -127,7 +127,7 @@
 .rt-button,
 .rt-close,
 .rt-move {
-  font: 600 12px/1.3 var(--font-sans);
+  font: 600 var(--turbo-type-status) / 1.3 var(--font-sans);
   cursor: pointer;
   background: var(--turbo-accent-soft);
   white-space: nowrap;
@@ -154,6 +154,16 @@
   color: var(--turbo-on-accent);
   background: var(--turbo-update-bubble-install-hover);
 }
+.rt-button.danger,
+.rt-button.danger:hover:not(:disabled) {
+  color: var(--turbo-on-danger);
+  background: var(--turbo-danger);
+  border-color: var(--turbo-danger);
+}
+.rt-button.danger:hover:not(:disabled) {
+  background: var(--turbo-danger-hover);
+  border-color: var(--turbo-danger-hover);
+}
 .rt-button:disabled {
   cursor: default;
   opacity: 0.48;
@@ -167,7 +177,7 @@
 .rt-toolbar {
   border-block: 1px solid var(--rt-edge);
   padding: 12px var(--rt-spacing);
-  background: rgba(0, 0, 0, 0.1);
+  background: var(--turbo-model-editor-effort-bg);
 }
 .rt-toolbar input[type="search"] {
   flex: 1;
@@ -195,21 +205,21 @@
 }
 .rt-model:hover,
 .rt-line:hover {
-  background: rgba(255, 255, 255, 0.023);
+  background: var(--turbo-accent-soft);
 }
 .rt-model:has(input:checked) {
   background: var(--turbo-accent-soft);
 }
 .rt-move {
   cursor: grab;
-  font-size: 18px;
+  font-size: 1.125rem;
   padding: 2px;
 }
 .rt-name {
   display: grid;
   flex: 1;
   min-width: 0;
-  gap: 3px;
+  gap: 4px;
 }
 .rt-name > *,
 .rt-use {
@@ -219,11 +229,11 @@
 }
 .rt-name b {
   font-weight: 600;
-  font-size: 14px;
+  font-size: var(--turbo-model-editor-value);
 }
 .rt-card code,
 .rt-dialog code {
-  font: 12px/1.55 var(--font-mono);
+  font: var(--turbo-type-status) / 1.55 var(--font-mono);
   color: var(--rt-muted);
   overflow-wrap: anywhere;
 }
@@ -240,8 +250,8 @@
 .rt-monogram {
   color: var(--rt-muted);
   border-radius: 6px;
-  background: rgba(173, 195, 180, 0.08);
-  font-size: 11px;
+  background: var(--turbo-accent-soft);
+  font-size: 0.6875rem;
   padding: 4px 8px;
   overflow-wrap: anywhere;
 }
@@ -266,7 +276,7 @@
   flex-wrap: wrap;
 }
 .rt-target {
-  padding: 10px var(--rt-spacing) 12px;
+  padding: 12px var(--rt-spacing) 12px;
   margin-left: 44px;
 }
 .rt-line .rt-name,
@@ -293,10 +303,10 @@
   margin: auto;
   padding: 0;
   overflow: hidden;
-  background: #111916;
+  background: var(--turbo-tooltip-bg);
 }
 .rt-dialog::backdrop {
-  background: rgba(0, 5, 4, 0.74);
+  background: var(--turbo-model-editor-header-bg);
   backdrop-filter: blur(5px);
 }
 .rt-dialog form {
@@ -315,10 +325,15 @@
   padding: 0 var(--rt-spacing);
   overscroll-behavior: contain;
 }
+.rt-dialog form > header {
+  background: var(--turbo-model-editor-header-bg);
+}
 .rt-dialog footer {
+  background: var(--turbo-model-editor-footer-bg);
+  box-shadow: var(--turbo-model-editor-footer-shadow);
   flex: none;
   justify-content: flex-end;
-  padding: 14px var(--rt-spacing);
+  padding: 16px var(--rt-spacing);
   border-top: 1px solid var(--rt-edge);
   margin-top: 12px;
 }
@@ -326,14 +341,14 @@
   margin-right: auto;
 }
 .rt-dialog [data-form-feedback] {
-  padding: 10px var(--rt-spacing) 0;
+  padding: 12px var(--rt-spacing) 0;
 }
 .rt-grid,
 .rt-fields {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
-  padding: 7px 2px 13px;
+  gap: 16px;
+  padding: 8px 4px 12px;
 }
 .rt-fields {
   grid-template-columns: minmax(0, 1fr);
@@ -341,10 +356,10 @@
 .rt-grid label,
 .rt-fields label {
   display: grid;
-  gap: 5px;
+  gap: 4px;
   min-width: 0;
   color: var(--rt-muted);
-  font-size: 12px;
+  font-size: var(--turbo-type-status);
 }
 .rt-grid label input,
 .rt-fields label input,
@@ -356,22 +371,22 @@
   grid-column: 1/-1;
 }
 .rt-dialog .rt-note {
-  padding: 10px 0;
+  padding: 12px 0;
 }
 .rt-dialog .rt-toolbar {
-  padding: 10px 0;
+  padding: 12px 0;
 }
 .rt-dialog summary {
   cursor: pointer;
   padding-block: 8px;
-  font-size: 12px;
+  font-size: var(--turbo-type-status);
   color: var(--rt-action);
   overflow-wrap: anywhere;
 }
 .rt-dialog pre {
   white-space: pre-wrap;
   word-break: break-word;
-  font: 12px/1.55 var(--font-mono);
+  font: var(--turbo-type-status) / 1.55 var(--font-mono);
   background: var(--rt-bg);
   padding: 12px;
   border-radius: 8px;
@@ -380,12 +395,12 @@
   padding-block: 8px;
 }
 .rt-choice > p {
-  padding: 6px 0;
+  padding: 8px 0;
   overflow-wrap: anywhere;
 }
 .rt-pick {
   cursor: pointer;
-  padding: 10px 2px;
+  padding: 12px 4px;
 }
 .rt-pick code,
 .rt-override code {
@@ -401,16 +416,16 @@
 }
 .rt-route {
   justify-content: space-between;
-  gap: 15px;
-  padding: 6px 0;
+  gap: 16px;
+  padding: 8px 0;
   overflow-wrap: anywhere;
 }
 .rt-close {
-  font-size: 21px;
+  font-size: 1.25rem;
   align-self: flex-start;
 }
 .rt-live-filter {
-  font-size: 11px;
+  font-size: 0.6875rem;
   min-height: 28px;
   padding: 4px 6px;
 }
@@ -420,7 +435,7 @@
 @media (max-width: 800px) {
   .rt-model {
     grid-template-columns: 16px 18px minmax(100px, 1fr) minmax(130px, 165px) auto;
-    gap: 7px;
+    gap: 8px;
   }
   .rt-model .rt-use {
     grid-column: 3 / -1;
@@ -463,7 +478,7 @@
   .rt-actions,
   .rt-line,
   .rt-target {
-    gap: 6px;
+    gap: 8px;
   }
   .b-config-page__header .b-config-view-tabs button {
     padding-inline: 8px;
@@ -498,4 +513,50 @@
   .c-filters {
     grid-template-columns: repeat(auto-fit, minmax(102px, 1fr));
   }
+}
+
+.rt-codex-options {
+  flex: 1 0 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.rt-codex-options label {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+.rt-codex-options input[data-window] {
+  width: 8rem;
+}
+.rt-dialog .rt-grid label,
+.rt-dialog .rt-fields label {
+  font-size: var(--turbo-model-editor-label);
+}
+.rt-dialog input:not([type="checkbox"]),
+.rt-dialog select {
+  font-size: var(--turbo-model-editor-value);
+}
+.rt-dialog [data-form-feedback] {
+  max-height: 26vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.rt-dialog details code,
+.rt-notice details code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.rt-name > .rt-error,
+.rt-location:has(details) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.rt-location small {
+  display: block;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
 }

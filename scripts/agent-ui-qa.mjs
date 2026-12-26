@@ -51,11 +51,11 @@ try {
       await readFile(path.join(root, "index.html")),
     );
     browser = await chromium.launch({ headless: true });
-    for (const width of [1440, 390]) {
+    for (const width of [1440, 390, 375, 768, 1280]) {
       const context = await browser.newContext({
-        viewport: { width, height: width === 390 ? 844 : 940 },
-        colorScheme: width === 390 ? "light" : "dark",
-        reducedMotion: width === 390 ? "reduce" : "no-preference",
+        viewport: { width, height: width <= 390 ? 844 : 940 },
+        colorScheme: width <= 390 ? "light" : "dark",
+        reducedMotion: width <= 390 ? "reduce" : "no-preference",
       });
       const page = await context.newPage();
       const errors = [];
