@@ -1472,7 +1472,12 @@ async fn managed_websocket_revocation_blocks_the_next_turn()
     let mut probe = proxy.capability_probe.clone();
     probe.identity.clone_from(&binding.version);
     let mut headers = probe.headers.clone();
-    headers.extend(binding.auth.clone());
+    headers.extend(
+        binding
+            .authorize()
+            .await
+            .map_err(|()| "credential unavailable")?,
+    );
     probe
         .for_headers(&headers)
         .cache

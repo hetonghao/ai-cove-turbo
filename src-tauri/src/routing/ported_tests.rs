@@ -82,6 +82,7 @@ fn native_provider_write_and_remove_preserve_other_declarations() -> TestResult 
     });
     fs::write(&path, original.to_string())?;
     let mut r = choose(&app, Agent::Opencode)?;
+    r.dialect = super::super::adapters::Dialect::Auto;
     assert!(app.preview(&r).is_err());
     r.dialect = super::super::adapters::Dialect::V2;
     let p = app.preview(&r)?;
@@ -247,5 +248,114 @@ fn invalid_native_model_limit_is_rejected_before_writing() -> TestResult {
     req.dialect = super::super::adapters::Dialect::V2;
     assert!(app.export(&req).is_err());
     assert!(!dir.join("opencode.json").exists());
+    Ok(())
+}
+
+#[test]
+fn release_preserves_comments_added_to_a_new_environment_file() -> TestResult {
+    for exit in [false, true] {
+        let (_tmp, mut app, dir) = fixture(".gemini")?;
+        let p = gemini_request(&mut app)?;
+        let p = app.preview(&p)?;
+        let id = app.apply(&p.ticket)?;
+        let path = dir.join(".env");
+        let original = fs::read_to_string(&path)?;
+        fs::write(&path, format!("{original}# written by the user\n"))?;
+        if exit {
+            app.shutdown()?;
+        } else {
+            app.release(&id)?;
+        }
+        assert_eq!(fs::read_to_string(path)?.trim(), "# written by the user");
+    }
+    Ok(())
+}
+
+#[test]
+fn pi_release_retains_per_model_extensions_without_a_loopback_address() -> TestResult {
+    for exit in [false, true] {
+        let (_tmp, mut app, dir) = fixture(".pi/agent")?;
+        let p = app.preview(&choose(&app, Agent::Pi)?)?;
+        let id = app.apply(&p.ticket)?;
+        let path = dir.join("models.json");
+        let mut doc: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let provider = doc["providers"]
+            .as_object_mut()
+            .and_then(|p| p.values_mut().next())
+            .ok_or("missing provider")?;
+        provider["models"][0]["maxTokens"] = json!(2048);
+        provider["models"]
+            .as_array_mut()
+            .ok_or("models")?
+            .push(json!({"id":"personal","extension":true}));
+        fs::write(&path, doc.to_string())?;
+        if exit {
+            app.shutdown()?;
+        } else {
+            app.release(&id)?;
+        }
+        let restored = fs::read_to_string(path)?;
+        assert!(
+            !restored.contains("127.0.0.1")
+                && !restored.contains("turbo_local_")
+                && !restored.contains("reviewer")
+        );
+        assert!(
+            restored.contains("2048")
+                && restored.contains("personal")
+                && restored.contains("writer")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gemini_interrupted_write_preserves_external_changes() -> TestResult {
+    use super::super::transaction::{Plan, crash_after_first_file};
+    for blocked in [false, true] {
+        let (tmp, mut app, dir) = fixture(".gemini")?;
+        let req = gemini_request(&mut app)?;
+        let p = app.preview(&req)?;
+        let id = app.apply(&p.ticket)?;
+        let data = tmp.path().join("data/routing");
+        let receipt = data.join(format!("targets/{id}.json"));
+        let intent = data.join(format!("intent/{id}.json"));
+        let journal = data.join(format!("pending/{id}.json"));
+        let env = dir.join(".env");
+        let settings = dir.join("settings.json");
+        let mut plans = vec![];
+        fs::copy(&receipt, &intent)?;
+        for path in [&env, &settings, &receipt] {
+            plans.push(Plan::new(path.clone(), None, Some(fs::read(path)?)));
+            fs::remove_file(path)?;
+        }
+        drop(app);
+        crash_after_first_file(&journal, &plans)?;
+        fs::write(&settings, "{\"user\":true}")?;
+        let original = fs::read(&env)?;
+        if blocked {
+            fs::remove_file(&env)?;
+            fs::create_dir(&env)?;
+        }
+        let mut new = Manager::new(tmp.path().to_owned(), &tmp.path().join("data"));
+        new.listen("http://127.0.0.1:34910/v1");
+        new.recover();
+        assert!(new.registry.find(&id).is_none());
+        if blocked {
+            assert!(new.shutdown().is_err());
+            assert!(journal.exists() && intent.exists());
+            fs::remove_dir(&env)?;
+            fs::write(&env, &original)?;
+            new.retry(&id)?;
+        }
+        assert!(
+            !env.exists(),
+            "a partially published local credential was left in place"
+        );
+        assert_eq!(fs::read_to_string(settings)?, "{\"user\":true}");
+        assert!(!receipt.exists() && !journal.exists() && !intent.exists());
+        assert!(new.state().targets.is_empty());
+        new.shutdown()?;
+    }
     Ok(())
 }

@@ -21,6 +21,7 @@ fn sample(agent: Agent) -> Result<Selection> {
         models.push(model);
     }
     Ok(Selection {
+        catalog_options: vec![],
         websockets: false,
         agent,
         upstream_id: "ai-cove".into(),
@@ -185,5 +186,87 @@ fn codex_projection_roundtrips_user_owned_fields() -> Result<()> {
             && cfg.contains("wire_api = \"responses\"")
     );
     assert_eq!(docs[1].value["models"][0]["slug"], "writer");
+    Ok(())
+}
+
+#[test]
+fn agent_preview_blocks_ambiguous_scope_or_unsupported_format() -> Result<()> {
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let mut s = sample(Agent::Opencode)?;
+    let mut docs = s.documents(tmp.path(), false)?;
+    assert!(
+        s.project_into(&mut docs, "http://localhost:9/t/b", "token")
+            .is_err(),
+        "empty OpenCode config has no identified dialect"
+    );
+    for agent in [Agent::Pi, Agent::Opencode, Agent::Gemini] {
+        s.agent = agent;
+        s.models = vec![Candidate::from_entry(
+            "ai-cove",
+            "group/model",
+            &json!({"supported_endpoint_types":["gemini"]}),
+            "manual",
+        )];
+        assert!(
+            s.validate().is_err(),
+            "invalid Gemini path must be blocked before writing {agent:?}"
+        );
+    }
+    Ok(())
+}
+#[test]
+fn claude_rejects_unsupported_model_and_managed_conflict() -> Result<()> {
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let mut s = sample(Agent::Claude)?;
+    assert!(s.validate().is_err());
+    s.models = vec![Candidate::from_entry(
+        "ai-cove",
+        "claude-test",
+        &json!({"supported_endpoint_types":["anthropic"]}),
+        "manual",
+    )];
+    s.roles
+        .insert("subagent".into(), s.models[0].candidate_id.clone());
+    for current in [
+        json!({"model":"other"}),
+        json!({"env":{"ANTHROPIC_MODEL":"another"}}),
+        json!({"model":"sonnet","env":{"ANTHROPIC_DEFAULT_SONNET_MODEL":"alternate"}}),
+        json!({}),
+    ] {
+        let mut docs = s.documents(tmp.path(), false)?;
+        docs[0].value = current.clone();
+        assert!(
+            s.project_into(&mut docs, "http://localhost:9/t/b", "token")
+                .is_err()
+        );
+        assert_eq!(docs[0].value, current);
+    }
+    Ok(())
+}
+#[test]
+fn codex_projection_refuses_profile_conflict_or_chat() -> Result<()> {
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let mut s = sample(Agent::Codex)?;
+    assert!(s.validate().is_err());
+    s.models.truncate(1);
+    let mut docs = s.documents(tmp.path(), false)?;
+    docs[0].value = json!({"profile":"prod","profiles":{"prod":{"model_provider":"custom"}}});
+    assert!(
+        s.project_into(&mut docs, "http://localhost:9/t/b", "token")
+            .is_err()
+    );
+    Ok(())
+}
+#[test]
+fn pi_rejects_stale_revision_and_duplicate_models() -> Result<()> {
+    let mut selection = sample(Agent::Pi)?;
+    selection.models.push(selection.models[0].clone());
+    assert!(selection.validate().is_err());
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let file = dir.path().join("models.json");
+    std::fs::write(&file, "{}").map_err(|e| e.to_string())?;
+    let old = Document::load(&file, Kind::Jsonc)?.revision();
+    std::fs::write(&file, "{\"new\":{}}").map_err(|e| e.to_string())?;
+    assert_ne!(Document::load(&file, Kind::Jsonc)?.revision(), old);
     Ok(())
 }

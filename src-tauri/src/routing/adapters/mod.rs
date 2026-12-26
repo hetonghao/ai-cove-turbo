@@ -39,7 +39,17 @@ pub(crate) enum Dialect {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct CatalogOption {
+    pub id: String,
+    pub visible: bool,
+    pub window: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Selection {
+    #[serde(default)]
+    pub catalog_options: Vec<CatalogOption>,
     pub agent: Agent,
     #[serde(default)]
     pub websockets: bool,
@@ -226,6 +236,48 @@ impl Selection {
             .find(|m| m.candidate_id == id)
             .ok_or_else(|| "默认项或角色仍在使用被移除的模型，请先重新分配".into())
     }
+    pub(super) fn update_catalog_options(
+        &mut self,
+        updates: Option<&[CatalogOption]>,
+    ) -> Result<()> {
+        if self.agent != Agent::Codex {
+            if updates.is_some() {
+                return Err("仅 Codex 支持目录覆盖".into());
+            }
+            return Ok(());
+        }
+        if let Some(updates) = updates {
+            if updates.len() != self.models.len() {
+                return Err("Codex 目录与所选模型不一致".into());
+            }
+            let mut order = BTreeMap::new();
+            for (i, option) in updates.iter().enumerate() {
+                self.model(&option.id)?;
+                if option.window == Some(0) || order.insert(&option.id, i).is_some() {
+                    return Err("请核对 Codex 窗口和排序".into());
+                }
+            }
+            self.models.sort_by_key(|m| order.get(&m.candidate_id));
+            self.catalog_options = updates.to_vec();
+        } else {
+            self.catalog_options = self
+                .models
+                .iter()
+                .map(|m| {
+                    self.catalog_options
+                        .iter()
+                        .find(|o| o.id == m.candidate_id)
+                        .cloned()
+                        .unwrap_or_else(|| CatalogOption {
+                            id: m.candidate_id.clone(),
+                            visible: true,
+                            window: None,
+                        })
+                })
+                .collect();
+        }
+        Ok(())
+    }
     pub(crate) fn validate(&self) -> Result<()> {
         if self.models.is_empty() {
             return Err("请至少选择一个候选，或使用解除接入".into());
@@ -248,6 +300,9 @@ impl Selection {
             let api = m
                 .api_format
                 .ok_or_else(|| format!("请先为 {} 选择 API 端点", m.raw_model_id))?;
+            if !api.accepts_model(&m.raw_model_id) {
+                return Err("该模型 ID 不能安全用作 Gemini 请求路径".into());
+            }
             let required = match self.agent {
                 Agent::Codex => Some(ApiFormat::OpenAiResponses),
                 Agent::Claude => Some(ApiFormat::Anthropic),

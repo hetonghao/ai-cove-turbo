@@ -22,6 +22,8 @@ pub(super) struct Vault {
     #[cfg(all(not(test), any(target_os = "macos", target_os = "windows")))]
     service: &'static str,
     #[cfg(test)]
+    pub(super) locked: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
     entries: std::sync::Mutex<BTreeMap<String, String>>,
 }
 
@@ -30,6 +32,8 @@ impl Default for Vault {
         Self {
             #[cfg(all(not(test), any(target_os = "macos", target_os = "windows")))]
             service: "com.aicove.turbo.routing",
+            #[cfg(test)]
+            locked: Default::default(),
             #[cfg(test)]
             entries: Default::default(),
         }
@@ -46,6 +50,9 @@ impl Vault {
         Ok(())
     }
     pub(crate) fn get(&self, id: &str) -> Result<String> {
+        if self.locked.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(STORE_ERROR.into());
+        }
         self.entries
             .lock()
             .map_err(|_| STORE_ERROR)?
@@ -384,12 +391,17 @@ mod tests {
 impl Upstreams {
     pub(super) fn point_to_fixture(
         &mut self,
+        id: &str,
         addr: std::net::SocketAddr,
         vault: &Vault,
         private: bool,
     ) -> Result<()> {
         assert!(addr.ip().is_loopback());
-        let source = self.items.first_mut().ok_or("no source")?;
+        let source = self
+            .items
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or("no source")?;
         let old = vault.get(&source.credential_id()?)?;
         if private {
             source.root = format!("http://{addr}");

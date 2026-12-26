@@ -136,11 +136,11 @@ async fn start_response(
 ) -> bool {
     let entered_at = std::time::Instant::now();
     if let Some(binding) = &session.state.binding
-        && !super::super::bindings::valid_frame(
+        && (!super::super::bindings::valid_frame(
             binding,
             &payload,
             session.last_completed_model.as_deref(),
-        )
+        ) || binding.authorize().await.is_err())
     {
         let _ = send_error(
             client,

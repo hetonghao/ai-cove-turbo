@@ -26,16 +26,10 @@ pub(crate) async fn revoke_credential(runtime: Runtime<'_>, id: String) -> Resul
 }
 #[tauri::command]
 pub(crate) async fn discover_models(runtime: Runtime<'_>, id: String) -> Result<Discovery> {
-    let (source, headers) = runtime.with_routing(move |m| m.discovery(&id)).await?;
-    let snapshot = super::discover(&source, headers).await?;
+    let (source, headers, seq) = runtime.with_routing(move |m| m.discovery(&id)).await?;
+    let result = super::discover(&source, headers).await;
     runtime
-        .with_routing(move |m| {
-            if m.is_current(&source) {
-                Ok(snapshot)
-            } else {
-                Err("发现期间上游或凭据发生变化，请重试".into())
-            }
-        })
+        .with_routing(move |m| m.finish_discovery(&source, &seq, result))
         .await
 }
 #[tauri::command]

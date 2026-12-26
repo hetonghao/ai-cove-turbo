@@ -15,19 +15,52 @@ fn damaged_legacy_catalog_keeps_target_recovery_available() -> Result<()> {
     let legacy = crate::catalog::fixed_catalog_path(dir.path());
     fs::create_dir_all(legacy.parent().ok_or("missing")?).map_err(|e| e.to_string())?;
     fs::write(&legacy, b"{unreadable").map_err(|e| e.to_string())?;
-    assert!(app.migrate(PRESET).is_err());
+    app.migrate(PRESET)?;
     let snapshot = json!(app.state());
-    assert!(snapshot["problems"]["catalog"].is_string());
+    assert!(snapshot["problems"]["legacy"].is_string());
+    assert!(snapshot["problems"]["catalog"].is_null());
     assert_eq!(
         snapshot["agents"].as_array().map(Vec::len),
         Some(Agent::ALL.len())
     );
-    assert!(app.save_candidates(0, vec![]).is_err());
+    app.listen("http://127.0.0.1:31459/v1");
+    app.save_upstream(NewUpstream {
+        id: Some(PRESET.into()),
+        name: "AI Cove".into(),
+        base_url: "https://api.ai-cove.com/v1".into(),
+        auth: Auth::Bearer,
+        api_key: "mock-key".into(),
+    })?;
+    let manual = Candidate::from_entry(
+        PRESET,
+        "manual",
+        &json!({"supported_endpoint_types":["openai"]}),
+        "manual",
+    );
+    app.save_candidates(0, vec![manual])?;
+    let pi = choose(&app, Agent::Pi)?;
+    assert!(!app.export(&pi)?.is_empty());
+    let p = app.preview(&pi)?;
+    app.apply(&p.ticket)?;
+    app.shutdown()?;
     assert_eq!(
         fs::read(&legacy).map_err(|e| e.to_string())?,
         b"{unreadable"
     );
-    assert!(!dir.path().join("data/routing/candidates.json").exists());
+    fs::write(
+        &legacy,
+        r#"{"models":[{"slug":"manual"},{"slug":"legacy-model"}]}"#,
+    )
+    .map_err(|e| e.to_string())?;
+    app.migrate(PRESET)?;
+    app.migrate(PRESET)?;
+    let book = app.state().catalog;
+    assert_eq!(book.models.len(), 2);
+    assert_eq!(
+        book.models[0].api_format,
+        Some(super::ApiFormat::OpenAiChat)
+    );
+    assert_eq!(book.models[1].raw_model_id, "legacy-model");
     Ok(())
 }
 
@@ -60,6 +93,11 @@ fn choose(app: &Manager, agent: Agent) -> Result<Request> {
     let state = app.state();
     Ok(Request {
         agent,
+        dialect: if agent == Agent::Opencode {
+            super::adapters::Dialect::V1
+        } else {
+            super::adapters::Dialect::Auto
+        },
         upstream_id: PRESET.into(),
         revision: state.catalog.revision,
         model_ids: state
@@ -661,3 +699,137 @@ async fn occupied_proxy_port_releases_only_stale_bindings()
     drop(occupied);
     Ok(())
 }
+
+#[tokio::test]
+async fn binding_credentials_reject_wrong_target_or_locked_store() -> Result<()> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let mut app = prepared(dir.path())?;
+    let p = app.preview(&choose(&app, Agent::Pi)?)?;
+    let id = app.apply(&p.ticket)?;
+    let binding = app.registry.find(&id).ok_or("missing")?;
+    assert!(binding.authorize().await.is_ok());
+    app.set_store_locked(true);
+    assert!(binding.authorize().await.is_err());
+    assert!(app.registry.find(&id).is_none());
+    assert!(app.retry(&id).is_err());
+    app.set_store_locked(false);
+    assert!(binding.authorize().await.is_err());
+    app.retry(&id)?;
+    assert_ne!(
+        app.registry.find(&id).ok_or("binding")?.version,
+        binding.version
+    );
+    app.shutdown()
+}
+
+#[tokio::test]
+async fn discovery_rejects_stale_key_and_foreign_redirect() -> Result<()> {
+    use axum::http::StatusCode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let mut app = prepared(tmp.path())?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| e.to_string())?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    app.point_to_fixture(addr, false)?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let router=Router::new().fallback(move|uri:Uri,headers:HeaderMap|{
+        let index=observed.fetch_add(1,Ordering::Relaxed);
+        async move {
+            assert_eq!(uri.path(),"/gateway/v1/models");
+            assert_eq!(headers.get("authorization").and_then(|v|v.to_str().ok()),Some("Bearer fake-upstream-secret"));
+            match index {
+                0=>StatusCode::UNAUTHORIZED.into_response(),
+                1=>axum::Json(json!({"data":[{"id":"writer","supported_endpoint_types":["openai-response"]}]})).into_response(),
+                2=>StatusCode::FORBIDDEN.into_response(),
+                3=>axum::response::Redirect::temporary(&format!("http://{addr}/other")).into_response(),
+                _=>StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+    });
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let pi = choose(&app, Agent::Pi)?;
+    let (old, _, epoch) = app.discovery(PRESET)?;
+    for i in 0..5 {
+        let (source, headers, seq) = app.discovery(PRESET)?;
+        let response = super::discover(&source, headers).await;
+        let received = app.finish_discovery(&source, &seq, response);
+        assert_eq!(received.is_ok(), i == 1);
+        let preview = app.preview(&pi);
+        if i == 0 {
+            assert!(preview.is_err());
+        } else {
+            let warnings = json!(preview?)["warnings"].as_array().map(Vec::len);
+            assert_eq!(warnings, Some(if i == 1 { 1 } else { 2 }));
+        }
+    }
+    assert!(
+        app.finish_discovery(
+            &old,
+            &epoch,
+            Err(super::candidates::DiscoveryError::Unauthorized)
+        )
+        .is_err()
+    );
+    assert!(app.preview(&pi).is_ok());
+    assert_eq!(app.state().catalog.models.len(), 2);
+    assert_eq!(calls.load(Ordering::Relaxed), 5);
+    server.abort();
+    Ok(())
+}
+
+#[test]
+fn agent_preview_preserves_siblings_and_unselected_roles() -> Result<()> {
+    let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let mut app = prepared(root.path())?;
+    let mut models = app.state().catalog.models;
+    for m in &mut models {
+        m.api_format = Some(super::ApiFormat::OpenAiResponses);
+        m.context_window = Some(128000);
+    }
+    app.save_candidates(1, models.clone())?;
+    let pi = app.preview(&choose(&app, Agent::Pi)?)?;
+    let other = app.apply(&pi.ticket)?;
+    let path = root.path().join(".pi/agent/models.json");
+    let other_bytes = fs::read(&path).map_err(|e| e.to_string())?;
+    let mut codex = choose(&app, Agent::Codex)?;
+    codex.default_id = Some(models[1].candidate_id.clone());
+    codex
+        .roles
+        .insert("review".into(), models[0].candidate_id.clone());
+    let p = app.preview(&codex)?;
+    let target = app.apply(&p.ticket)?;
+    let r:Request=serde_json::from_value(json!({"agent":"codex","upstreamId":PRESET,"revision":2,
+        "catalogOptions":[{"id":models[1].candidate_id,"visible":true,"window":64000},{"id":models[0].candidate_id,"visible":false}]})).map_err(|e|e.to_string())?;
+    let p = app.preview(&r)?;
+    assert_eq!(
+        json!(p)["selection"]["roles"]["review"],
+        models[0].candidate_id
+    );
+    app.apply(&p.ticket)?;
+    let current: Value = serde_json::from_slice(
+        &fs::read(crate::catalog::fixed_catalog_path(root.path())).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    let rows = current["models"].as_array().ok_or("models")?;
+    assert!(
+        rows.iter()
+            .any(|m| m["slug"] == "writer" && m["visibility"] == "hide" && m["priority"] == 1)
+    );
+    assert!(
+        rows.iter()
+            .any(|m| m["slug"] == "reviewer" && m["context_window"] == 64000 && m["priority"] == 0)
+    );
+    assert_eq!(fs::read(path).map_err(|e| e.to_string())?, other_bytes);
+    assert_eq!(app.state().catalog.models, models);
+    app.release(&target)?;
+    assert!(app.registry.find(&other).is_some());
+    app.shutdown()
+}
+
+#[path = "isolation_tests.rs"]
+mod isolation_tests;

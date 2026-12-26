@@ -46,6 +46,15 @@ impl ApiFormat {
         }
     }
 
+    pub(crate) fn accepts_model(self, model: &str) -> bool {
+        !model.is_empty()
+            && !matches!(model, "." | "..")
+            && (self != Self::GeminiNative
+                || model
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)))
+    }
+
     pub(crate) fn endpoint(self, model: &str) -> String {
         match self {
             Self::OpenAiResponses => "/v1/responses".to_owned(),

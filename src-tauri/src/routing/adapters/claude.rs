@@ -21,6 +21,11 @@ pub(super) fn project(s: &Selection, docs: &mut [Document], base: &str, token: &
                 "CLAUDE_CODE_USE_BEDROCK",
                 "CLAUDE_CODE_USE_VERTEX",
                 "CLAUDE_CODE_USE_FOUNDRY",
+                "CLAUDE_CODE_USE_GATEWAY",
+                "CLAUDE_CODE_USE_MANTLE",
+                "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+                "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+                "ANTHROPIC_CUSTOM_HEADERS",
             ]
             .iter()
             .any(|k| env.get(k).is_some_and(|v| v != "" && v != "0"))
@@ -53,8 +58,36 @@ pub(super) fn project(s: &Selection, docs: &mut [Document], base: &str, token: &
             .ok_or("Claude Code 不支持该角色")?;
         env.insert(*key, json!(s.model(id)?.raw_model_id));
     }
+    let effective = |key: &str| {
+        env.get(key)
+            .or_else(|| current?.get(key))
+            .and_then(Value::as_str)
+    };
+    let selected = doc
+        .value
+        .get("model")
+        .and_then(Value::as_str)
+        .or_else(|| effective("ANTHROPIC_MODEL"));
+    let primary = selected.and_then(|model| {
+        if let Some((_, key)) = ALIASES
+            .iter()
+            .find(|(alias, _)| *alias == model && *alias != "subagent")
+        {
+            effective(key)
+        } else {
+            Some(model)
+        }
+    });
+    if !s
+        .models
+        .iter()
+        .any(|m| Some(m.raw_model_id.as_str()) == primary)
+    {
+        return Err("主模型或当前别名没有分配给 Claude Code，请明确选择可用的默认模型".into());
+    }
     if s.models.iter().any(|m| {
-        s.default_id.as_ref() != Some(&m.candidate_id)
+        Some(m.raw_model_id.as_str()) != primary
+            && s.default_id.as_ref() != Some(&m.candidate_id)
             && !s.roles.values().any(|id| id == &m.candidate_id)
     }) {
         return Err("请为所选 Claude 模型指定默认项或别名".into());

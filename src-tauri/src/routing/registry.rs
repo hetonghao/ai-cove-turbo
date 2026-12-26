@@ -4,7 +4,7 @@ use super::{
     ApiFormat,
     adapters::{Agent, Selection},
     digest,
-    upstreams::{LOCAL_PREFIX, Upstream},
+    upstreams::{LOCAL_PREFIX, Upstream, Vault},
 };
 use axum::http::HeaderMap;
 use std::{
@@ -22,7 +22,8 @@ pub(crate) struct Binding {
     pub source: Upstream,
     pub websockets: bool,
     pub models: BTreeMap<String, ApiFormat>,
-    pub auth: HeaderMap,
+    vault: Arc<Vault>,
+    credential_digest: String,
     active: AtomicBool,
     token_digest: String,
     responses: RwLock<VecDeque<(String, String)>>,
@@ -40,7 +41,8 @@ impl Binding {
         selection: &Selection,
         version: String,
         source: Upstream,
-        auth: HeaderMap,
+        vault: Arc<Vault>,
+        auth: &HeaderMap,
         token: &str,
     ) -> Self {
         Self {
@@ -54,13 +56,35 @@ impl Binding {
                 .iter()
                 .filter_map(|m| Some((m.raw_model_id.clone(), m.api_format?)))
                 .collect(),
-            auth,
+            vault,
+            credential_digest: Self::authentication_digest(auth),
             token_digest: digest(token.as_bytes()),
             responses: RwLock::default(),
             active: AtomicBool::new(true),
         }
     }
 
+    fn authentication_digest(auth: &HeaderMap) -> String {
+        auth.values()
+            .next()
+            .map_or_else(String::new, |value| digest(value.as_bytes()))
+    }
+    pub(crate) async fn authorize(self: &Arc<Self>) -> Result<HeaderMap, ()> {
+        if !self.active.load(Ordering::Acquire) {
+            return Err(());
+        }
+        let binding = Arc::clone(self);
+        let result =
+            tokio::task::spawn_blocking(move || binding.source.headers(&binding.vault)).await;
+        if let Ok(Ok(headers)) = result
+            && Self::authentication_digest(&headers) == self.credential_digest
+            && self.active.load(Ordering::Acquire)
+        {
+            return Ok(headers);
+        }
+        self.active.store(false, Ordering::Release);
+        Err(())
+    }
     pub(crate) fn accepts(&self, token: &str) -> bool {
         self.active.load(Ordering::Acquire)
             && token.starts_with(LOCAL_PREFIX)
@@ -100,7 +124,18 @@ impl Binding {
 pub(crate) struct Registry(RwLock<BTreeMap<String, Arc<Binding>>>);
 impl Registry {
     pub(crate) fn find(&self, id: &str) -> Option<Arc<Binding>> {
-        self.0.read().ok()?.get(id).cloned()
+        self.0
+            .read()
+            .ok()?
+            .get(id)
+            .filter(|item| item.active.load(Ordering::Acquire))
+            .cloned()
+    }
+    pub(super) fn locked(&self, id: &str) -> bool {
+        self.0.read().is_ok_and(|map| {
+            map.get(id)
+                .is_some_and(|b| !b.active.load(Ordering::Acquire))
+        })
     }
     pub(super) fn publish(&self, id: &str, next: Option<Binding>) {
         let mut entries = self

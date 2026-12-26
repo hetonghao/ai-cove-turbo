@@ -26,12 +26,6 @@ pub(super) fn project(s: &Selection, docs: &mut [Document], base: &str, token: &
         return Err("检测到其他 Gemini 认证或本地代理，请先处理配置冲突".into());
     }
     let name = &model.raw_model_id;
-    if !name
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-    {
-        return Err("Gemini 模型 ID 不能安全写入 .env".into());
-    }
     env.set(&["GOOGLE_GEMINI_BASE_URL"], json!(base))?;
     env.set(&["GEMINI_API_KEY"], json!(token))?;
     env.set(&["GEMINI_MODEL"], json!(name))?;

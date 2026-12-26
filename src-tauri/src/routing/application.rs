@@ -2,8 +2,8 @@
 //! and catalog locks. Preview tickets identify a specific selection and file revisions.
 use super::{
     ApiFormat, Result,
-    adapters::{Agent, Dialect, Selection},
-    candidates::{Candidate, Catalog},
+    adapters::{Agent, CatalogOption, Dialect, Selection},
+    candidates::{Candidate, Catalog, Discovery, DiscoveryError},
     document::{Document, Ownership},
     registry::{Binding, Registry},
     upstreams::{NewUpstream, Upstream, Upstreams, Vault, random_id},
@@ -28,6 +28,7 @@ pub(crate) struct Request {
     pub default_id: Option<String>,
     pub roles: BTreeMap<String, String>,
     pub overrides: BTreeMap<String, ApiFormat>,
+    pub catalog_options: Option<Vec<CatalogOption>>,
     pub project: Option<PathBuf>,
     pub dialect: Dialect,
 }
@@ -42,6 +43,7 @@ impl Default for Request {
             default_id: None,
             roles: BTreeMap::new(),
             overrides: BTreeMap::new(),
+            catalog_options: None,
             project: None,
             dialect: Dialect::Auto,
         }
@@ -98,15 +100,24 @@ struct PendingPreview {
     revisions: BTreeMap<PathBuf, Option<String>>,
 }
 
+struct DiscoveryEvidence {
+    credential_version: Option<String>,
+    observed: std::time::Instant,
+    denied: bool,
+    formats: BTreeMap<String, Vec<String>>,
+}
+
 pub(crate) struct Manager {
     root: PathBuf,
     home: PathBuf,
-    vault: Vault,
+    vault: Arc<Vault>,
     websockets: bool,
     endpoint: Option<String>,
     pub registry: Arc<Registry>,
     catalog: Option<Catalog>,
     sources: Upstreams,
+    discovering: BTreeMap<String, String>,
+    evidence: BTreeMap<String, DiscoveryEvidence>,
     targets: BTreeMap<String, Receipt>,
     previews: BTreeMap<String, PendingPreview>,
     problems: BTreeMap<String, String>,
@@ -149,12 +160,14 @@ impl Manager {
         Self {
             home,
             root,
-            vault: Vault::default(),
+            vault: Arc::default(),
             websockets: true,
             endpoint: None,
             registry: Arc::default(),
             catalog: None,
             sources,
+            discovering: BTreeMap::new(),
+            evidence: BTreeMap::new(),
             targets: BTreeMap::new(),
             previews: BTreeMap::new(),
             problems,
@@ -168,13 +181,12 @@ impl Manager {
                 .unwrap_or_else(|| "正在读取模型候选".into())
         })
     }
-    pub(crate) fn migrate(&mut self, source: &str) -> Result<()> {
-        match Catalog::open(
-            &self.root.join("candidates.json"),
-            &crate::catalog::fixed_catalog_path(&self.home),
-            source,
-        ) {
+    fn set_catalog(&mut self, book: Result<Catalog>) -> Result<()> {
+        match book {
             Ok(book) => {
+                if self.catalog.as_ref() != Some(&book) {
+                    self.previews.clear();
+                }
                 self.catalog = Some(book);
                 self.problems.remove("catalog");
                 Ok(())
@@ -186,15 +198,33 @@ impl Manager {
             }
         }
     }
-    pub(crate) fn defer_migration(&mut self) {
-        if self.root.join("candidates.json").is_file() {
-            let _ = self.migrate("legacy");
-        } else {
+    pub(crate) fn migrate(&mut self, source: &str) -> Result<()> {
+        let path = self.root.join("candidates.json");
+        let result = Catalog::open(
+            &path,
+            &crate::catalog::fixed_catalog_path(&self.home),
+            source,
+        );
+        match result {
+            Err(reason) => self.save_pending_migration(&reason),
+            Ok(book) => {
+                self.problems.remove("legacy");
+                self.set_catalog(Ok(book))
+            }
+        }
+    }
+    fn save_pending_migration(&mut self, reason: &str) -> Result<()> {
+        let book = Catalog::deferred(&self.root.join("candidates.json"));
+        if book.as_ref().is_ok_and(|c| c.pending_legacy) {
             self.problems.insert(
-                "catalog".into(),
-                "旧版写入尚未恢复，请先修复 Codex 目录".into(),
+                "legacy".into(),
+                format!("{reason}。其他智能体可继续使用独立清单。"),
             );
         }
+        self.set_catalog(book)
+    }
+    pub(crate) fn defer_migration(&mut self) {
+        let _ = self.save_pending_migration("旧版写入尚未恢复，请先修复 Codex 目录");
     }
     pub(crate) fn prefer_websockets(&mut self, enabled: bool) {
         if self.websockets != enabled {
@@ -215,7 +245,9 @@ impl Manager {
                 .is_none_or(|c| c.check_current(&catalog_path).is_err())
         {
             self.previews.clear();
-            let _ = self.migrate("legacy");
+            let _ = self.set_catalog(
+                Catalog::read(&catalog_path).and_then(|c| c.ok_or_else(|| "清单不可用".to_owned())),
+            );
         }
         let source_path = self.root.join("upstreams.json");
         if self.sources.check_current(&source_path).is_err()
@@ -239,6 +271,12 @@ impl Manager {
             }
         }
         for (id, r) in &self.targets {
+            if self.registry.locked(id) {
+                self.problems.insert(
+                    id.clone(),
+                    "系统凭据不可用或已变化，接入暂停。解锁后重试或重新设置密钥".into(),
+                );
+            }
             if self.registry.find(id).is_some() && r.files.iter().any(|file| !file.matches_disk()) {
                 self.registry.publish(id, None);
                 self.problems.insert(
@@ -299,15 +337,19 @@ impl Manager {
         let id = self
             .sources
             .save(&self.root.join("upstreams.json"), &self.vault, input)?;
-        self.registry.invalidate(&id);
-        self.previews.clear();
+        self.invalidate_source(&id, "凭据已更新，请重新应用");
+        Ok(id)
+    }
+    fn invalidate_source(&mut self, id: &str, reason: &str) {
+        self.registry.invalidate(id);
+        self.discovering.remove(id);
+        self.evidence.remove(id);
+        self.previews.retain(|_, p| p.source.id != id);
         for (key, receipt) in &self.targets {
             if receipt.selection.upstream_id == id {
-                self.problems
-                    .insert(key.clone(), "凭据已更新，请重新应用".into());
+                self.problems.insert(key.clone(), reason.into());
             }
         }
-        Ok(id)
     }
     pub(crate) fn remove_upstream(&mut self, id: &str) -> Result<()> {
         let book = self.catalog()?;
@@ -319,27 +361,71 @@ impl Manager {
         }
         self.sources
             .remove(&self.root.join("upstreams.json"), &self.vault, id)?;
-        self.previews.clear();
-        self.registry.invalidate(id);
+        self.invalidate_source(id, "上游已移除");
         Ok(())
     }
     pub(crate) fn revoke(&mut self, id: &str) -> Result<()> {
-        self.registry.invalidate(id);
-        self.previews.clear();
+        self.invalidate_source(id, "密钥已停用");
         self.sources
-            .revoke(&self.root.join("upstreams.json"), &self.vault, id)?;
-        for (key, receipt) in &self.targets {
-            if receipt.selection.upstream_id == id {
-                self.problems.insert(key.clone(), "密钥已撤销".into());
-            }
-        }
-        Ok(())
+            .revoke(&self.root.join("upstreams.json"), &self.vault, id)
     }
-    pub(crate) fn discovery(&self, id: &str) -> Result<(Upstream, HeaderMap)> {
+    pub(crate) fn discovery(&mut self, id: &str) -> Result<(Upstream, HeaderMap, String)> {
         self.sources
             .check_current(&self.root.join("upstreams.json"))?;
         let source = self.sources.get(id)?;
-        Ok((source.clone(), source.headers(&self.vault)?))
+        let headers = source.headers(&self.vault)?;
+        let seq = random_id()?;
+        self.discovering.insert(id.into(), seq.clone());
+        Ok((source.clone(), headers, seq))
+    }
+    pub(crate) fn finish_discovery(
+        &mut self,
+        source: &Upstream,
+        seq: &str,
+        result: std::result::Result<Discovery, DiscoveryError>,
+    ) -> Result<Discovery> {
+        if self.discovering.get(&source.id).map(String::as_str) != Some(seq)
+            || !self.is_current(source)
+        {
+            return Err("发现期间上游或凭据已变更，请重新获取".into());
+        }
+        self.sources
+            .check_current(&self.root.join("upstreams.json"))?;
+        self.discovering.remove(&source.id);
+        self.previews.retain(|_, p| p.source.id != source.id);
+        let denied = matches!(result, Err(DiscoveryError::Unauthorized));
+        if denied {
+            self.invalidate_source(&source.id, "上游拒绝了该凭据，请重新设置密钥");
+        }
+        if result.is_ok() || denied || !self.evidence.get(&source.id).is_some_and(|e| e.denied) {
+            let formats = result
+                .as_ref()
+                .ok()
+                .into_iter()
+                .flat_map(|d| &d.models)
+                .map(|m| (m.raw_model_id.clone(), m.advertised_formats.clone()))
+                .collect();
+            self.evidence.insert(
+                source.id.clone(),
+                DiscoveryEvidence {
+                    credential_version: source.credential_version.clone(),
+                    observed: std::time::Instant::now(),
+                    denied,
+                    formats,
+                },
+            );
+        }
+        result.map_err(|e| e.to_string())
+    }
+    fn check_access(&self, source: &Upstream) -> Result<Option<&DiscoveryEvidence>> {
+        let evidence = self
+            .evidence
+            .get(&source.id)
+            .filter(|e| e.credential_version == source.credential_version);
+        if evidence.is_some_and(|e| e.denied) {
+            return Err(DiscoveryError::Unauthorized.to_string());
+        }
+        Ok(evidence.filter(|e| e.observed.elapsed() < std::time::Duration::from_secs(300)))
     }
     pub(crate) fn is_current(&self, source: &Upstream) -> bool {
         self.sources.get(&source.id) == Ok(source)
@@ -347,10 +433,14 @@ impl Manager {
 
     fn selection(&self, request: &Request) -> Result<Selection> {
         let catalog = self.catalog()?;
+        if request.agent == Agent::Codex && catalog.pending_legacy {
+            return Err("请先修复待迁入的 Codex 目录，再应用到 Codex".into());
+        }
         if request.revision != catalog.revision {
             return Err("候选有变更，请先刷新".into());
         }
         let mut choice = Selection {
+            catalog_options: vec![],
             agent: request.agent,
             websockets: request.agent == Agent::Codex
                 && self.websockets
@@ -368,6 +458,9 @@ impl Manager {
             .filter(|r| r.selection.upstream_id == choice.upstream_id)
         {
             choice.models.clone_from(&previous.selection.models);
+            choice
+                .catalog_options
+                .clone_from(&previous.selection.catalog_options);
             choice
                 .models
                 .retain(|m| !request.remove_ids.contains(&m.candidate_id));
@@ -404,6 +497,7 @@ impl Manager {
                 .ok_or("无法覆盖未选择的模型")?;
             row.api_format = Some(*format);
         }
+        choice.update_catalog_options(request.catalog_options.as_deref())?;
         choice.validate()?;
         Ok(choice)
     }
@@ -471,6 +565,7 @@ impl Manager {
         if source.credential_version.is_none() {
             return Err("请先在上游中保存该目标的密钥，或选择仅导出".into());
         }
+        let evidence = self.check_access(&source)?;
         let id = selection.id();
         let docs = self.render(&selection, "TURBO_LOCAL_PLACEHOLDER")?;
         let mut files = vec![];
@@ -486,16 +581,15 @@ impl Manager {
         let mut routes = vec![];
         for m in &selection.models {
             let api = m.api_format.ok_or("未选择协议")?;
-            if m.advertised_formats.is_empty() {
+            let declared = evidence
+                .and_then(|entry| entry.formats.get(&m.raw_model_id))
+                .map_or(&[][..], Vec::as_slice);
+            if declared.is_empty() {
                 warnings.push(format!(
                     "{} 的上游可用性尚未验证，请核对端点后勾选",
                     m.raw_model_id
                 ));
-            } else if !m
-                .advertised_formats
-                .iter()
-                .any(|a| ApiFormat::parse(a) == Ok(api))
-            {
+            } else if !declared.iter().any(|a| ApiFormat::parse(a) == Ok(api)) {
                 warnings.push(format!(
                     "{} 的接口与目录提示不同，实际可用性待验证",
                     m.raw_model_id
@@ -519,9 +613,13 @@ impl Manager {
         let old = previous
             .map(|r| r.selection.models.as_slice())
             .unwrap_or_default();
-        for row in &selection.models {
+        for (index, row) in selection.models.iter().enumerate() {
+            let options_unchanged = previous.and_then(|r| r.selection.catalog_options.get(index))
+                == selection.catalog_options.get(index);
             match old.iter().find(|old| old.candidate_id == row.candidate_id) {
-                Some(original) if original == row => retained.push(&row.raw_model_id),
+                Some(original) if original == row && options_unchanged => {
+                    retained.push(&row.raw_model_id)
+                }
                 Some(_) => updated.push(&row.raw_model_id),
                 None => added.push(&row.raw_model_id),
             }
@@ -586,12 +684,26 @@ mod lifecycle;
 
 #[cfg(test)]
 impl Manager {
+    pub(super) fn set_store_locked(&self, locked: bool) {
+        self.vault
+            .locked
+            .store(locked, std::sync::atomic::Ordering::Release);
+    }
     pub(crate) fn point_to_fixture(
         &mut self,
         addr: std::net::SocketAddr,
         private: bool,
     ) -> Result<()> {
-        self.sources.point_to_fixture(addr, &self.vault, private)?;
+        self.set_fixture(super::PRESET, addr, private)
+    }
+    pub(super) fn set_fixture(
+        &mut self,
+        id: &str,
+        addr: std::net::SocketAddr,
+        private: bool,
+    ) -> Result<()> {
+        self.sources
+            .point_to_fixture(id, addr, &self.vault, private)?;
         super::save_json(&self.root.join("upstreams.json"), &self.sources)
     }
 }

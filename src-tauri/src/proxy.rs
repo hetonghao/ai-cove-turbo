@@ -1342,6 +1342,15 @@ async fn proxy_request(
     if let Err((status, message)) = bindings::resolve(&mut state, &mut request) {
         return json_error(status, message);
     }
+    if let Some(binding) = &state.binding {
+        let Ok(headers) = binding.authorize().await else {
+            return json_error(
+                StatusCode::UNAUTHORIZED,
+                "Turbo credential unavailable. Reload this binding.",
+            );
+        };
+        request.headers_mut().extend(headers);
+    }
     if let Some(binding) = &state.binding
         && request.method() == Method::GET
         && request.uri().path() == "/v1/models"

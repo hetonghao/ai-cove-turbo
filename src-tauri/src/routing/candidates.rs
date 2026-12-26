@@ -1,9 +1,10 @@
 use super::{ApiFormat, Result, digest, read_json, save_json};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(test)]
+use std::fs;
 use std::{
     collections::{BTreeMap, HashSet},
-    fs,
     path::Path,
 };
 
@@ -106,6 +107,8 @@ pub(crate) struct Catalog {
     pub revision: u64,
     pub models: Vec<Candidate>,
     pub legacy_digest: Option<String>,
+    #[serde(default)]
+    pub(super) pending_legacy: bool,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
 }
@@ -116,19 +119,45 @@ impl Catalog {
             revision: 0,
             models: vec![],
             legacy_digest: None,
+            pending_legacy: false,
             extra: BTreeMap::new(),
         }
     }
-    pub(crate) fn open(path: &Path, legacy: &Path, source: &str) -> Result<Self> {
-        if let Some(book) = read_json::<Self>(path)? {
-            if book.schema_version != 1 {
-                return Err("模型候选由其他版本写入，已保留原文件".into());
+    pub(super) fn read(path: &Path) -> Result<Option<Self>> {
+        let Some(book) = read_json::<Self>(path)? else {
+            return Ok(None);
+        };
+        if book.schema_version != 1 {
+            return Err("模型候选由其他版本写入，已保留原文件".into());
+        }
+        let mut seen = HashSet::new();
+        for model in &book.models {
+            if model.candidate_id != Candidate::id(&model.upstream_id, &model.raw_model_id)
+                || !seen.insert(&model.candidate_id)
+            {
+                return Err("模型候选标识重复或无效，已保留原文件".into());
             }
+        }
+        Ok(Some(book))
+    }
+    pub(super) fn deferred(path: &Path) -> Result<Self> {
+        if let Some(book) = Self::read(path)? {
             return Ok(book);
         }
-        let mut book = Self::empty();
-        if legacy.try_exists().map_err(|e| e.to_string())? {
-            let bytes = fs::read(legacy).map_err(|e| e.to_string())?;
+        let book = Self {
+            pending_legacy: true,
+            ..Self::empty()
+        };
+        save_json(path, &book)?;
+        Ok(book)
+    }
+    pub(crate) fn open(path: &Path, legacy: &Path, source: &str) -> Result<Self> {
+        let mut book = match Self::read(path)? {
+            Some(book) if !book.pending_legacy => return Ok(book),
+            Some(book) => book,
+            None => Self::empty(),
+        };
+        if let Some(bytes) = super::transaction::read_current(legacy)? {
             let doc: Value = serde_json::from_slice(&bytes)
                 .map_err(|_| "旧版候选文件损坏，请先修复 Codex 目录")?;
             let rows = doc
@@ -148,9 +177,21 @@ impl Catalog {
                 }
                 let mut item = Candidate::from_entry(source, id, row, "legacy");
                 item.api_format = Some(ApiFormat::OpenAiResponses);
-                book.models.push(item);
+                if !book
+                    .models
+                    .iter()
+                    .any(|m| m.candidate_id == item.candidate_id)
+                {
+                    book.models.push(item);
+                }
             }
             book.legacy_digest = Some(digest(&bytes));
+        } else if book.pending_legacy {
+            return Err("旧目录暂时不可用，已保留现有模型候选".into());
+        }
+        if book.pending_legacy {
+            book.revision = book.revision.checked_add(1).ok_or("版本超限")?;
+            book.pending_legacy = false;
         }
         save_json(path, &book)?;
         Ok(book)
@@ -228,6 +269,11 @@ mod tests {
 
 #[test]
 fn discovery_retains_formats_without_adding_candidates() -> Result<()> {
+    let ambiguous = discovered(
+        "another",
+        &serde_json::json!({"models":[{"slug":"writer"}]}),
+    )?;
+    assert_eq!(ambiguous[0].api_format, None);
     let doc = serde_json::json!({"data":[{"id":"one","supported_endpoint_types":["openai-response","openai"]},{"id":"two","supported_endpoint_types":["openai"]},{"id":"three","supported_endpoint_types":["alien"]}]});
     let rows = discovered("server", &doc)?;
     assert_eq!(rows.len(), 3);
@@ -281,8 +327,6 @@ pub(super) fn discovered(upstream: &str, doc: &Value) -> Result<Vec<Candidate>> 
             if entry.advertised_formats.is_empty() {
                 if google {
                     entry.api_format = Some(ApiFormat::GeminiNative);
-                } else if row.get("slug").is_some() {
-                    entry.api_format = Some(ApiFormat::OpenAiResponses);
                 } else if row.get("type").and_then(Value::as_str) == Some("model")
                     && doc.get("has_more").is_some()
                 {
@@ -297,14 +341,32 @@ pub(super) fn discovered(upstream: &str, doc: &Value) -> Result<Vec<Candidate>> 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Discovery {
-    models: Vec<Candidate>,
+    pub(super) models: Vec<Candidate>,
     truncated: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum DiscoveryError {
+    #[error("上游拒绝了该凭据（401），请重新设置密钥")]
+    Unauthorized,
+    #[error("{0}")]
+    Unavailable(String),
+}
+impl From<&str> for DiscoveryError {
+    fn from(message: &str) -> Self {
+        Self::Unavailable(message.into())
+    }
+}
+impl From<String> for DiscoveryError {
+    fn from(message: String) -> Self {
+        Self::Unavailable(message)
+    }
 }
 
 pub(crate) async fn discover(
     source: &super::upstreams::Upstream,
     mut headers: axum::http::HeaderMap,
-) -> Result<Discovery> {
+) -> std::result::Result<Discovery, DiscoveryError> {
     use super::upstreams::Auth;
     use axum::http::{HeaderValue, StatusCode};
     let path = match source.auth {
@@ -330,13 +392,16 @@ pub(crate) async fn discover(
         .await
         .map_err(|_| "模型发现请求失败，请检查上游连接")?;
     match response.status() {
-        StatusCode::UNAUTHORIZED => return Err("上游拒绝了该凭据（401）".into()),
-        StatusCode::FORBIDDEN => return Err("当前凭据无权查看模型（403）".into()),
+        StatusCode::UNAUTHORIZED => return Err(DiscoveryError::Unauthorized),
+        StatusCode::FORBIDDEN => {
+            return Err("当前凭据无权查看模型列表（403），可手动添加并确认端点".into());
+        }
         status if !status.is_success() => {
             return Err(format!(
                 "该上游未提供可用的模型列表（{}），可手动添加",
                 status.as_u16()
-            ));
+            )
+            .into());
         }
         _ => {}
     }

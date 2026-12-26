@@ -33,8 +33,7 @@ fn path_format(path: &str) -> Option<(ApiFormat, Option<&str>)> {
             if !matches!(
                 operation,
                 "generateContent" | "streamGenerateContent" | "countTokens"
-            ) || model.is_empty()
-                || model.contains(['/', '%', ':'])
+            ) || !ApiFormat::GeminiNative.accepts_model(model)
             {
                 return None;
             }
@@ -127,9 +126,6 @@ pub(super) fn resolve(state: &mut ProxyState, request: &mut AxumRequest) -> Resu
         .any(|v| v.to_str().is_ok_and(|v| v.contains(LOCAL_PREFIX)))
     {
         return Err(AUTH_ERROR);
-    }
-    for (key, value) in &binding.auth {
-        headers.insert(key, value.clone());
     }
     state.upstream = format!("{}/v1", binding.source.root)
         .parse()

@@ -1,7 +1,7 @@
 //! Adapted from CC Switch 4.0.62, MIT © 2025 Jason Young.
 //! live/engine.rs, mode/{state,operation}.rs and config.rs. The last file is the
 //! routing receipt. It must not advance past a missing stage or an external edit.
-use super::{Result, digest, read_json, save_json};
+use super::{Result, digest, read_json, save_json, upstreams::random_id};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -64,34 +64,41 @@ impl Plan {
     pub(crate) fn is_noop(&self) -> bool {
         self.before == self.after
     }
-    fn stage(&self) -> Result<PendingFile> {
-        let staged = self
-            .after
-            .as_deref()
-            .map(|bytes| stage_write(&self.path, bytes))
-            .transpose()?;
+    fn describe(&self) -> Result<PendingFile> {
+        let temp = || -> Result<PathBuf> {
+            Ok(self
+                .path
+                .with_file_name(format!(".turbo-stage-{}", random_id()?)))
+        };
         Ok(PendingFile {
             path: self.path.clone(),
             pre: self.before.as_deref().map(digest),
             planned: self.after.as_deref().map(digest),
-            staged,
+            staged: self.after.as_ref().map(|_| temp()).transpose()?,
+            rollback: self.before.as_ref().map(|_| temp()).transpose()?,
         })
     }
 }
 
-fn stage_write(path: &Path, bytes: &[u8]) -> Result<PathBuf> {
-    guard_path(path)?;
-    let parent = path.parent().ok_or("无效的文件路径")?;
+fn stage_write(stage: &Path, bytes: &[u8]) -> Result<()> {
+    guard_path(stage)?;
+    let parent = stage.parent().ok_or("无效的文件路径")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    guard_path(path)?;
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".turbo-stage-")
-        .tempfile_in(parent)
-        .map_err(|e| e.to_string())?;
-    tmp.write_all(bytes)
-        .and_then(|()| tmp.as_file().sync_all())
-        .map_err(|e| e.to_string())?;
-    tmp.into_temp_path().keep().map_err(|e| e.error.to_string())
+    guard_path(stage)?;
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(stage).map_err(|e| e.to_string())?;
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(stage);
+        return Err(error.to_string());
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -100,11 +107,13 @@ struct PendingFile {
     pre: Option<String>,
     planned: Option<String>,
     staged: Option<PathBuf>,
+    #[serde(default)]
+    rollback: Option<PathBuf>,
 }
 impl PendingFile {
     fn check(&self) -> Result<()> {
         guard_path(&self.path)?;
-        if let Some(stage) = &self.staged {
+        for stage in self.staged.iter().chain(self.rollback.iter()) {
             if stage.parent() != self.path.parent()
                 || !stage
                     .file_name()
@@ -155,29 +164,41 @@ struct Pending {
     published: bool,
 }
 impl Pending {
-    fn stage(journal: &Path, plans: &[Plan]) -> Result<Self> {
-        let mut pending = Self {
-            files: vec![],
-            published: false,
-        };
+    fn register(journal: &Path, plans: &[Plan]) -> Result<Self> {
         guard_path(journal)?;
         if journal.try_exists().map_err(|e| e.to_string())? {
             return Err("有待恢复的配置变更，请先重试".into());
         }
-        let result = (|| {
-            for plan in plans {
-                if read_current(&plan.path)? != plan.before {
-                    return Err("预览后配置已变化，请重新预览".into());
-                }
-                if !plan.is_noop() {
-                    pending.files.push(plan.stage()?);
-                }
+        let mut pending = Self {
+            files: vec![],
+            published: false,
+        };
+        for plan in plans {
+            if read_current(&plan.path)? != plan.before {
+                return Err("预览后配置已变化，请重新预览".into());
             }
-            save_json(journal, &pending)
-        })();
-        if let Err(err) = result {
-            pending.cleanup();
-            return Err(err);
+            if !plan.is_noop() {
+                pending.files.push(plan.describe()?);
+            }
+        }
+        // Record every stage (including rollback) before writing any client bytes.
+        save_json(journal, &pending)?;
+        Ok(pending)
+    }
+    fn stage(journal: &Path, plans: &[Plan]) -> Result<Self> {
+        let pending = Self::register(journal, plans)?;
+        for (file, plan) in pending
+            .files
+            .iter()
+            .zip(plans.iter().filter(|p| !p.is_noop()))
+        {
+            if let (Some(stage), Some(bytes)) = (&file.staged, &plan.after)
+                && let Err(error) = stage_write(stage, bytes)
+            {
+                pending.cleanup();
+                fs::remove_file(journal).map_err(|e| e.to_string())?;
+                return Err(error);
+            }
         }
         Ok(pending)
     }
@@ -187,11 +208,21 @@ impl Pending {
     }
     fn cleanup(&self) {
         for file in &self.files {
-            if let Some(stage) = &file.staged
-                && file.check().is_ok()
-                && file.check_stage().is_ok()
-            {
-                let _ = fs::remove_file(stage);
+            if file.check().is_err() {
+                continue;
+            }
+            for (name, expected) in [(&file.staged, &file.planned), (&file.rollback, &file.pre)] {
+                if let (Some(path), Some(hash)) = (name, expected)
+                    && read_current(path)
+                        .ok()
+                        .flatten()
+                        .as_deref()
+                        .map(digest)
+                        .as_ref()
+                        == Some(hash)
+                {
+                    let _ = fs::remove_file(path);
+                }
             }
         }
     }
@@ -203,24 +234,31 @@ pub(super) fn commit(journal: &Path, plans: &[Plan]) -> Result<()> {
     }
     let mut pending = Pending::stage(journal, plans)?;
     pending.mark_published(journal)?;
-    let mut written = Vec::new();
+    let mut written: Vec<(&Plan, &PendingFile)> = Vec::new();
     for (plan, file) in plans.iter().filter(|p| !p.is_noop()).zip(&pending.files) {
         if let Err(err) = file.publish() {
             // If rollback cannot finish, the durable operation remains pending.
-            for undo in written.into_iter().rev() {
-                let undo: &Plan = undo;
+            for (undo, original) in written.into_iter().rev() {
                 if read_current(&undo.path)? != undo.after {
                     return Err("外部配置已变化，部分文件待恢复".into());
                 }
-                let inverse = Plan::new(undo.path.clone(), undo.after.clone(), undo.before.clone())
-                    .stage()?;
+                if let (Some(stage), Some(bytes)) = (&original.rollback, &undo.before) {
+                    stage_write(stage, bytes)?;
+                }
+                let inverse = PendingFile {
+                    path: undo.path.clone(),
+                    pre: original.planned.clone(),
+                    planned: original.pre.clone(),
+                    staged: original.rollback.clone(),
+                    rollback: None,
+                };
                 inverse.publish()?;
             }
             pending.cleanup();
             fs::remove_file(journal).map_err(|e| e.to_string())?;
             return Err(err);
         }
-        written.push(plan);
+        written.push((plan, file));
     }
     fs::remove_file(journal).map_err(|e| e.to_string())
 }
@@ -266,6 +304,48 @@ pub(super) fn recover(journal: &Path, allowed: &[PathBuf]) -> Result<()> {
     }
     pending.cleanup();
     fs::remove_file(journal).map_err(|e| e.to_string())
+}
+
+// Fallback for a partially installed target that can no longer roll forward.
+// Only return client files with evidence of publication under this exact receipt.
+pub(super) fn interrupted(
+    journal: &Path,
+    allowed: &[PathBuf],
+    receipt: &[u8],
+) -> Result<Vec<PathBuf>> {
+    let pending = read_json::<Pending>(journal)?.ok_or("恢复记录缺失")?;
+    let last = pending.files.last().ok_or("恢复记录为空")?;
+    if allowed.last() != Some(&last.path) || last.planned != Some(digest(receipt)) {
+        return Err("待恢复的接入版本不匹配".into());
+    }
+    let mut changed = vec![];
+    for file in &pending.files {
+        if !allowed.contains(&file.path) {
+            return Err("无法确认待恢复的配置路径".into());
+        }
+        file.check()?;
+        if file.path == last.path || !pending.published {
+            continue;
+        }
+        let current = file.current()?;
+        if current != file.pre
+            && (current == file.planned || file.staged.as_ref().is_none_or(|s| !s.exists()))
+        {
+            changed.push(file.path.clone());
+        }
+    }
+    Ok(changed)
+}
+
+pub(super) fn discard(journal: &Path, allowed: &[PathBuf]) -> Result<()> {
+    if let Some(pending) = read_json::<Pending>(journal)? {
+        if pending.files.iter().any(|f| !allowed.contains(&f.path)) {
+            return Err("恢复路径不属于此应用".into());
+        }
+        pending.cleanup();
+        fs::remove_file(journal).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -328,4 +408,32 @@ mod tests {
         assert!(!journal.exists());
         recover(&journal, &files)
     }
+}
+
+#[cfg(test)]
+pub(super) fn crash_after_first_file(journal: &Path, plans: &[Plan]) -> Result<()> {
+    let mut pending = Pending::stage(journal, plans)?;
+    pending.mark_published(journal)?;
+    pending.files.first().ok_or("stage missing")?.publish()
+}
+
+#[test]
+fn managed_write_recovers_before_and_after_publish() -> Result<()> {
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let journal = tmp.path().join("pending.json");
+    let path = tmp.path().join("client.json");
+    let plans = [Plan::new(path.clone(), None, Some(b"{}".to_vec()))];
+    let operation = Pending::register(&journal, &plans)?;
+    let stage = operation.files[0].staged.as_ref().ok_or("stage")?;
+    assert!(journal.exists() && !stage.exists());
+    stage_write(stage, b"{}")?;
+    let unrelated = tmp.path().join(".turbo-stage-user");
+    fs::write(&unrelated, b"{}").map_err(|e| e.to_string())?;
+    recover(&journal, std::slice::from_ref(&path))?;
+    assert!(!stage.exists() && unrelated.exists() && !path.exists());
+    let mut operation = Pending::stage(&journal, &plans)?;
+    operation.mark_published(&journal)?;
+    recover(&journal, std::slice::from_ref(&path))?;
+    assert_eq!(read_current(&path)?, Some(b"{}".to_vec()));
+    Ok(())
 }

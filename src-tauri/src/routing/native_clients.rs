@@ -3,6 +3,19 @@ use super::*;
 use crate::routing::ApiFormat;
 use std::path::Path;
 
+pub(super) fn check_resources(home: &Path, addr: std::net::SocketAddr) -> Result<()> {
+    if home.parent() != Some(std::env::temp_dir().as_path())
+        || !home
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("turbo-clients-"))
+        || !addr.ip().is_loopback()
+        || matches!(addr.port(), 0 | 44175)
+    {
+        return Err("客户端测试仅允许临时目录和独立回环端口".into());
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires isolated client binaries and OS-level network isolation"]
 async fn native_client_matrix() -> Result<()> {
@@ -11,11 +24,12 @@ async fn native_client_matrix() -> Result<()> {
         .tempdir()
         .map_err(|e| e.to_string())?;
     let home = dir.path();
-    let mut app = prepared(home)?;
     let addr: std::net::SocketAddr = std::env::var("TURBO_FIXTURE_UPSTREAM")
         .map_err(|_| "run via agent-client-qa.mjs")?
         .parse()
         .map_err(|_| "invalid fixture")?;
+    check_resources(home, addr)?;
+    let mut app = prepared(home)?;
     app.point_to_fixture(addr, false)?;
     let metrics = Arc::new(Metrics::default());
     let proxy = proxy::start_proxy_with_routes(

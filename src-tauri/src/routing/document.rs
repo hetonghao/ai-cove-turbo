@@ -16,7 +16,7 @@ use crate::cc_switch::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -38,6 +38,80 @@ struct OwnedField {
     path: Vec<String>,
     before: Original,
     written: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    model_fields: BTreeMap<String, BTreeMap<String, String>>,
+}
+impl OwnedField {
+    // Pi identifies a model by id. Bind individual properties to the model, not
+    // the array index, so reordering and user extensions survive a release.
+    fn pi_fields(
+        key: &[String],
+        value: Option<&Value>,
+    ) -> BTreeMap<String, BTreeMap<String, String>> {
+        if !matches!(key,[group,_,models] if group=="providers" && models=="models") {
+            return BTreeMap::new();
+        }
+        value
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|row| {
+                let id = row.get("id")?.as_str()?;
+                let fields = row
+                    .as_object()?
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != "id")
+                    .map(|(k, v)| (k.clone(), field_hash(Some(v))))
+                    .collect();
+                Some((id.to_owned(), fields))
+            })
+            .collect()
+    }
+    fn release_pi_models(&self, doc: &mut Document) -> Result<()> {
+        let Some(value) = at(&doc.value, &self.path) else {
+            return Ok(());
+        };
+        let rows = value
+            .as_array()
+            .ok_or("Pi 模型列表已被修改，请恢复为数组后重试")?;
+        let mut kept = Vec::new();
+        for row in rows {
+            let Some(mut properties) = row.as_object().cloned() else {
+                kept.push(row.clone());
+                continue;
+            };
+            let owned = row
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| self.model_fields.get(id));
+            let original_len = properties.len();
+            if let Some(fields) = owned {
+                properties.retain(|key, v| {
+                    fields
+                        .get(key)
+                        .is_none_or(|hash| *hash != field_hash(Some(v)))
+                });
+            }
+            // A renamed entry can still contain Turbo's exact per-model address.
+            if let Some(address) = properties.get("baseUrl") {
+                let hash = field_hash(Some(address));
+                if self
+                    .model_fields
+                    .values()
+                    .any(|fields| fields.get("baseUrl") == Some(&hash))
+                {
+                    properties.remove("baseUrl");
+                }
+            }
+            if owned.is_none() || properties.len() != 1 || properties.len() == original_len {
+                kept.push(Value::Object(properties));
+            }
+        }
+        let replacement = (!kept.is_empty()).then_some(Value::Array(kept));
+        apply(&mut doc.value, &doc.path, &self.path, replacement)?;
+        doc.touched.insert(self.path.clone());
+        Ok(())
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Ownership {
@@ -225,6 +299,9 @@ impl Document {
         for f in &owner.fields {
             if field_hash(at(&self.value, &f.path)) != f.written {
                 conflict = true;
+                if !f.model_fields.is_empty() && matches!(f.before, Original::Missing) {
+                    f.release_pi_models(self)?;
+                }
                 continue;
             }
             let previous = match &f.before {
@@ -271,15 +348,14 @@ impl Document {
     pub(crate) fn prepare(self, vault: &Vault, commit: bool) -> Result<(Plan, Ownership)> {
         let after = if self.touched.is_empty() {
             self.bytes.clone()
-        } else if !self.existed
-            && self
-                .value
-                .as_object()
-                .is_some_and(serde_json::Map::is_empty)
-        {
-            None
         } else {
-            Some(self.render()?)
+            let rendered = self.render()?;
+            let empty = match self.kind {
+                Kind::Env | Kind::Toml => rendered.iter().all(u8::is_ascii_whitespace),
+                Kind::Json | Kind::Jsonc => serde_json::from_slice::<Value>(&rendered)
+                    .is_ok_and(|v| v.as_object().is_some_and(serde_json::Map::is_empty)),
+            };
+            (self.existed || !empty).then_some(rendered)
         };
         let mut fields = vec![];
         for key in self.managed {
@@ -300,6 +376,7 @@ impl Document {
                 Some(v) => Original::Plain(v.clone()),
             };
             fields.push(OwnedField {
+                model_fields: OwnedField::pi_fields(&key, next),
                 path: key,
                 before,
                 written: field_hash(next),

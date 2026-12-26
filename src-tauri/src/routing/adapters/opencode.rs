@@ -32,6 +32,9 @@ fn dialect(s: &Selection, doc: &Value) -> Result<bool> {
         Dialect::Auto if legacy && native => {
             Err("同时存在两套 OpenCode 配置，请选择 V1 或 V2".into())
         }
+        Dialect::Auto if !legacy && !native => {
+            Err("未识别 OpenCode 配置版本，请从配置格式中选择 V1 或 V2".into())
+        }
         Dialect::Auto => Ok(native),
     }
 }

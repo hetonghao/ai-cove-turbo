@@ -94,6 +94,11 @@ pub(super) fn project(s: &Selection, docs: &mut [Document], base: &str, token: &
         };
         cfg.set(key, json!(s.model(id)?.raw_model_id))?;
     }
+    if cfg.value.get("model_context_window").is_some()
+        && s.catalog_options.iter().any(|o| o.window.is_some())
+    {
+        return Err("Codex 有全局窗口设置，请先在原目录选择按模型管理上下文".into());
+    }
     project_catalog(s, catalog)
 }
 
@@ -139,10 +144,15 @@ fn project_catalog(s: &Selection, catalog: &mut Document) -> Result<()> {
         }
         let index = pos.unwrap_or_else(|| rows.len().saturating_sub(1));
         let row = rows.get_mut(index).ok_or("无法定位模型")?;
-        row["visibility"] = json!("list");
+        let options = s.catalog_options.iter().find(|o| o.id == item.candidate_id);
+        row["visibility"] = if options.is_some_and(|o| !o.visible) {
+            json!("hide")
+        } else {
+            json!("list")
+        };
         row["priority"] = json!(priority);
         row["display_name"] = json!(item.display_name);
-        if let Some(window) = item.context_window {
+        if let Some(window) = options.and_then(|o| o.window).or(item.context_window) {
             if row
                 .get("max_context_window")
                 .and_then(Value::as_u64)

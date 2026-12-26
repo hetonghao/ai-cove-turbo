@@ -2,7 +2,9 @@
 //! and the matching receipt have all been committed and read back.
 use super::{Binding, Manager, Ownership, Receipt, Result, Selection, random_id};
 use crate::routing::{
-    LOCAL_PREFIX, read_json, save_json,
+    LOCAL_PREFIX,
+    document::Document,
+    read_json, save_json,
     transaction::{self, Plan, read_current},
 };
 use std::{collections::BTreeMap, fs, path::PathBuf};
@@ -26,7 +28,7 @@ impl Manager {
         if journal.exists() {
             return Err("当前目标有未完成的配置操作，请先重试恢复".into());
         }
-        save_json(&intent, &receipt.selection)?;
+        save_json(&intent, &receipt)?;
         let result = transaction::commit(&journal, &plans);
         if !journal.exists() {
             let _ = fs::remove_file(&intent);
@@ -34,6 +36,9 @@ impl Manager {
         if let Err(e) = result {
             if journal.exists() {
                 self.registry.publish(&id, None);
+                self.targets
+                    .entry(id.clone())
+                    .or_insert_with(|| receipt.clone());
                 self.problems.insert(id.clone(), e.clone());
             } else {
                 for file in &receipt.files {
@@ -59,6 +64,7 @@ impl Manager {
         let source = self.sources.get(&selection.upstream_id)?.clone();
         self.sources
             .check_current(&self.root.join("upstreams.json"))?;
+        self.check_access(&source)?;
         let auth = source.headers(&self.vault)?;
         let credential_version = source.credential_version.clone().ok_or("请先设置密钥")?;
         let token = format!("{LOCAL_PREFIX}{}", random_id()?);
@@ -81,7 +87,14 @@ impl Manager {
             return Ok(());
         }
         let version = random_id()?;
-        let binding = Binding::new(&selection, version.clone(), source, auth, &token);
+        let binding = Binding::new(
+            &selection,
+            version.clone(),
+            source,
+            self.vault.clone(),
+            &auth,
+            &token,
+        );
         let mut plans = vec![];
         let mut files: Vec<Ownership> = vec![];
         for doc in docs {
@@ -158,18 +171,29 @@ impl Manager {
     }
     pub(crate) fn release(&mut self, id: &str) -> Result<()> {
         self.previews.retain(|_, p| p.selection.id() != id);
-        self.detach(id, false)
+        self.finish_interrupted(id)?;
+        if self.targets.contains_key(id) {
+            self.detach(id, false)?;
+        }
+        Ok(())
     }
     pub(crate) fn shutdown(&mut self) -> Result<()> {
         let mut errors = Vec::new();
         let attached = self
             .targets
             .iter()
-            .filter(|(_, r)| !r.files.is_empty())
+            .filter(|(id, r)| !r.files.is_empty() || self.intent(id).exists())
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
         for id in attached {
-            if let Err(error) = self.detach(&id, true) {
+            let restore = self.finish_interrupted(&id).and_then(|()| {
+                if self.targets.get(&id).is_some_and(|r| !r.files.is_empty()) {
+                    self.detach(&id, true)
+                } else {
+                    Ok(())
+                }
+            });
+            if let Err(error) = restore {
                 self.problems.insert(id, error.clone());
                 errors.push(error);
             }
@@ -181,7 +205,27 @@ impl Manager {
         self.previews.clear();
         Ok(())
     }
-    fn recover_intent(&self, selection: &Selection) -> Result<()> {
+    fn unpublish_partial(&self, receipt: &Receipt, paths: &[PathBuf]) -> Result<()> {
+        let id = receipt.selection.id();
+        let journal = self.journal(&id);
+        let undo = self.root.join("undo").join(format!("{id}.json"));
+        transaction::recover(&undo, paths)?;
+        let raw = serde_json::to_vec_pretty(receipt).map_err(|e| e.to_string())?;
+        let changed = transaction::interrupted(&journal, paths, &raw)?;
+        let mut restore = Vec::new();
+        for file in &receipt.files {
+            if !changed.contains(&file.path) {
+                continue;
+            }
+            let mut doc = Document::load(&file.path, file.kind)?;
+            doc.restore(file, &self.vault)?;
+            restore.push(doc.prepare(&self.vault, false)?.0);
+        }
+        transaction::commit(&undo, &restore)?;
+        transaction::discard(&journal, paths)
+    }
+    fn recover_intent(&mut self, receipt: &Receipt) -> Result<()> {
+        let selection = &receipt.selection;
         let id = selection.id();
         let mut paths = selection
             .files(&self.home)?
@@ -189,15 +233,55 @@ impl Manager {
             .map(|(path, _)| path)
             .collect::<Vec<_>>();
         paths.push(self.target_path(&id));
-        transaction::recover(&self.journal(&id), &paths)?;
-        let _ = fs::remove_file(self.intent(&id));
+        let journal = self.journal(&id);
+        let can_finish = self.endpoint.is_some()
+            && self
+                .sources
+                .get(&selection.upstream_id)
+                .is_ok_and(|source| {
+                    source.credential_version.as_ref() == Some(&receipt.credential_version)
+                        && source.headers(&self.vault).is_ok()
+                });
+        if receipt.files.is_empty() {
+            // A pending release has no new route to authorize.
+            transaction::recover(&journal, &paths)?;
+        } else if journal.exists()
+            && (!can_finish || transaction::recover(&journal, &paths).is_err())
+        {
+            self.unpublish_partial(receipt, &paths)?;
+        }
+        let saved = read_json::<Receipt>(&self.target_path(&id))?;
+        if saved.as_ref().is_none_or(|r| r.version != receipt.version) {
+            for file in &receipt.files {
+                file.cleanup(&self.vault);
+            }
+        }
+        if let Some(saved) = saved {
+            self.targets.insert(id.clone(), saved);
+        } else {
+            self.targets.remove(&id);
+        }
+        self.problems.remove(&id);
+        fs::remove_file(self.intent(&id)).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    fn finish_interrupted(&mut self, id: &str) -> Result<()> {
+        if !self.targets.contains_key(id) {
+            return Err("找不到受管目标".into());
+        }
+        if let Some(intent) = read_json::<Receipt>(&self.intent(id))? {
+            if intent.schema_version != 1 || intent.selection.id() != id {
+                return Err("待恢复的接入记录归属不明".into());
+            }
+            self.recover_intent(&intent)?;
+        }
+        if self.journal(id).exists() {
+            return Err("接入恢复记录不完整，请保留原配置并检查恢复文件".into());
+        }
         Ok(())
     }
     pub(crate) fn recover(&mut self) {
         for folder in ["intent", "targets"] {
-            if self.endpoint.is_none() && folder == "intent" {
-                continue;
-            }
             let dir = self.root.join(folder);
             let entries = match fs::read_dir(&dir) {
                 Ok(e) => e,
@@ -218,11 +302,14 @@ impl Manager {
                 let result = (|| -> Result<()> {
                     transaction::guard_path(&path)?;
                     if folder == "intent" {
-                        let selection: Selection = read_json(&path)?.ok_or("恢复记录丢失")?;
-                        if selection.id() != id {
+                        let intent: Receipt = read_json(&path)?.ok_or("恢复记录丢失")?;
+                        if intent.schema_version != 1 || intent.selection.id() != id {
                             return Err("恢复目标不匹配".into());
                         }
-                        return self.recover_intent(&selection);
+                        self.targets
+                            .entry(id.into())
+                            .or_insert_with(|| intent.clone());
+                        return self.recover_intent(&intent);
                     }
                     let saved: Receipt = read_json(&path)?.ok_or("配置记录丢失")?;
                     if saved.schema_version != 1 || saved.selection.id() != id {
@@ -245,14 +332,10 @@ impl Manager {
         }
     }
     pub(crate) fn retry(&mut self, id: &str) -> Result<()> {
-        let saved = self.targets.get(id).cloned().ok_or("找不到受管目标")?;
-        if self.journal(id).exists() {
-            self.recover_intent(&saved.selection)?;
-            let updated: Receipt =
-                read_json(&self.target_path(id))?.ok_or("原接入记录已变化，请重新预览")?;
-            self.targets.insert(id.into(), updated);
-        }
-        let saved = self.targets.get(id).cloned().ok_or("找不到受管目标")?;
+        self.finish_interrupted(id)?;
+        let Some(saved) = self.targets.get(id).cloned() else {
+            return Ok(());
+        };
         if !saved.resume {
             return Err("外部已接管，请重新预览后再应用".into());
         }
