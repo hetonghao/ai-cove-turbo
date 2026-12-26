@@ -13,6 +13,7 @@ fn digest(bytes: &[u8]) -> String {
 }
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    transaction::guard_path(path)?;
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
@@ -22,9 +23,11 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     }
 }
 fn save_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    transaction::guard_path(path)?;
     let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
     let parent = path.parent().ok_or("缺少配置目录")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    transaction::guard_path(path)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
     tmp.write_all(&bytes)
         .and_then(|()| tmp.as_file().sync_all())
@@ -40,3 +43,13 @@ mod transaction;
 mod document;
 
 mod adapters;
+
+pub(crate) mod application;
+pub(crate) mod commands;
+mod registry;
+pub(crate) use application::Manager;
+pub(crate) use candidates::{Candidate, Discovery, discover};
+pub(crate) use registry::{Binding, Registry};
+pub(crate) use upstreams::{LOCAL_PREFIX, NewUpstream, PRESET};
+#[cfg(test)]
+mod tests;

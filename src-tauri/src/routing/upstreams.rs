@@ -18,10 +18,22 @@ pub(super) fn random_id() -> Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-#[derive(Default)]
 pub(super) struct Vault {
+    #[cfg(all(not(test), any(target_os = "macos", target_os = "windows")))]
+    service: &'static str,
     #[cfg(test)]
     entries: std::sync::Mutex<BTreeMap<String, String>>,
+}
+
+impl Default for Vault {
+    fn default() -> Self {
+        Self {
+            #[cfg(all(not(test), any(target_os = "macos", target_os = "windows")))]
+            service: "com.aicove.turbo.routing",
+            #[cfg(test)]
+            entries: Default::default(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -49,21 +61,21 @@ impl Vault {
 
 #[cfg(all(not(test), any(target_os = "macos", target_os = "windows")))]
 impl Vault {
-    fn entry(id: &str) -> Result<keyring::Entry> {
-        keyring::Entry::new("com.aicove.turbo.routing", id).map_err(|_| STORE_ERROR.to_owned())
+    fn entry(&self, id: &str) -> Result<keyring::Entry> {
+        keyring::Entry::new(self.service, id).map_err(|_| STORE_ERROR.to_owned())
     }
     pub(crate) fn set(&self, id: &str, secret: &str) -> Result<()> {
-        Self::entry(id)?
+        self.entry(id)?
             .set_password(secret)
             .map_err(|_| STORE_ERROR.to_owned())
     }
     pub(crate) fn get(&self, id: &str) -> Result<String> {
-        Self::entry(id)?
+        self.entry(id)?
             .get_password()
             .map_err(|_| STORE_ERROR.to_owned())
     }
     pub(crate) fn remove(&self, id: &str) -> Result<()> {
-        match Self::entry(id)?.delete_credential() {
+        match self.entry(id)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(_) => Err(STORE_ERROR.into()),
         }
@@ -134,11 +146,18 @@ impl Upstream {
         Ok(headers)
     }
     pub(crate) fn is_preset(&self) -> bool {
+        #[cfg(test)]
+        if self.id == PRESET
+            && self.root.starts_with("http://127.0.0.1:")
+            && self.extra.get("loopbackFixture") == Some(&Value::Bool(true))
+        {
+            return true;
+        }
         self.id == PRESET && self.root == "https://api.ai-cove.com"
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Upstreams {
     schema_version: u32,
@@ -185,13 +204,23 @@ pub(super) fn normalize_root(raw: &str) -> Result<String> {
 }
 
 impl Upstreams {
+    pub(super) const fn empty() -> Self {
+        Self {
+            schema_version: 1,
+            items: Vec::new(),
+            extra: BTreeMap::new(),
+        }
+    }
     pub(crate) fn open(path: &Path) -> Result<Self> {
         if let Some(sources) = read_json::<Self>(path)? {
             if sources.schema_version != 1 {
                 return Err("上游设置需要更新版本的 Turbo".into());
             }
+            let mut seen = std::collections::HashSet::new();
             for source in &sources.items {
-                if normalize_root(&source.root)? != source.root
+                if !seen.insert(&source.id)
+                    || source.id.is_empty()
+                    || normalize_root(&source.root)? != source.root
                     || (source.id == PRESET && !source.is_preset())
                 {
                     return Err("上游地址已变化，需重新授权".into());
@@ -212,6 +241,27 @@ impl Upstreams {
             extra: BTreeMap::new(),
         })
     }
+    pub(super) fn check_current(&self, path: &Path) -> Result<()> {
+        let current = match read_json::<Self>(path)? {
+            Some(current) => current,
+            None => Self::open(path)?,
+        };
+        if *self != current {
+            return Err("上游设置已在外部更改，请先重新检测".into());
+        }
+        Ok(())
+    }
+    pub(super) fn remove(&mut self, path: &Path, vault: &Vault, id: &str) -> Result<()> {
+        if self.get(id)?.is_preset() {
+            return Err("AI Cove 是内置上游，可单独撤销密钥".into());
+        }
+        self.revoke(path, vault, id)?;
+        let mut next = self.clone();
+        next.items.retain(|source| source.id != id);
+        save_json(path, &next)?;
+        *self = next;
+        Ok(())
+    }
     pub(crate) fn get(&self, id: &str) -> Result<&Upstream> {
         self.items
             .iter()
@@ -224,6 +274,7 @@ impl Upstreams {
         vault: &Vault,
         input: NewUpstream,
     ) -> Result<String> {
+        self.check_current(path)?;
         let root = normalize_root(&input.base_url)?;
         let key = input.api_key.trim();
         if key.is_empty()
@@ -275,6 +326,7 @@ impl Upstreams {
         Ok(id)
     }
     pub(crate) fn revoke(&mut self, path: &Path, vault: &Vault, id: &str) -> Result<()> {
+        self.check_current(path)?;
         let mut next = self.clone();
         let source = next
             .items
@@ -325,5 +377,28 @@ mod tests {
         items.revoke(&path, &vault, &id)?;
         assert!(items.get(&id)?.headers(&vault).is_err());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl Upstreams {
+    pub(super) fn point_to_fixture(
+        &mut self,
+        addr: std::net::SocketAddr,
+        vault: &Vault,
+        private: bool,
+    ) -> Result<()> {
+        assert!(addr.ip().is_loopback());
+        let source = self.items.first_mut().ok_or("no source")?;
+        let old = vault.get(&source.credential_id()?)?;
+        if private {
+            source.root = format!("http://{addr}");
+            source
+                .extra
+                .insert("loopbackFixture".into(), Value::Bool(true));
+        } else {
+            source.root = format!("http://{addr}/gateway");
+        }
+        vault.set(&source.credential_id()?, &old)
     }
 }

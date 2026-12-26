@@ -1,9 +1,9 @@
 //! Profile overrides and declared-auth checks adapted from CC Switch
 //! live/project/codex.rs:309–326,1075–1107, MIT © 2025 Jason Young.
-use super::*;
+use super::{Document, Result, Selection, Value, ensure_free, external_proxy, json};
 use crate::catalog::{CatalogModel, ReasoningLevel, client_model};
 
-fn check_effective_route(doc: &Value, selector: &str) -> Result<()> {
+fn check_effective_route(doc: &Value, selector: &str, base: &str) -> Result<()> {
     if let Some(profile) = doc.get("profile").and_then(Value::as_str)
         && let Some(settings) = doc.get("profiles").and_then(|p| p.get(profile))
     {
@@ -36,7 +36,9 @@ fn check_effective_route(doc: &Value, selector: &str) -> Result<()> {
             .and_then(|p| p.get("base_url"))
             .and_then(Value::as_str)
         && external_proxy(url)
-        && !url.starts_with("http://127.0.0.1:44175/v1")
+        && base
+            .split_once("/t/")
+            .is_none_or(|(local, _)| url != format!("{local}/v1"))
     {
         return Err("Codex 正由其他本地代理管理，请使用仅导出".into());
     }
@@ -48,7 +50,7 @@ pub(super) fn project(s: &Selection, docs: &mut [Document], base: &str, token: &
         return Err("缺少 Codex 配置或目录".into());
     };
     let id = s.provider_id();
-    check_effective_route(&cfg.value, &id)?;
+    check_effective_route(&cfg.value, &id, base)?;
     let path = catalog.path.to_str().ok_or("模型目录路径无效")?;
     if cfg
         .value
@@ -65,7 +67,7 @@ pub(super) fn project(s: &Selection, docs: &mut [Document], base: &str, token: &
         ("wire_api", json!("responses")),
         ("experimental_bearer_token", json!(token)),
         ("requires_openai_auth", json!(false)),
-        ("supports_websockets", json!(false)),
+        ("supports_websockets", json!(s.websockets)),
     ] {
         cfg.set(&["model_providers", &id, key], value)?;
     }
@@ -92,6 +94,10 @@ pub(super) fn project(s: &Selection, docs: &mut [Document], base: &str, token: &
         };
         cfg.set(key, json!(s.model(id)?.raw_model_id))?;
     }
+    project_catalog(s, catalog)
+}
+
+fn project_catalog(s: &Selection, catalog: &mut Document) -> Result<()> {
     let mut rows = match catalog.value.get("models") {
         Some(v) => v.as_array().cloned().ok_or("无效的 Codex 目录")?,
         None => vec![],
@@ -126,7 +132,7 @@ pub(super) fn project(s: &Selection, docs: &mut [Document], base: &str, token: &
                     description: String::new(),
                 })
                 .collect();
-            model.default_reasoning_level = item.reasoning.clone();
+            model.default_reasoning_level.clone_from(&item.reasoning);
             model.context_window = item.context_window;
             model.max_context_window = item.context_window;
             rows.push(client_model(model));

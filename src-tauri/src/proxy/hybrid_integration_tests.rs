@@ -1406,3 +1406,106 @@ async fn concurrent_create_cancel_and_client_close_do_not_replay() -> io::Result
     server.stop().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn managed_websocket_revocation_blocks_the_next_turn()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::routing::{Candidate, Manager, PRESET, application::Request};
+    use serde_json::json;
+    let server = FixtureServer::start(FixtureConfig {
+        private: PrivateBehavior::Persistent,
+        delay_http: false,
+    })
+    .await?;
+    let home = server.directory.path();
+    let mut manager = Manager::new(home.to_owned(), &home.join("data"));
+    manager.migrate(PRESET)?;
+    manager.save_upstream(serde_json::from_value(json!({
+        "id":PRESET,"name":"Test","baseUrl":"https://api.ai-cove.com","auth":"bearer","apiKey":"test-only"
+    }))?)?;
+    let fixture = server
+        .fixture
+        .upstream
+        .socket_addrs(|| None)?
+        .into_iter()
+        .next()
+        .ok_or("fixture missing")?;
+    manager.point_to_fixture(fixture, true)?;
+    let model = Candidate::from_entry(
+        PRESET,
+        "test",
+        &json!({"supported_endpoint_types":["responses"]}),
+        "manual",
+    );
+    manager.save_candidates(0, vec![model.clone()])?;
+    let metrics = Arc::new(Metrics::default());
+    let proxy = crate::proxy::start_proxy_with_routes(
+        ProxyOptions {
+            upstream: server.fixture.upstream.clone(),
+            compression_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            websocket_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            ai_cove_private_websocket_zstd: true,
+            metrics: metrics.clone(),
+            listen_port: 0,
+        },
+        crate::proxy::ModelPolicyStore::automatic(home.join("policy.json")),
+        None,
+        manager.registry.clone(),
+    )
+    .await?;
+    manager.listen(proxy.endpoint());
+    let p = manager.preview(&Request {
+        upstream_id: PRESET.into(),
+        revision: 1,
+        model_ids: vec![model.candidate_id.clone()],
+        default_id: Some(model.candidate_id),
+        ..Request::default()
+    })?;
+    let id = manager.apply(&p.ticket)?;
+    let config = std::fs::read_to_string(home.join(".codex/config.toml"))?
+        .parse::<toml_edit::DocumentMut>()?;
+    let name = config["model_provider"].as_str().ok_or("provider")?;
+    let token = config["model_providers"][name]["experimental_bearer_token"]
+        .as_str()
+        .ok_or("local token")?;
+    let binding = manager.registry.find(&id).ok_or("binding")?;
+    let mut probe = proxy.capability_probe.clone();
+    probe.identity.clone_from(&binding.version);
+    let mut headers = probe.headers.clone();
+    headers.extend(binding.auth.clone());
+    probe
+        .for_headers(&headers)
+        .cache
+        .set_for_test("test", CapabilityTransport::WebSocket);
+    let mut endpoint = Url::parse(proxy.endpoint())?;
+    endpoint.set_scheme("ws").map_err(|()| "bad scheme")?;
+    endpoint.set_path(&format!("/t/{id}/v1/responses"));
+    let mut request = endpoint.as_str().into_client_request()?;
+    request.headers_mut().insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {token}"))?,
+    );
+    let (mut client, _) = connect_async(request).await?;
+    send_create(&mut client).await?;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(4), next_event_type(&mut client)).await??,
+        "response.completed"
+    );
+    manager.revoke(PRESET)?;
+    send_create(&mut client).await?;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(4), next_event_type(&mut client)).await??,
+        "error"
+    );
+    let counts = server.fixture.counts().await;
+    assert_eq!(counts.private_messages, 1);
+    assert_eq!(counts.http_requests, 0);
+    let events = json!(metrics.traffic_snapshot().recent_requests);
+    assert_eq!(events[0]["origin"]["version"], binding.version);
+    assert!(!events.to_string().contains("test-only"));
+    drop(client);
+    manager.shutdown()?;
+    proxy.stop().await;
+    server.stop().await;
+    Ok(())
+}

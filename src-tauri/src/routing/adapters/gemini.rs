@@ -1,6 +1,6 @@
 //! CC Switch live/project/gemini.rs:79–137, MIT © 2025 Jason Young.
 //! Only update designated variables, never the GOOGLE_* namespace.
-use super::*;
+use super::{Document, Result, Selection, Value, external_proxy, json};
 
 pub(super) fn project(s: &Selection, docs: &mut [Document], base: &str, token: &str) -> Result<()> {
     let [env, settings] = docs else {

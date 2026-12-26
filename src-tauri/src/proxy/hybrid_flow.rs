@@ -135,6 +135,21 @@ async fn start_response(
     original_binary: bool,
 ) -> bool {
     let entered_at = std::time::Instant::now();
+    if let Some(binding) = &session.state.binding
+        && !super::super::bindings::valid_frame(
+            binding,
+            &payload,
+            session.last_completed_model.as_deref(),
+        )
+    {
+        let _ = send_error(
+            client,
+            "invalid_request",
+            "Model or continuation does not match the current binding",
+        )
+        .await;
+        return false;
+    }
     let Ok(event_type) = event_type(&payload) else {
         return legacy::start_legacy_response(client, session, payload, original_binary).await;
     };
@@ -187,7 +202,11 @@ async fn start_response(
     }
     metadata.thread_id = session.thread_id.clone().or(metadata.thread_id);
     metadata.temporary_name = prepared.temporary_name.clone();
-    session.state.metrics.observe_session_name_hint(&metadata);
+    if let Some(binding) = &session.state.binding {
+        metadata.assign(binding);
+    } else {
+        session.state.metrics.observe_session_name_hint(&metadata);
+    }
     session.request_metadata = Some(metadata);
     let previous_response_id = prepared.previous_response_id;
     if previous_response_id.is_none() {

@@ -41,6 +41,8 @@ pub(crate) enum Dialect {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Selection {
     pub agent: Agent,
+    #[serde(default)]
+    pub websockets: bool,
     pub upstream_id: String,
     pub models: Vec<Candidate>,
     pub default_id: Option<String>,
@@ -53,7 +55,7 @@ pub(crate) struct Selection {
 }
 
 impl Agent {
-    pub const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self::Codex,
         Self::Opencode,
         Self::Pi,
@@ -69,7 +71,7 @@ impl Agent {
             Self::Gemini => "Gemini CLI",
         }
     }
-    pub(crate) fn id(self) -> &'static str {
+    pub(crate) const fn id(self) -> &'static str {
         match self {
             Self::Codex => "codex",
             Self::Opencode => "opencode",
@@ -78,24 +80,48 @@ impl Agent {
             Self::Gemini => "gemini",
         }
     }
-    pub(crate) fn files(self, home: &Path) -> Result<Vec<(PathBuf, Kind)>> {
+    pub(super) fn describe(self, home: &Path) -> Value {
+        let files = match self.files(home) {
+            Ok(paths) => paths,
+            Err(error) => return json!({"id":self,"name":self.name(),"error":error,"paths":[]}),
+        };
+        let roles = if self == Self::Opencode {
+            files
+                .first()
+                .and_then(|(path, kind)| Document::load(path, *kind).ok())
+                .map(|doc| opencode::role_names(&doc.value))
+                .unwrap_or_default()
+        } else {
+            vec![]
+        };
+        let paths = files.into_iter().map(|(path, _)| path).collect::<Vec<_>>();
+        json!({
+            "id":self,"name":self.name(), "detected":paths.iter().any(|p|p.exists()),
+            "paths":paths, "roles":roles,
+        })
+    }
+    pub(super) fn files(self, home: &Path) -> Result<Vec<(PathBuf, Kind)>> {
         let dir = |key: &str, default: &str| -> Result<PathBuf> {
-            let mut root = home.join(default);
-            if !cfg!(test)
+            let root = if !cfg!(test)
                 && let Some(value) = std::env::var_os(key).filter(|v| !v.is_empty())
             {
-                root = value.into();
-            }
+                PathBuf::from(value)
+            } else {
+                home.join(default)
+            };
             if !root.is_absolute() {
                 return Err(format!("{key} 需要使用绝对路径"));
             }
             Ok(root)
         };
         Ok(match self {
-            Self::Codex => vec![
-                (home.join(".codex/config.toml"), Kind::Toml),
-                (crate::catalog::fixed_catalog_path(home), Kind::Json),
-            ],
+            Self::Codex => {
+                let root = dir("CODEX_HOME", ".codex")?;
+                vec![
+                    (root.join("config.toml"), Kind::Toml),
+                    (root.join("model-catalogs/ai_cove_turbo.json"), Kind::Json),
+                ]
+            }
             Self::Opencode => {
                 let root = dir("XDG_CONFIG_HOME", ".config")?.join("opencode");
                 let mut path = open_code_file(&root)?;
@@ -126,10 +152,13 @@ impl Agent {
                 dir("CLAUDE_CONFIG_DIR", ".claude")?.join("settings.json"),
                 Kind::Json,
             )],
-            Self::Gemini => vec![
-                (home.join(".gemini/.env"), Kind::Env),
-                (home.join(".gemini/settings.json"), Kind::Json),
-            ],
+            Self::Gemini => {
+                let root = dir("GEMINI_CLI_HOME", "")?.join(".gemini");
+                vec![
+                    (root.join(".env"), Kind::Env),
+                    (root.join("settings.json"), Kind::Json),
+                ]
+            }
         })
     }
 }
@@ -152,7 +181,7 @@ impl Selection {
         } else {
             ""
         };
-        let project = self.project.as_deref().unwrap_or(Path::new(""));
+        let project = self.project.as_deref().unwrap_or_else(|| Path::new(""));
         format!(
             "{}-{}",
             self.agent.id(),
@@ -165,7 +194,7 @@ impl Selection {
             self.id().chars().rev().take(12).collect::<String>()
         )
     }
-    pub(crate) fn files(&self, home: &Path) -> Result<Vec<(PathBuf, Kind)>> {
+    pub(super) fn files(&self, home: &Path) -> Result<Vec<(PathBuf, Kind)>> {
         let mut files = self.agent.files(home)?;
         if let Some(project) = &self.project {
             if self.agent != Agent::Opencode || !project.is_absolute() || !project.is_dir() {
@@ -271,7 +300,7 @@ impl Selection {
 
 fn api_base(base: &str, format: ApiFormat, pi: bool) -> String {
     match format {
-        ApiFormat::GeminiNative => base.into(),
+        ApiFormat::GeminiNative => format!("{base}/v1beta"),
         ApiFormat::Anthropic if pi => base.into(),
         _ => format!("{base}/v1"),
     }
@@ -290,7 +319,17 @@ fn ensure_free(doc: &Value, section: &str, key: &str) -> Result<()> {
 }
 
 fn external_proxy(value: &str) -> bool {
-    url::Url::parse(value)
-        .ok()
-        .is_some_and(|url| matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
+    url::Url::parse(value.trim_matches(['\'', '"'])).is_ok_and(|url| match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        Some(url::Host::Ipv6(ip)) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.to_ipv4_mapped().is_some_and(|v| v.is_loopback())
+        }
+        Some(url::Host::Domain(name)) => {
+            name.trim_end_matches('.') == "localhost"
+                || name.trim_end_matches('.').ends_with(".localhost")
+        }
+        None => false,
+    })
 }

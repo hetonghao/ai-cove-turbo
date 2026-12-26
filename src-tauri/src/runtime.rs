@@ -32,12 +32,11 @@ use crate::{
         SessionHandoff, StaleRecovery, UpstreamCompatibility, managed_ownership, preflight,
         read_session_handoff, recover_stale, relinquish_websocket, remove_session_handoff, restore,
         set_ai_cove_upstream as replace_loopback_upstream, set_managed_websocket, take_over,
-        upstream_compatibility, validate_upstream_override, write_session_handoff,
+        upstream_compatibility, write_session_handoff,
     },
     proxy::{
         CapabilityModelStatus, ConnectionSnapshot, Metrics, ModelPolicyStatus, ModelPolicyUpdate,
-        ProxyError, ProxyHandle, ProxyOptions, effective_auth_headers,
-        persist_api_key as persist_auth_key, set_auth_override, start_proxy_with_policy,
+        ProxyError, ProxyHandle, ProxyOptions, effective_auth_headers, start_proxy_with_routes,
         traffic::{RequestEvent, TrafficWindow},
     },
     session_names::{SessionNameCache, SessionNameSnapshot, SessionNameTask},
@@ -224,6 +223,7 @@ pub(crate) struct AppStatus {
     pub(crate) dock_visible: bool,
     pub(crate) dock_control_available: bool,
     pub(crate) codex_state: String,
+    pub(crate) codex_config_present: bool,
     pub(crate) restart_required: bool,
     pub(crate) desktop_restarted: bool,
     pub(crate) requests: u64,
@@ -300,6 +300,7 @@ impl AppStatus {
             dock_visible: preferences.dock_visible,
             dock_control_available: cfg!(target_os = "macos"),
             codex_state: "checking".to_owned(),
+            codex_config_present: false,
             restart_required: false,
             desktop_restarted: false,
             requests: 0,
@@ -331,6 +332,7 @@ impl AppStatus {
 
 #[derive(Debug)]
 pub(crate) struct AppRuntime {
+    routing: Mutex<crate::routing::Manager>,
     paths: RuntimePaths,
     listen_port: u16,
     preferences: Mutex<Preferences>,
@@ -365,12 +367,46 @@ struct TrafficPersistence {
 }
 
 impl AppRuntime {
+    pub(crate) async fn with_routing<T: Send + 'static>(
+        self: &Arc<Self>,
+        f: impl FnOnce(&mut crate::routing::Manager) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let _catalog = self.catalog_write_lock.lock().await;
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err("Turbo 正在退出".into());
+        }
+        let runtime = self.clone();
+        tauri::async_runtime::spawn_blocking(move || f(&mut lock_mutex(&runtime.routing)))
+            .await
+            .map_err(|_| "无法完成配置操作".to_owned())?
+    }
+
+    pub(crate) fn tray_text(&self) -> &'static str {
+        let status = read_lock(&self.status);
+        if status.config_state == "starting" {
+            return "Turbo 正在启动";
+        }
+        if !status.service_healthy {
+            return "Turbo 本地通道不可用";
+        }
+        if status.config_state == "error" {
+            return "Turbo 有配置待恢复";
+        }
+        let incomplete = matches!(status.config_state.as_str(), "conflict" | "needs_https");
+        drop(status);
+        if incomplete || lock_mutex(&self.routing).has_problems() {
+            "Turbo 部分接入需要处理"
+        } else {
+            "AI Cove Turbo 正在运行"
+        }
+    }
     pub(crate) fn new(paths: RuntimePaths) -> Arc<Self> {
         let listen_port = if cfg!(test) { 0 } else { DESKTOP_PROXY_PORT };
         Self::with_listen_port(paths, listen_port)
     }
 
-    fn with_listen_port(paths: RuntimePaths, listen_port: u16) -> Arc<Self> {
+    pub(crate) fn with_listen_port(paths: RuntimePaths, listen_port: u16) -> Arc<Self> {
         let preferences = load_preferences(&paths.preferences_path());
         let mut status = AppStatus::starting(&preferences);
         let session_names = SessionNameCache::new(codex_database_path(&paths.config_path));
@@ -378,6 +414,10 @@ impl AppRuntime {
         status.catalog = catalog_status.clone();
         let metrics = Arc::new(Metrics::load_traffic(&paths.traffic_path()));
         let runtime = Arc::new(Self {
+            routing: Mutex::new(crate::routing::Manager::new(
+                paths.catalog_home().to_path_buf(),
+                &paths.data_dir,
+            )),
             paths,
             listen_port,
             compression_enabled: Arc::new(AtomicBool::new(preferences.compression_enabled)),
@@ -408,7 +448,6 @@ impl AppRuntime {
         runtime
     }
 
-    #[allow(clippy::too_many_lines)]
     pub(crate) async fn initialize(&self) {
         let _guard = self.lifecycle_lock.lock().await;
         if self.shutting_down.load(Ordering::Relaxed) {
@@ -416,19 +455,71 @@ impl AppRuntime {
         }
         self.start_session_name_task().await;
         self.start_traffic_persistence().await;
-        if self.proxy.lock().await.is_some() {
+        if self.proxy.lock().await.is_none() {
+            let proxy = match self.start_listener().await {
+                Ok(proxy) => proxy,
+                Err(error) => {
+                    self.release_stale_routes().await;
+                    self.block(&error);
+                    return;
+                }
+            };
+            let endpoint = proxy.endpoint().to_owned();
+            self.watch_transport_changes(&proxy);
+            *self.proxy.lock().await = Some(proxy);
+            self.update_status(|status| {
+                status.service_healthy = true;
+                status.endpoint.clone_from(&endpoint);
+                status.config_state = "starting".into();
+                status.config_message = "本地通道已就绪，正在检查客户端".into();
+            });
+            let mut routing = lock_mutex(&self.routing);
+            routing.prefer_websockets(self.websocket_enabled.load(Ordering::Relaxed));
+            routing.listen(&endpoint);
+            routing.recover();
+        }
+        if lock_mutex(&self.managed).is_none() && !lock_mutex(&self.routing).codex_bound() {
+            self.attach_codex().await;
+        }
+        lock_mutex(&self.routing).resume();
+        self.transport_changes.send_replace(());
+    }
+
+    async fn release_stale_routes(&self) {
+        // Never leave a previously bound client pointed at a different process.
+        // A partially published operation must wait for a healthy listener.
+        let _catalog_guard = self.catalog_write_lock.lock().await;
+        let mut routing = lock_mutex(&self.routing);
+        routing.recover();
+        if !routing.codex_bound() {
+            let _ = self.recover_stale_config(&self.paths.recovery_path());
+        }
+    }
+
+    async fn attach_codex(&self) {
+        let endpoint = read_lock(&self.status).endpoint.clone();
+        let _catalog_guard = self.catalog_write_lock.lock().await;
+        if let Err(error) = self.recover_model_settings_journal() {
+            lock_mutex(&self.routing).defer_migration();
+            self.report_catalog_error(&catalog::CatalogError::Journal(error));
+            self.codex_blocked("上次写入未完成，请先修复 Codex 目录");
             return;
         }
-        self.update_status(|status| {
-            status.config_state = "starting".to_owned();
-            status.config_message = "正在检查 Codex 配置".to_owned();
-        });
-
         let recovery_path = self.paths.recovery_path();
         if let Err(error) = self.recover_stale_config(&recovery_path) {
-            self.block(&error.to_string());
+            lock_mutex(&self.routing).defer_migration();
+            self.codex_blocked(&error.to_string());
             return;
         }
+        let source = if !self.has_upstream_override()
+            && preflight(&self.paths.config_path)
+                .is_ok_and(|p| upstream_compatibility(&p.upstream) == UpstreamCompatibility::AiCove)
+        {
+            crate::routing::PRESET
+        } else {
+            "legacy"
+        };
+        let _ = lock_mutex(&self.routing).migrate(source);
         let handoff_path = self.paths.session_handoff_path();
         let (session_handoff, handoff_error) = load_session_handoff(&handoff_path);
 
@@ -442,10 +533,8 @@ impl AppRuntime {
                 } = &error
                 {
                     self.update_status(|status| {
-                        status.service_healthy = false;
                         status.config_state = "needs_https".to_owned();
                         status.config_message = error.to_string();
-                        status.endpoint = "—".to_owned();
                         status.provider.clone_from(provider);
                         status.upstream.clone_from(upstream);
                         status.ai_cove_upstream = *ai_cove;
@@ -455,7 +544,7 @@ impl AppRuntime {
                     });
                 } else {
                     let ai_cove_fix_available = matches!(&error, ConfigError::LoopbackUpstream);
-                    self.block(&error.to_string());
+                    self.codex_blocked(&error.to_string());
                     if ai_cove_fix_available {
                         self.update_status(|status| status.ai_cove_upstream_fix_available = true);
                     }
@@ -464,52 +553,31 @@ impl AppRuntime {
             }
         };
 
-        let upstream_url = match self.proxy_upstream() {
-            Ok(upstream) => upstream,
-            Err(error) => {
-                self.block(&error.to_string());
-                return;
-            }
-        };
-        let upstream = upstream_url.as_str().to_owned();
-        let ai_cove = upstream_compatibility(&upstream_url) == UpstreamCompatibility::AiCove;
-        self.update_status(|status| {
-            status.provider.clone_from(&check.provider);
-            status.upstream.clone_from(&upstream);
-            status.original_upstream = check.upstream.as_str().to_owned();
-            status.ai_cove_upstream = ai_cove;
-        });
-
-        let forced = self.has_upstream_override();
-        if !ai_cove && !forced && !self.non_ai_cove_confirmed(&upstream) {
-            self.update_status(|status| {
-                status.config_state = "warning".to_owned();
-                status.config_message =
-                    "当前上游不是 AI Cove，配置可能不生效或发生错误；确认后才能继续".to_owned();
-            });
+        // A previous override did not identify the owner of its credential. Never
+        // reuse it for another client, or silently redirect its traffic to AI Cove.
+        if self.has_upstream_override()
+            || upstream_compatibility(&check.upstream) != UpstreamCompatibility::AiCove
+        {
+            self.codex_blocked(
+                "旧上游需核对，请在上游和智能体设置中重新绑定。其他客户端仍可使用。",
+            );
             return;
         }
-
-        let (proxy, managed) = match self
-            .start_managed_proxy(&check, upstream_url, &recovery_path)
-            .await
-        {
-            Ok(result) => result,
-            Err(error) => {
-                self.block(&error);
+        self.update_status(|status| {
+            status.provider.clone_from(&check.provider);
+            status.upstream = AI_COVE_UPSTREAM.to_owned();
+            status.original_upstream = check.upstream.as_str().to_owned();
+            status.ai_cove_upstream = true;
+        });
+        let websocket_enabled = self.websocket_enabled.load(Ordering::Relaxed);
+        let managed = match take_over(&check, &endpoint, websocket_enabled, &recovery_path) {
+            Ok(managed) => managed,
+            Err(e) => {
+                self.codex_blocked(&e.to_string());
                 return;
             }
         };
-        proxy
-            .images
-            .configure(lock_mutex(&self.preferences).image_compression);
-        let endpoint = proxy.endpoint().to_owned();
-        let websocket_enabled = self.websocket_enabled.load(Ordering::Relaxed);
-
         *lock_mutex(&self.managed) = Some(managed);
-        self.watch_transport_changes(&proxy);
-        *self.proxy.lock().await = Some(proxy);
-        self.transport_changes.send_replace(());
         let codex_pid = codex_desktop_process_id();
         self.apply_codex_activation(
             endpoint,
@@ -525,17 +593,11 @@ impl AppRuntime {
             self.report_session_handoff_error(&error);
         }
 
-        let _catalog_guard = self.catalog_write_lock.lock().await;
-        let catalog_result = self
-            .recover_model_settings_journal()
-            .map_err(catalog::CatalogError::Journal)
-            .and_then(|()| {
-                catalog::ensure_catalog(
-                    self.paths.catalog_home(),
-                    &self.paths.config_path,
-                    &self.paths.catalog_recovery_path(),
-                )
-            });
+        let catalog_result = catalog::ensure_catalog(
+            self.paths.catalog_home(),
+            &self.paths.config_path,
+            &self.paths.catalog_recovery_path(),
+        );
         match catalog_result {
             Ok(catalog) => {
                 self.catalog_last_sync_ms
@@ -564,6 +626,30 @@ impl AppRuntime {
     fn stop_transport_watch(&self) {
         if let Some(task) = lock_mutex(&self.transport_watch).take() {
             task.abort();
+        }
+    }
+
+    fn describe_codex_binding(&self, status: &mut AppStatus) {
+        let Some(binding) = lock_mutex(&self.routing).codex_binding() else {
+            return;
+        };
+        status.ai_cove_upstream_fix_available = false;
+        status.restart_required = false;
+        status.codex_config_present = true;
+        match binding {
+            Ok(binding) => {
+                status.config_state = "managed".into();
+                status.codex_state = "assigned".into();
+                status.provider.clone_from(&binding.source.name);
+                status.upstream.clone_from(&binding.source.root);
+                status.ai_cove_upstream = binding.source.is_preset();
+                status.config_message = "Codex 由智能体配置管理，请在智能体页检查实际请求".into();
+            }
+            Err(reason) => {
+                status.config_state = "blocked".into();
+                status.codex_state = "unavailable".into();
+                status.config_message = reason;
+            }
         }
     }
 
@@ -628,6 +714,7 @@ impl AppRuntime {
             self.update_status(|status| status.catalog = catalog);
         }
         let mut status = read_lock(&self.status).clone();
+        self.describe_codex_binding(&mut status);
         status.connection_snapshot = include_connections.then_some(connections);
         if let Some(proxy) = self.proxy.lock().await.as_ref() {
             (status.image_cache_bytes, status.image_cache_entries) = proxy.images.usage();
@@ -819,15 +906,20 @@ impl AppRuntime {
         });
     }
 
-    pub(crate) fn set_websocket(&self, enabled: bool) -> Result<(), crate::config::ConfigError> {
-        {
-            let mut managed_guard = lock_mutex(&self.managed);
-            let managed = managed_guard.as_mut().ok_or_else(|| {
-                crate::config::ConfigError::InvalidManagedState("当前 Provider".to_owned())
-            })?;
-            set_managed_websocket(managed, enabled, &self.paths.recovery_path())?;
-            drop(managed_guard);
-        }
+    pub(crate) async fn set_websocket(
+        &self,
+        enabled: bool,
+    ) -> Result<(), crate::config::ConfigError> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let _catalog = self.catalog_write_lock.lock().await;
+        let managed = {
+            let mut guard = lock_mutex(&self.managed);
+            if let Some(owner) = guard.as_mut() {
+                set_managed_websocket(owner, enabled, &self.paths.recovery_path())?;
+            }
+            guard.is_some()
+        };
+        lock_mutex(&self.routing).prefer_websockets(enabled);
         self.websocket_enabled.store(enabled, Ordering::Relaxed);
         self.metrics.reset_websocket_verification();
         let preferences = {
@@ -836,9 +928,8 @@ impl AppRuntime {
             preferences.clone()
         };
         let _ = save_preferences(&self.paths.preferences_path(), &preferences);
-        let codex_pid = codex_desktop_process_id();
-        let (codex_state, restart_required, config_message) =
-            self.prepare_codex_activation(true, codex_pid);
+        let activation =
+            managed.then(|| self.prepare_codex_activation(true, codex_desktop_process_id()));
         self.update_status(|status| {
             status.websocket_enabled = enabled;
             status.websocket_verified = false;
@@ -848,10 +939,12 @@ impl AppRuntime {
             } else {
                 "disabled".to_owned()
             };
-            status.codex_state = codex_state.to_owned();
-            status.restart_required = restart_required;
-            status.desktop_restarted = false;
-            status.config_message = config_message.to_owned();
+            if let Some((codex_state, restart_required, config_message)) = activation {
+                status.codex_state = codex_state.to_owned();
+                status.restart_required = restart_required;
+                status.desktop_restarted = false;
+                status.config_message = config_message.to_owned();
+            }
         });
         self.transport_changes.send_replace(());
         Ok(())
@@ -939,6 +1032,15 @@ impl AppRuntime {
         lock_mutex(&self.catalog).clone()
     }
 
+    fn check_legacy_catalog_write(&self) -> Result<(), catalog::CatalogError> {
+        if lock_mutex(&self.routing).codex_bound() {
+            return Err(catalog::CatalogError::InvalidSchema(
+                "Codex 目录由智能体配置管理，请在智能体页调整或解除接入。".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn choose_context_window(
         &self,
         expected_window: i64,
@@ -946,6 +1048,8 @@ impl AppRuntime {
     ) -> Result<CatalogStatus, String> {
         let _lifecycle = self.lifecycle_lock.lock().await;
         let _guard = self.catalog_write_lock.lock().await;
+        self.check_legacy_catalog_write()
+            .map_err(|e| e.problem().detail)?;
         let mut next = lock_mutex(&self.catalog).clone();
         if next.state != "owned"
             || next.problem.is_some()
@@ -999,6 +1103,7 @@ impl AppRuntime {
     ) -> Result<CatalogStatus, catalog::CatalogError> {
         use catalog::CatalogError;
         let _guard = self.catalog_write_lock.lock().await;
+        self.check_legacy_catalog_write()?;
         if self.shutting_down.load(Ordering::Acquire) {
             return Err(CatalogError::InvalidSchema(
                 "Turbo 正在退出，请稍后重试。".into(),
@@ -1067,6 +1172,8 @@ impl AppRuntime {
     pub(crate) async fn repair_model_catalog(&self) -> Result<CatalogStatus, String> {
         let _lifecycle_guard = self.lifecycle_lock.lock().await;
         let _write_guard = self.catalog_write_lock.lock().await;
+        self.check_legacy_catalog_write()
+            .map_err(|e| e.problem().detail)?;
         if self.shutting_down.load(Ordering::Acquire) {
             return Err("Turbo 正在退出，请重新打开后再修复。".to_owned());
         }
@@ -1132,6 +1239,13 @@ impl AppRuntime {
                 self.catalog_last_sync_ms
                     .store(unix_time_ms(), Ordering::Relaxed);
                 self.publish_catalog(repaired.clone());
+                let source =
+                    if read_lock(&self.status).ai_cove_upstream && !self.has_upstream_override() {
+                        crate::routing::PRESET
+                    } else {
+                        "legacy"
+                    };
+                let _ = lock_mutex(&self.routing).migrate(source);
                 Ok(repaired)
             }
             Err(error) => {
@@ -1148,6 +1262,7 @@ impl AppRuntime {
         expected_revision: String,
     ) -> Result<CatalogStatus, catalog::CatalogError> {
         let _write_guard = self.catalog_write_lock.lock().await;
+        self.check_legacy_catalog_write()?;
         let home = self
             .paths
             .config_path
@@ -1174,6 +1289,7 @@ impl AppRuntime {
         expected_revision: String,
     ) -> Result<CatalogStatus, catalog::CatalogError> {
         let _write_guard = self.catalog_write_lock.lock().await;
+        self.check_legacy_catalog_write()?;
         let home = self
             .paths
             .config_path
@@ -1310,6 +1426,8 @@ impl AppRuntime {
         removed_slugs: Vec<String>,
     ) -> Result<ModelSettingsSaveStatus, String> {
         let _write_guard = self.catalog_write_lock.lock().await;
+        self.check_legacy_catalog_write()
+            .map_err(|e| e.problem().detail)?;
         let home = self
             .paths
             .config_path
@@ -1532,6 +1650,19 @@ impl AppRuntime {
     }
 
     fn discovery_target(&self) -> Result<Url, catalog_discovery::DiscoveryError> {
+        let owner = lock_mutex(&self.managed)
+            .clone()
+            .ok_or(catalog_discovery::DiscoveryError::InvalidUpstream)?;
+        let original = owner
+            .original_preflight()
+            .map_err(|_| catalog_discovery::DiscoveryError::InvalidUpstream)?;
+        if self.has_upstream_override()
+            || lock_mutex(&self.routing).codex_bound()
+            || managed_ownership(&owner).ok() != Some(ManagedOwnership::Owned)
+            || upstream_compatibility(&original.upstream) != UpstreamCompatibility::AiCove
+        {
+            return Err(catalog_discovery::DiscoveryError::InvalidUpstream);
+        }
         self.catalog_upstream()
             .map_err(|_| catalog_discovery::DiscoveryError::InvalidUpstream)
     }
@@ -1610,6 +1741,7 @@ impl AppRuntime {
         &self,
     ) -> Result<CatalogStatus, catalog::CatalogError> {
         let _write_guard = self.catalog_write_lock.lock().await;
+        self.check_legacy_catalog_write()?;
         let home = self
             .paths
             .config_path
@@ -1631,6 +1763,7 @@ impl AppRuntime {
         &self,
     ) -> Result<CatalogStatus, catalog::CatalogError> {
         let _write_guard = self.catalog_write_lock.lock().await;
+        self.check_legacy_catalog_write()?;
         let home = self
             .paths
             .config_path
@@ -1689,37 +1822,32 @@ impl AppRuntime {
         lock_mutex(&self.preferences).upstream_override.is_some()
     }
 
-    /// 模型发现（上游候选模型）固定读取 AI Cove 目录，不受隐蔽上游覆盖影响。
     fn catalog_upstream(&self) -> Result<Url, ConfigError> {
         Url::parse(AI_COVE_UPSTREAM).map_err(ConfigError::InvalidBaseUrl)
     }
 
-    /// 实际转发目标：优先使用隐蔽弹窗保存的上游覆盖，未覆盖时回到 AI Cove。
-    fn proxy_upstream(&self) -> Result<Url, ConfigError> {
-        let override_upstream = lock_mutex(&self.preferences).upstream_override.clone();
-        override_upstream
-            .as_deref()
-            .map_or_else(|| self.catalog_upstream(), validate_upstream_override)
-    }
-
-    async fn start_managed_proxy(
-        &self,
-        check: &Preflight,
-        upstream: Url,
-        recovery_path: &Path,
-    ) -> Result<(ProxyHandle, ManagedConfig), String> {
-        let ai_cove = upstream_compatibility(&upstream) == UpstreamCompatibility::AiCove;
-        let proxy = start_proxy_with_policy(
+    async fn start_listener(&self) -> Result<ProxyHandle, String> {
+        let upstream = self.catalog_upstream().map_err(|e| e.to_string())?;
+        let codex_config = preflight(&self.paths.config_path)
+            .ok()
+            .filter(|check| {
+                !self.has_upstream_override()
+                    && upstream_compatibility(&check.upstream) == UpstreamCompatibility::AiCove
+            })
+            .map(|_| self.paths.config_path.clone());
+        let registry = lock_mutex(&self.routing).registry.clone();
+        let proxy = start_proxy_with_routes(
             ProxyOptions {
                 upstream,
                 compression_enabled: Arc::clone(&self.compression_enabled),
                 websocket_enabled: Arc::clone(&self.websocket_enabled),
-                ai_cove_private_websocket_zstd: ai_cove,
+                ai_cove_private_websocket_zstd: true,
                 metrics: Arc::clone(&self.metrics),
                 listen_port: self.listen_port,
             },
             crate::proxy::ModelPolicyStore::automatic(self.paths.model_policy_path()),
-            Some(self.paths.config_path.clone()),
+            codex_config,
+            registry,
         )
         .await
         .map_err(|error| match error {
@@ -1734,137 +1862,17 @@ impl AppRuntime {
         proxy
             .images
             .configure(lock_mutex(&self.preferences).image_compression);
-        let endpoint = proxy.endpoint().to_owned();
-        let websocket_enabled = self.websocket_enabled.load(Ordering::Relaxed);
-        let managed = match take_over(check, &endpoint, websocket_enabled, recovery_path) {
-            Ok(managed) => managed,
-            Err(error) => {
-                proxy.stop().await;
-                return Err(error.to_string());
-            }
-        };
-        Ok((proxy, managed))
+        Ok(proxy)
     }
 
-    pub(crate) async fn persist_api_key(&self, raw: &str) -> Result<(), String> {
-        let key = raw.trim();
-        if key.is_empty() {
-            return Err("请输入要保存的密钥".to_owned());
-        }
-        persist_auth_key(&self.paths.config_path, key)?;
-        set_auth_override(Some(key.to_owned()));
-        self.transport_changes.send_replace(());
-        Ok(())
-    }
-
-    pub(crate) async fn set_api_key(&self, raw: &str) -> Result<(), String> {
-        let key = raw.trim();
-        set_auth_override((!key.is_empty()).then(|| key.to_owned()));
-        self.transport_changes.send_replace(());
-        Ok(())
-    }
-
-    pub(crate) async fn set_upstream_override(&self, raw: &str) -> Result<(), String> {
-        let upstream = validate_upstream_override(raw).map_err(|error| error.to_string())?;
-        let _guard = self.lifecycle_lock.lock().await;
-        if self.shutting_down.load(Ordering::Relaxed) {
-            return Err("Turbo 正在退出，无法切换上游".to_owned());
-        }
-
-        let managed = lock_mutex(&self.managed).clone();
-        let (check, previous_endpoint) = if let Some(managed) = managed.as_ref() {
-            if managed_ownership(managed).map_err(|error| error.to_string())?
-                != ManagedOwnership::Owned
-            {
-                return Err("Codex 配置已被外部修改，请重新接管后再切换上游".to_owned());
-            }
-            (
-                managed
-                    .original_preflight()
-                    .map_err(|error| error.to_string())?,
-                read_lock(&self.status).endpoint.clone(),
-            )
-        } else {
-            (
-                preflight(&self.paths.config_path).map_err(|error| error.to_string())?,
-                "—".to_owned(),
-            )
-        };
-        let requested = upstream.as_str().to_owned();
-        let preferences = {
-            let mut preferences = lock_mutex(&self.preferences);
-            preferences.upstream_override = Some(requested.clone());
-            preferences.clone()
-        };
-        save_preferences(&self.paths.preferences_path(), &preferences)
-            .map_err(|error| error.to_string())?;
-        let upstream = self.proxy_upstream().map_err(|error| error.to_string())?;
-        let upstream_text = upstream.as_str().to_owned();
-        let ai_cove = upstream_compatibility(&upstream) == UpstreamCompatibility::AiCove;
+    fn codex_blocked(&self, reason: &str) {
         self.update_status(|status| {
-            status.config_state = "starting".to_owned();
-            status.config_message = "正在切换强制上游".to_owned();
-            status.upstream = upstream_text.clone();
-            status.original_upstream = check.upstream.as_str().to_owned();
-            status.ai_cove_upstream = ai_cove;
-            status.service_healthy = false;
+            status.config_state = "blocked".into();
+            status.config_message = reason.to_owned();
+            status.codex_state = "unavailable".into();
+            status.codex_config_present = self.paths.config_path.exists();
+            status.restart_required = false;
         });
-
-        self.stop_transport_watch();
-        let old_proxy = self.proxy.lock().await.take();
-        if let Some(proxy) = old_proxy {
-            proxy.stop().await;
-        }
-        let recovery_path = self.paths.recovery_path();
-        let (proxy, managed) = match self
-            .start_managed_proxy(&check, upstream, &recovery_path)
-            .await
-        {
-            Ok(result) => result,
-            Err(error) => {
-                self.block(&error);
-                return Err(error);
-            }
-        };
-        let endpoint = proxy.endpoint().to_owned();
-        let endpoint_changed = previous_endpoint != "—" && previous_endpoint != endpoint;
-        *lock_mutex(&self.managed) = Some(managed);
-        self.watch_transport_changes(&proxy);
-        *self.proxy.lock().await = Some(proxy);
-        self.transport_changes.send_replace(());
-        let codex_pid = codex_desktop_process_id();
-        self.reset_activation_baseline();
-        *lock_mutex(&self.codex_pid_before_restart) = codex_pid;
-        let websocket_enabled = self.websocket_enabled.load(Ordering::Relaxed);
-        self.update_status(|status| {
-            status.service_healthy = true;
-            status.endpoint = endpoint;
-            status.provider = check.provider.clone();
-            status.upstream = upstream_text.clone();
-            status.original_upstream = check.upstream.as_str().to_owned();
-            status.ai_cove_upstream = ai_cove;
-            status.config_state = "managed".to_owned();
-            status.config_message = "强制上游已生效，等待新的请求验证".to_owned();
-            status.codex_state = if codex_pid.is_none() {
-                "waiting_start".to_owned()
-            } else if endpoint_changed {
-                "restart_required".to_owned()
-            } else {
-                "waiting_request".to_owned()
-            };
-            status.restart_required = endpoint_changed && codex_pid.is_some();
-            status.desktop_restarted = false;
-            status.websocket_enabled = websocket_enabled;
-            status.websocket_state = if websocket_enabled {
-                "waiting".to_owned()
-            } else {
-                "disabled".to_owned()
-            };
-            status.websocket_verified = false;
-            status.websocket_zstd_verified = false;
-            status.compression_verified = false;
-        });
-        Ok(())
     }
 
     pub(crate) async fn set_ai_cove_upstream(&self) -> Result<(), ConfigError> {
@@ -1900,6 +1908,14 @@ impl AppRuntime {
     pub(crate) async fn shutdown(&self) -> Result<(), ConfigError> {
         let _guard = self.lifecycle_lock.lock().await;
         let _catalog_guard = self.catalog_write_lock.lock().await;
+        let detached = lock_mutex(&self.routing).shutdown();
+        if let Err(error) = detached {
+            self.update_status(|s| {
+                s.config_state = "error".into();
+                s.config_message = format!("有客户端待恢复，Turbo 继续运行。{error}");
+            });
+            return Err(ConfigError::Write(io::Error::other(error)));
+        }
         self.shutting_down.store(true, Ordering::Relaxed);
         self.stop_session_name_task().await;
         let managed = lock_mutex(&self.managed).clone();
@@ -2049,13 +2065,7 @@ impl AppRuntime {
             Ok(ManagedOwnership::BaseUrlLost) => {
                 let _ = restore(&managed, &self.paths.recovery_path());
                 lock_mutex(&self.managed).take();
-                self.stop_transport_watch();
-                let proxy = self.proxy.lock().await.take();
-                if let Some(proxy) = proxy {
-                    proxy.stop().await;
-                }
                 self.update_status(|status| {
-                    status.service_healthy = false;
                     status.config_state = "conflict".to_owned();
                     status.config_message =
                         "检测到外部修改，Turbo 已停止接管且不会覆盖当前 base_url".to_owned();
@@ -2096,13 +2106,6 @@ impl AppRuntime {
             status.restart_required = false;
             status.ai_cove_upstream_fix_available = false;
         });
-    }
-
-    fn non_ai_cove_confirmed(&self, upstream: &str) -> bool {
-        lock_mutex(&self.preferences)
-            .confirmed_non_ai_cove_upstream
-            .as_deref()
-            == Some(upstream)
     }
 
     fn apply_codex_activation(
@@ -2252,6 +2255,10 @@ impl AppRuntime {
     }
 
     fn refresh_catalog_sync(&self) {
+        if lock_mutex(&self.routing).codex_bound() {
+            return;
+        }
+
         let Ok(_write_guard) = self.catalog_write_lock.try_lock() else {
             return;
         };
@@ -2599,7 +2606,7 @@ mod tests {
             config_path: root.path().join("config.toml"),
             data_dir: root.path().join("data"),
         });
-        let proxy = start_proxy_with_policy(
+        let proxy = crate::proxy::start_proxy_with_policy(
             ProxyOptions {
                 upstream: Url::parse("http://127.0.0.1:9/v1")?,
                 compression_enabled: Arc::new(AtomicBool::new(true)),
@@ -2666,6 +2673,104 @@ mod tests {
         assert!(restarted.dock_initialized());
         assert!(!restarted.should_show_dock(false));
         assert!(restarted.should_show_dock(true));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_codex_and_explicit_target_release_in_order() -> Result<(), Box<dyn Error>> {
+        use crate::routing::{Candidate, PRESET, application::Request};
+        use serde_json::json;
+        let root = tempdir()?;
+        let home = root.path().join("home");
+        let path = home.join(".codex/config.toml");
+        fs::create_dir_all(home.join(".codex/model-catalogs"))?;
+        let config = r#"# original
+model_provider="relay"
+model="writer"
+[model_providers.relay]
+base_url="https://api.ai-cove.com/v1"
+[mcp_servers.user]
+command="keep"
+"#;
+        fs::write(&path, config)?;
+        let cat = catalog::fixed_catalog_path(&home);
+        fs::write(
+            &cat,
+            json!({"models":[catalog::client_model(CatalogModel::basic("writer".into()))]})
+                .to_string(),
+        )?;
+        let runtime = AppRuntime::new(RuntimePaths {
+            config_path: path.clone(),
+            data_dir: root.path().join("data"),
+        });
+        runtime.initialize().await;
+        let initial = runtime.status().await;
+        assert!(initial.service_healthy);
+        let legacy: serde_json::Value = serde_json::from_slice(&fs::read(&cat)?)?;
+        let id=runtime.with_routing(|m|{
+            m.save_upstream(serde_json::from_value(json!({"id":PRESET,"name":"AI Cove","baseUrl":"https://api.ai-cove.com/v1","auth":"bearer","apiKey":"fake-key"})).map_err(|e|e.to_string())?)?;
+            let model=Candidate::from_entry(PRESET,"writer",&json!({"supported_endpoint_types":["openai-response"],"display_name":"Changed by user"}),"manual");
+            let book=json!(m.state());
+            assert_eq!(book["catalog"]["models"].as_array().map(Vec::len),Some(1));
+            let revision=book["catalog"]["revision"].as_u64().ok_or("revision")?;
+            m.save_candidates(revision,vec![model.clone()])?;
+            let p=m.preview(&Request{upstream_id:PRESET.into(),revision:revision+1, model_ids:vec![model.candidate_id.clone()],default_id:Some(model.candidate_id),..Request::default()})?;
+            m.apply(&p.ticket)
+        }).await?;
+        assert!(fs::read_to_string(&cat)?.contains("Changed by user"));
+        assert!(!fs::read_to_string(&path)?.contains("fake-key"));
+        assert!(
+            runtime
+                .save_model_catalog(vec![], String::new())
+                .await
+                .is_err()
+        );
+        assert_eq!(runtime.status().await.codex_state, "assigned");
+        runtime.with_routing(|m| m.revoke(PRESET)).await?;
+        let paused = runtime.status().await;
+        assert_eq!(paused.codex_state, "unavailable");
+        assert!(paused.service_healthy);
+        runtime.with_routing(move |m| m.release(&id)).await?;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&cat)?)?,
+            legacy
+        );
+        assert!(fs::read_to_string(&path)?.contains(&initial.endpoint));
+        runtime.shutdown().await?;
+        let restored = fs::read_to_string(&path)?;
+        assert!(
+            restored.contains("https://api.ai-cove.com/v1")
+                && restored.contains("mcp_servers.user")
+        );
+        assert!(!restored.contains("turbo_local_") && !restored.contains("127.0.0.1"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn listener_without_codex_keeps_manual_and_bound_routes() -> Result<(), Box<dyn Error>> {
+        let root = tempdir()?;
+        let config_path = root.path().join("home/.codex/config.toml");
+        let runtime = AppRuntime::new(RuntimePaths {
+            config_path: config_path.clone(),
+            data_dir: root.path().join("data"),
+        });
+        runtime.initialize().await;
+        let state = runtime.status().await;
+        assert!(state.service_healthy);
+        assert!(state.endpoint.starts_with("http://127.0.0.1:"));
+        runtime.set_websocket(!state.websocket_enabled).await?;
+        let updated = runtime.status().await;
+        assert_ne!(state.websocket_enabled, updated.websocket_enabled);
+        assert_eq!(updated.codex_state, "unavailable");
+        assert!(!updated.restart_required);
+        reqwest::get(format!(
+            "{}/healthz",
+            state.endpoint.trim_end_matches("/v1")
+        ))
+        .await?
+        .error_for_status()?;
+        assert!(!config_path.exists());
+        runtime.shutdown().await?;
         Ok(())
     }
 
@@ -2816,7 +2921,7 @@ supports_websockets = false
         assert!(managed_config.contains(&active.endpoint));
         assert!(managed_config.contains("supports_websockets = true"));
 
-        runtime.set_websocket(false)?;
+        runtime.set_websocket(false).await?;
         let websocket_off = runtime.status().await;
         assert!(!websocket_off.websocket_enabled);
         assert!(websocket_off.compression_enabled);
@@ -2831,110 +2936,29 @@ supports_websockets = false
         Ok(())
     }
 
-    #[test]
-    fn discovery_target_stays_on_ai_cove_when_proxy_upstream_is_overridden()
-    -> Result<(), Box<dyn Error>> {
+    #[tokio::test]
+    async fn legacy_override_never_retargets_other_clients() -> Result<(), Box<dyn Error>> {
         let root = tempdir()?;
-        let config_path = root.path().join("config.toml");
-        let recovery = root.path().join("recovery.json");
+        let cfg = root.path().join("home/.codex/config.toml");
+        let data = root.path().join("data");
+        fs::create_dir_all(&data)?;
+        fs::create_dir_all(root.path().join("home/.codex"))?;
+        let before = "model_provider='custom'\n[model_providers.custom]\nbase_url='https://api.ai-cove.com/v1'";
+        fs::write(&cfg, before)?;
         fs::write(
-            &config_path,
-            "model_provider = \"custom\"\n\n[model_providers.custom]\nbase_url = \"https://new-api.thinkervc.com/v1\"\n",
+            data.join("preferences.json"),
+            br#"{"upstreamOverride":"https://gateway.example/v1"}"#,
         )?;
         let runtime = AppRuntime::new(RuntimePaths {
-            config_path: config_path.clone(),
-            data_dir: root.path().join("data"),
+            config_path: cfg.clone(),
+            data_dir: data,
         });
-        let managed = take_over(
-            &preflight(&config_path)?,
-            "http://127.0.0.1:9/v1",
-            true,
-            &recovery,
-        )?;
-        *lock_mutex(&runtime.managed) = Some(managed);
-        assert_eq!(
-            runtime.discovery_target()?.as_str(),
-            "https://api.ai-cove.com/v1"
-        );
-        // 隐蔽上游覆盖只改实际转发目标；上游候选模型发现仍固定读取 AI Cove 目录。
-        lock_mutex(&runtime.preferences).upstream_override =
-            Some("https://gateway.example/v1".to_owned());
-        assert_eq!(
-            runtime.proxy_upstream()?.as_str(),
-            "https://gateway.example/v1"
-        );
-        assert_eq!(
-            runtime.discovery_target()?.as_str(),
-            "https://api.ai-cove.com/v1"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn upstream_override_restarts_proxy_without_rewriting_codex_to_real_upstream()
-    -> Result<(), Box<dyn Error>> {
-        let root = tempdir()?;
-        let config_dir = root.path().join("home/.codex");
-        fs::create_dir_all(&config_dir)?;
-        let config_path = config_dir.join("config.toml");
-        let data_dir = root.path().join("data");
-        fs::write(
-            &config_path,
-            r#"model_provider = "custom"
-
-[model_providers.custom]
-base_url = "https://api.ai-cove.com/v1"
-supports_websockets = false
-"#,
-        )?;
-        let port = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await?
-            .local_addr()?
-            .port();
-        let paths = RuntimePaths {
-            config_path: config_path.clone(),
-            data_dir: data_dir.clone(),
-        };
-        let runtime = AppRuntime::with_listen_port(paths.clone(), port);
-
         runtime.initialize().await;
-        let before = runtime.status().await;
-        runtime
-            .set_upstream_override("https://gateway.example/v1")
-            .await?;
-        let active = runtime.status().await;
-
-        assert!(active.service_healthy);
-        assert_eq!(active.upstream, "https://gateway.example/v1");
-        assert!(!active.ai_cove_upstream);
-        assert_eq!(active.original_upstream, "https://api.ai-cove.com/v1");
-        assert_eq!(active.endpoint, before.endpoint);
-        assert_eq!(
-            runtime.proxy_upstream()?.as_str(),
-            "https://gateway.example/v1"
-        );
-        let managed_config = fs::read_to_string(&config_path)?;
-        assert!(managed_config.contains(&active.endpoint));
-        assert!(!managed_config.contains("https://gateway.example/v1"));
-        assert!(
-            fs::read_to_string(data_dir.join("preferences.json"))?
-                .contains("\"upstreamOverride\":\"https://gateway.example/v1\"")
-        );
-
+        let state = runtime.status().await;
+        assert!(state.service_healthy);
+        assert_eq!(state.config_state, "blocked");
+        assert_eq!(fs::read_to_string(&cfg)?, before);
         runtime.shutdown().await?;
-        let restored = fs::read_to_string(&config_path)?;
-        assert!(restored.contains("https://api.ai-cove.com/v1"));
-        assert!(!restored.contains("https://gateway.example/v1"));
-
-        let restarted = AppRuntime::with_listen_port(paths, port);
-        restarted.initialize().await;
-        let persisted = restarted.status().await;
-        assert!(persisted.service_healthy);
-        assert_eq!(persisted.endpoint, before.endpoint);
-        assert_eq!(persisted.upstream, "https://gateway.example/v1");
-        assert_eq!(persisted.original_upstream, "https://api.ai-cove.com/v1");
-        assert!(!fs::read_to_string(&config_path)?.contains("https://gateway.example/v1"));
-        restarted.shutdown().await?;
         Ok(())
     }
 
@@ -3471,7 +3495,7 @@ api_key = "keep-me"
 
         runtime.initialize().await;
         let blocked = runtime.status().await;
-        assert!(!blocked.service_healthy);
+        assert!(blocked.service_healthy);
         assert!(blocked.ai_cove_upstream_fix_available);
 
         runtime.set_ai_cove_upstream().await?;

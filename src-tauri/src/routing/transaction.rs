@@ -50,7 +50,11 @@ pub(super) struct Plan {
     pub after: Option<Vec<u8>>,
 }
 impl Plan {
-    pub(crate) fn new(path: PathBuf, before: Option<Vec<u8>>, after: Option<Vec<u8>>) -> Self {
+    pub(crate) const fn new(
+        path: PathBuf,
+        before: Option<Vec<u8>>,
+        after: Option<Vec<u8>>,
+    ) -> Self {
         Self {
             path,
             before,
@@ -131,11 +135,13 @@ impl PendingFile {
         if self.current()? != self.pre {
             return Err("预览后文件已变化，请重新预览".into());
         }
-        match &self.staged {
-            Some(stage) => fs::rename(stage, &self.path),
-            None => fs::remove_file(&self.path),
-        }
-        .map_err(|e| e.to_string())?;
+        self.staged
+            .as_ref()
+            .map_or_else(
+                || fs::remove_file(&self.path),
+                |stage| fs::rename(stage, &self.path),
+            )
+            .map_err(|e| e.to_string())?;
         if self.current()? != self.planned {
             return Err("应用后配置校验失败".into());
         }
@@ -220,15 +226,15 @@ pub(super) fn commit(journal: &Path, plans: &[Plan]) -> Result<()> {
 }
 
 pub(super) fn recover(journal: &Path, allowed: &[PathBuf]) -> Result<()> {
-    guard_path(journal)?;
-    let Some(pending) = read_json::<Pending>(journal)? else {
-        return Ok(());
-    };
     enum At {
         Pre,
         Planned,
         Elsewhere,
     }
+    guard_path(journal)?;
+    let Some(pending) = read_json::<Pending>(journal)? else {
+        return Ok(());
+    };
     let mut positions = vec![];
     for file in &pending.files {
         if !allowed.contains(&file.path) {

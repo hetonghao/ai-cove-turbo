@@ -42,6 +42,7 @@ pub(crate) async fn start(upstream: Url, metrics: Arc<Metrics>) -> Result<ProxyH
     let hybrid_pool = super::hybrid_pool::HybridPool::new(tls_config.clone(), Arc::clone(&metrics));
     let capability_cache = Arc::new(super::transport_capability::CapabilityCache::default());
     let capability_probe = super::CapabilityProbe {
+        identity: String::new(),
         enabled: false,
         client: reqwest::Client::new(),
         upstream: upstream.clone(),

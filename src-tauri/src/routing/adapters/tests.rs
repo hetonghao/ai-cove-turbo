@@ -1,5 +1,15 @@
 use super::*;
 use serde_json::json;
+
+#[test]
+fn pi_and_opencode_google_clients_append_the_model_to_the_versioned_base() {
+    for pi in [true, false] {
+        assert_eq!(
+            api_base("https://relay.example/gateway", ApiFormat::GeminiNative, pi),
+            "https://relay.example/gateway/v1beta"
+        );
+    }
+}
 fn sample(agent: Agent) -> Result<Selection> {
     let mut models = vec![];
     for (slug, format) in [
@@ -11,6 +21,7 @@ fn sample(agent: Agent) -> Result<Selection> {
         models.push(model);
     }
     Ok(Selection {
+        websockets: false,
         agent,
         upstream_id: "ai-cove".into(),
         models,

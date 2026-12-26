@@ -1,44 +1,10 @@
 use std::{
     env, fs,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
 };
 
 use axum::http::{HeaderMap, HeaderValue, header};
 use toml_edit::DocumentMut;
-
-static AUTH_OVERRIDE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-static ORIGINAL_KEY: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-
-pub(super) fn set_auth_override(key: Option<String>) {
-    let restored = key.or_else(|| {
-        ORIGINAL_KEY
-            .get()
-            .and_then(|value| value.lock().ok().and_then(|key| key.clone()))
-    });
-    *AUTH_OVERRIDE
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .expect("auth override lock") = restored;
-}
-
-/// 隐蔽弹窗设置过上游密钥时，用它替换转发请求携带的 Authorization。
-/// 未设置过覆盖时保持透传，不改变原有行为。
-pub(super) fn apply_forwarded_auth_override(headers: &mut HeaderMap) {
-    let active = AUTH_OVERRIDE
-        .get()
-        .and_then(|value| value.lock().ok().and_then(|key| key.clone()));
-    apply_forwarded_auth(headers, active.as_deref());
-}
-
-fn apply_forwarded_auth(headers: &mut HeaderMap, key: Option<&str>) {
-    let Some(key) = key.map(str::trim).filter(|key| !key.is_empty()) else {
-        return;
-    };
-    if let Ok(value) = HeaderValue::from_str(&format!("Bearer {key}")) {
-        headers.insert(header::AUTHORIZATION, value);
-    }
-}
 
 pub(super) async fn effective_auth_headers(config_path: Option<&Path>) -> Option<HeaderMap> {
     let codex_home = env::var_os("CODEX_HOME")
@@ -46,43 +12,14 @@ pub(super) async fn effective_auth_headers(config_path: Option<&Path>) -> Option
         .or_else(|| config_path.and_then(Path::parent).map(Path::to_path_buf))
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")))?;
     let config_path = config_path.map_or_else(|| codex_home.join("config.toml"), Path::to_path_buf);
-    let original = ORIGINAL_KEY.get_or_init(|| Mutex::new(None));
-    let missing = original.lock().ok()?.is_none();
-    if missing {
-        // 首次读取失败后允许重新发现。读取期间用户保存的密钥优先。
-        if let Some(key) = resolve_api_key(&codex_home, &config_path).await {
-            original.lock().ok()?.get_or_insert(key);
-        }
+    let key = resolve_api_key(&codex_home, &config_path).await?;
+    if key.starts_with(crate::routing::LOCAL_PREFIX) {
+        return None;
     }
-    let key = AUTH_OVERRIDE
-        .get()
-        .and_then(|value| value.lock().ok().and_then(|key| key.clone()))
-        .or_else(|| original.lock().ok().and_then(|key| key.clone()))?;
     let authorization = HeaderValue::from_str(&format!("Bearer {}", key.trim())).ok()?;
     let mut headers = HeaderMap::new();
     headers.insert(header::AUTHORIZATION, authorization);
     Some(headers)
-}
-
-pub(super) fn persist_api_key(config_path: &Path, key: &str) -> Result<(), String> {
-    let home = config_path.parent().ok_or("Codex 配置目录不存在")?;
-    let path = home.join("auth.json");
-    let mut auth = fs::read_to_string(&path)
-        .ok()
-        .and_then(|source| serde_json::from_str::<serde_json::Value>(&source).ok())
-        .unwrap_or_else(|| serde_json::json!({"auth_mode": "apiKey"}));
-    auth["auth_mode"] = serde_json::Value::String("apiKey".to_owned());
-    auth["OPENAI_API_KEY"] = serde_json::Value::String(key.to_owned());
-    fs::write(
-        &path,
-        serde_json::to_vec_pretty(&auth).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| format!("无法保存 Codex 密钥：{e}"))?;
-    *ORIGINAL_KEY
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .map_err(|_| "密钥状态锁已损坏".to_owned())? = Some(key.to_owned());
-    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -192,9 +129,8 @@ fn provider_env_key(config_path: &Path) -> Option<String> {
 mod tests {
     use std::fs;
 
-    use axum::http::{HeaderMap, HeaderValue, header};
-
-    use super::{apply_forwarded_auth, resolve_api_key};
+    use super::resolve_api_key;
+    use axum::http::header;
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
@@ -312,30 +248,17 @@ experimental_bearer_token = "sk-provider-token"
         );
     }
 
-    #[test]
-    fn forwarded_auth_override_replaces_the_client_authorization() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::AUTHORIZATION,
-            HeaderValue::from_static("Bearer client-key"),
-        );
-        for absent in [None, Some("   ")] {
-            apply_forwarded_auth(&mut headers, absent);
-            assert_eq!(
-                headers
-                    .get(header::AUTHORIZATION)
-                    .and_then(|value| value.to_str().ok()),
-                Some("Bearer client-key"),
-                "{absent:?}"
-            );
-        }
-        apply_forwarded_auth(&mut headers, Some(" sk-live "));
-        assert_eq!(
-            headers
-                .get(header::AUTHORIZATION)
-                .and_then(|value| value.to_str().ok()),
-            Some("Bearer sk-live")
-        );
+    #[tokio::test]
+    async fn managed_local_token_cannot_be_used_for_discovery()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("config.toml");
+        fs::write(
+            &config,
+            "model_provider = 'custom'\n[model_providers.custom]\nexperimental_bearer_token = 'turbo_local_example'",
+        )?;
+        assert!(super::effective_auth_headers(Some(&config)).await.is_none());
+        Ok(())
     }
 
     #[tokio::test]

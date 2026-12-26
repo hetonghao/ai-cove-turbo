@@ -28,6 +28,7 @@ use serde::Serialize;
 use tokio::{io::copy_bidirectional, net::TcpListener, sync::oneshot, task::JoinHandle};
 use url::Url;
 
+mod bindings;
 #[path = "codex_auth.rs"]
 mod codex_auth;
 mod compression;
@@ -67,14 +68,6 @@ use compression::CompressionScheduler;
 
 pub(crate) async fn effective_auth_headers(config_path: Option<&Path>) -> Option<HeaderMap> {
     codex_auth::effective_auth_headers(config_path).await
-}
-
-pub(crate) fn persist_api_key(config_path: &Path, key: &str) -> Result<(), String> {
-    codex_auth::persist_api_key(config_path, key)
-}
-
-pub(crate) fn set_auth_override(key: Option<String>) {
-    codex_auth::set_auth_override(key);
 }
 
 pub(crate) use hybrid_pool::ConnectionSnapshot;
@@ -401,7 +394,8 @@ impl Metrics {
         let hybrid_capacity_failure = record.route != traffic::TrafficRoute::DirectHttp
             && is_context_length_exceeded(record.status);
         self.requests.fetch_add(1, Ordering::Relaxed);
-        if is_responses_path(record.path)
+        if metadata.as_ref().is_none_or(|m| m.origin.is_none())
+            && is_responses_path(record.path)
             && (200..300).contains(&record.status)
             && result != traffic::TrafficResult::Error
         {
@@ -618,7 +612,10 @@ impl Metrics {
         duration_ms: Option<u64>,
         metadata: Option<traffic::RequestMetadata>,
     ) {
-        if is_responses_path(record.path) && record.result == traffic::TrafficResult::Success {
+        if metadata.as_ref().is_none_or(|m| m.origin.is_none())
+            && is_responses_path(record.path)
+            && record.result == traffic::TrafficResult::Success
+        {
             self.successful_responses.fetch_add(1, Ordering::Relaxed);
         }
         self.record_websocket_message_with_first_frame_timing_and_metadata(
@@ -900,9 +897,7 @@ impl ProxyHandle {
     }
 
     fn current_capability_probe(&self) -> CapabilityProbe {
-        let mut headers = self.capability_probe.headers.clone();
-        codex_auth::apply_forwarded_auth_override(&mut headers);
-        self.capability_probe.for_headers(&headers)
+        self.capability_probe.clone()
     }
 
     #[cfg(test)]
@@ -965,6 +960,8 @@ impl std::error::Error for ProxyError {}
 
 #[derive(Clone, Debug)]
 struct ProxyState {
+    registry: Arc<crate::routing::Registry>,
+    binding: Option<Arc<crate::routing::Binding>>,
     images: Arc<crate::image_processing::Processor>,
     upstream: Url,
     compression_enabled: Arc<AtomicBool>,
@@ -983,6 +980,7 @@ type WebSocketClient = Client<HttpsConnector<HttpConnector>, Empty<Bytes>>;
 
 #[derive(Clone, Debug)]
 struct CapabilityProbe {
+    identity: String,
     enabled: bool,
     client: reqwest::Client,
     upstream: Url,
@@ -1000,7 +998,11 @@ impl CapabilityProbe {
         if !self.enabled {
             return self.clone();
         }
-        let scope = transport_capability::scope_key(&self.upstream, headers);
+        let scope = format!(
+            "{}{}",
+            self.identity,
+            transport_capability::scope_key(&self.upstream, headers)
+        );
         let mut caches = self
             .scoped_caches
             .lock()
@@ -1144,11 +1146,21 @@ pub(crate) async fn start_proxy(options: ProxyOptions) -> Result<ProxyHandle, Pr
     start_proxy_with_policy(options, policy, None).await
 }
 
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 pub(crate) async fn start_proxy_with_policy(
     options: ProxyOptions,
     model_policy: ModelPolicyStore,
     codex_config_path: Option<std::path::PathBuf>,
+) -> Result<ProxyHandle, ProxyError> {
+    start_proxy_with_routes(options, model_policy, codex_config_path, Arc::default()).await
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn start_proxy_with_routes(
+    options: ProxyOptions,
+    model_policy: ModelPolicyStore,
+    codex_config_path: Option<std::path::PathBuf>,
+    registry: Arc<crate::routing::Registry>,
 ) -> Result<ProxyHandle, ProxyError> {
     let listener = bind_loopback(options.listen_port).await?;
     let address = listener.local_addr().map_err(ProxyError::Bind)?;
@@ -1206,6 +1218,7 @@ pub(crate) async fn start_proxy_with_policy(
         .map_err(ProxyError::Client)?;
     let upstream = options.upstream;
     let capability_probe = CapabilityProbe {
+        identity: String::new(),
         enabled: options.ai_cove_private_websocket_zstd,
         client: client.clone(),
         upstream: upstream.clone(),
@@ -1222,6 +1235,8 @@ pub(crate) async fn start_proxy_with_policy(
     };
     let images = Arc::new(crate::image_processing::Processor::default());
     let state = ProxyState {
+        registry,
+        binding: None,
         images: Arc::clone(&images),
         upstream,
         compression_enabled: options.compression_enabled,
@@ -1321,21 +1336,36 @@ impl CompressionFailure {
 }
 
 async fn proxy_request(
-    State(state): State<ProxyState>,
+    State(mut state): State<ProxyState>,
     mut request: AxumRequest,
 ) -> Response<Body> {
+    if let Err((status, message)) = bindings::resolve(&mut state, &mut request) {
+        return json_error(status, message);
+    }
+    if let Some(binding) = &state.binding
+        && request.method() == Method::GET
+        && request.uri().path() == "/v1/models"
+    {
+        let models = binding
+            .models
+            .keys()
+            .map(|id| serde_json::json!({"id":id,"object":"model","owned_by":"turbo"}))
+            .collect::<Vec<_>>();
+        return axum::Json(serde_json::json!({"object":"list","data":models})).into_response();
+    }
     request
         .headers_mut()
         .remove(crate::image_processing::HEADER);
-    request.headers_mut().insert(
-        HeaderName::from_static("x-ai-cove-client"),
-        header::HeaderValue::from_static("turbo"),
-    );
-    request.headers_mut().insert(
-        HeaderName::from_static("x-ai-cove-client-version"),
-        header::HeaderValue::from_static(turbo_client_version()),
-    );
-    codex_auth::apply_forwarded_auth_override(request.headers_mut());
+    if state.binding.is_none() || state.ai_cove_private_websocket_zstd {
+        request.headers_mut().insert(
+            HeaderName::from_static("x-ai-cove-client"),
+            header::HeaderValue::from_static("turbo"),
+        );
+        request.headers_mut().insert(
+            HeaderName::from_static("x-ai-cove-client-version"),
+            header::HeaderValue::from_static(turbo_client_version()),
+        );
+    }
     if is_websocket_upgrade(request.headers()) {
         return proxy_websocket(state, &mut request).await;
     }
@@ -1370,7 +1400,12 @@ fn streaming_http_response(
     timing: HttpTiming,
 ) -> Response<Body> {
     let status = upstream_response.status();
-    let response_headers = upstream_response.headers().clone();
+    let mut response_headers = upstream_response.headers().clone();
+    // A fixed Content-Length lets Hyper stop polling after the last data frame.
+    // For a managed stream, poll EOF to verify completion and bind continuation IDs.
+    if timing.managed() {
+        response_headers.remove(header::CONTENT_LENGTH);
+    }
     let stream = instrument_http_stream(upstream_response.bytes_stream(), timing);
     let mut response = Response::new(Body::from_stream(stream));
     *response.status_mut() = status;
@@ -1425,12 +1460,23 @@ async fn proxy_http_with_control(
     };
     let raw_len = raw_body.len();
     let mut metadata = traffic::request_metadata(&parts.headers, &raw_body);
-    state.metrics.observe_session_name_hint(&metadata);
-    let normalized = is_responses_path(&path)
+    if traffic.route == traffic::TrafficRoute::DirectHttp
+        && let Err((status, message)) =
+            bindings::validate(&state, &path, &mut metadata.model, &raw_body)
+    {
+        return json_error(status, message);
+    }
+    if let Some(binding) = &state.binding {
+        metadata.assign(binding);
+    } else {
+        state.metrics.observe_session_name_hint(&metadata);
+    }
+    let enhanced = state.binding.is_none() || state.ai_cove_private_websocket_zstd;
+    let normalized = (enhanced && is_responses_path(&path))
         .then(|| gemini_history::normalize_gemini_function_history(&raw_body))
         .flatten();
     let raw_body = normalized.map_or(raw_body, Bytes::from);
-    let repaired = is_responses_path(&path)
+    let repaired = (enhanced && is_responses_path(&path))
         .then(|| deepseek_history::repair_deepseek_tool_history(&raw_body, &[]))
         .flatten();
     let raw_body = repaired.map_or(raw_body, Bytes::from);
@@ -1488,7 +1534,7 @@ async fn proxy_http_with_control(
         .and_then(crate::image_processing::Report::marker);
     metadata.image_compression = report;
     metadata.body_bytes = Some(raw_body.len());
-    let should_compress = state.compression_enabled.load(Ordering::Relaxed) && is_json;
+    let should_compress = enhanced && state.compression_enabled.load(Ordering::Relaxed) && is_json;
     let (outbound_body, compressed) = if should_compress {
         match CompressionScheduler::shared()
             .encode_http(raw_body.clone())
@@ -1564,6 +1610,14 @@ async fn proxy_http_with_control(
         control,
     });
     timing.set_metadata(metadata);
+    timing.set_binding(state.binding);
+    timing.set_content_type(
+        upstream_response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default(),
+    );
     streaming_http_response(upstream_response, timing)
 }
 

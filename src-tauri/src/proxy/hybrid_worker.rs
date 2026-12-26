@@ -165,6 +165,13 @@ pub(super) async fn handle_worker_event(
                 .request_metadata
                 .as_ref()
                 .and_then(|metadata| metadata.model.clone());
+            if let (Some(binding), Some(model), Some(id)) = (
+                &session.state.binding,
+                session.last_completed_model.as_deref(),
+                response_id.as_deref(),
+            ) {
+                binding.completed(model, id);
+            }
             session.commit_deepseek_tool_calls();
             session.commit_http_continuation(response_id.as_deref());
             if finished.kind == ActiveKind::WebSocket {

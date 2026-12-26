@@ -15,6 +15,8 @@ use super::{
 };
 
 const REQUEST_CANCELLED_STATUS: u16 = 499;
+// Only the diagnostic copy is bounded. The original bytes are always streamed to the client.
+const MAX_OBSERVED_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct HttpTimingControl {
@@ -79,8 +81,11 @@ pub(super) struct HttpTiming {
     data: Vec<u8>,
     first_frame_at: Option<Instant>,
     first_token_at: Option<Instant>,
-    saw_sse_event: bool,
     terminal_seen: bool,
+    managed_failed: bool,
+    json_response: bool,
+    binding: Option<Arc<crate::routing::Binding>>,
+    response_id: Option<String>,
     recorded: bool,
     metadata: Option<super::traffic::RequestMetadata>,
 }
@@ -93,8 +98,11 @@ impl HttpTiming {
             data: Vec::new(),
             first_frame_at: None,
             first_token_at: None,
-            saw_sse_event: false,
             terminal_seen: false,
+            managed_failed: false,
+            json_response: false,
+            binding: None,
+            response_id: None,
             recorded: false,
             metadata: None,
         }
@@ -104,8 +112,42 @@ impl HttpTiming {
         self.metadata = Some(metadata);
     }
 
+    pub(super) fn set_binding(&mut self, binding: Option<Arc<crate::routing::Binding>>) {
+        self.binding = binding;
+    }
+
+    pub(super) fn set_content_type(&mut self, content_type: &str) {
+        self.json_response = self.managed()
+            && content_type
+                .split(';')
+                .next()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"));
+    }
+
+    pub(super) fn managed(&self) -> bool {
+        self.metadata.as_ref().is_some_and(|m| m.origin.is_some())
+    }
+
     pub(super) fn observe(&mut self, chunk: &[u8]) {
-        if !super::is_responses_path(&self.input.path) {
+        if self.managed()
+            && (self.managed_failed
+                || self
+                    .pending
+                    .len()
+                    .saturating_add(self.data.len())
+                    .saturating_add(chunk.len())
+                    > MAX_OBSERVED_FRAME_BYTES)
+        {
+            self.managed_failed = true;
+            self.pending.clear();
+            self.data.clear();
+            return;
+        }
+        if self.json_response {
+            self.pending.extend_from_slice(chunk);
+            return;
+        }
+        if !self.managed() && !super::is_responses_path(&self.input.path) {
             return;
         }
         self.pending.extend_from_slice(chunk);
@@ -127,7 +169,6 @@ impl HttpTiming {
         let Some(data) = line.strip_prefix(b"data:") else {
             return;
         };
-        self.saw_sse_event = true;
         let data = data.strip_prefix(b" ").unwrap_or(data);
         if !self.data.is_empty() {
             self.data.push(b'\n');
@@ -141,12 +182,19 @@ impl HttpTiming {
             return;
         }
         if data == b"[DONE]" {
-            self.terminal_seen = true;
+            if !self.managed() {
+                self.terminal_seen = true;
+            }
             return;
         }
         let Ok(value) = serde_json::from_slice::<serde_json::Value>(&data) else {
+            self.managed_failed |= self.managed();
             return;
         };
+        if self.managed() {
+            self.observe_managed(&value);
+            return;
+        }
         let Some(event_type) = value.get("type").and_then(serde_json::Value::as_str) else {
             return;
         };
@@ -167,6 +215,70 @@ impl HttpTiming {
         }
         if is_first_output_event_type(event_type) {
             self.first_token_at = Some(Instant::now());
+        }
+    }
+
+    fn observe_managed(&mut self, value: &serde_json::Value) {
+        use crate::routing::ApiFormat;
+        self.first_frame_at.get_or_insert_with(Instant::now);
+        let kind = value
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        self.managed_failed |= value.get("error").is_some_and(|err| !err.is_null())
+            || matches!(
+                kind,
+                "error"
+                    | "response.failed"
+                    | "response.incomplete"
+                    | "response.cancelled"
+                    | "response.canceled"
+            );
+        if let Some(origin) = self.metadata.as_ref().and_then(|m| m.origin.as_ref()) {
+            if origin.api_format == ApiFormat::OpenAiResponses {
+                let response = value.get("response").unwrap_or(value);
+                self.managed_failed |= response
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|status| {
+                        matches!(status, "failed" | "incomplete" | "cancelled" | "canceled")
+                    });
+                if let Some(id) = response
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|id| id.len() <= 512)
+                {
+                    self.response_id = Some(id.to_owned());
+                }
+            }
+            self.terminal_seen |= match origin.api_format {
+                ApiFormat::OpenAiResponses => {
+                    matches!(kind, "response.completed" | "response.done")
+                        || (self.json_response
+                            && value.get("status").is_some_and(|v| v == "completed"))
+                }
+                ApiFormat::OpenAiChat => value
+                    .pointer("/choices/0/finish_reason")
+                    .is_some_and(serde_json::Value::is_string),
+                ApiFormat::Anthropic => {
+                    kind == "message_stop"
+                        || (self.json_response
+                            && kind == "message"
+                            && value
+                                .get("stop_reason")
+                                .is_some_and(serde_json::Value::is_string))
+                }
+                ApiFormat::GeminiNative => value
+                    .pointer("/candidates/0/finishReason")
+                    .is_some_and(serde_json::Value::is_string),
+            };
+        }
+        if is_first_output_event_type(kind)
+            || kind == "content_block_delta"
+            || value.pointer("/choices/0/delta/content").is_some()
+            || value.pointer("/candidates/0/content").is_some()
+        {
+            self.first_token_at.get_or_insert_with(Instant::now);
         }
     }
 
@@ -220,6 +332,36 @@ impl HttpTiming {
     }
 
     pub(super) fn finish_stream_end(&mut self) {
+        if self.managed() && self.input.control.is_none() {
+            if !(200..300).contains(&self.input.status)
+                || self.input.path.ends_with("/count_tokens")
+                || self.input.path.ends_with(":countTokens")
+                || self.input.path.ends_with("/compact")
+            {
+                self.finish();
+                return;
+            }
+            if self.json_response {
+                if let Ok(body) = serde_json::from_slice(&self.pending) {
+                    self.observe_managed(&body);
+                }
+            } else {
+                let last = mem::take(&mut self.pending);
+                self.observe_line(&last);
+                self.observe_event();
+            }
+            if self.managed_failed || !self.terminal_seen {
+                self.finish_with(502, Some("No successful terminal event"));
+                return;
+            }
+            if let (Some(binding), Some(id), Some(model)) = (
+                &self.binding,
+                self.response_id.as_deref(),
+                self.metadata.as_ref().and_then(|m| m.model.as_deref()),
+            ) {
+                binding.completed(model, id);
+            }
+        }
         if self.input.control.is_some() {
             self.finish();
             return;
@@ -274,6 +416,13 @@ impl HttpTiming {
 
 impl Drop for HttpTiming {
     fn drop(&mut self) {
+        if self.managed() && self.input.control.is_none() && !self.recorded {
+            self.finish_with(
+                REQUEST_CANCELLED_STATUS,
+                Some("request cancelled by client"),
+            );
+            return;
+        }
         self.finish();
     }
 }
@@ -314,4 +463,75 @@ where
             }
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn observation_redacts_and_rejects_false_success() -> Result<(), Box<dyn std::error::Error>> {
+        let metrics = Arc::new(Metrics::default());
+        let observed = |status,
+                        kind: &str,
+                        body: &str,
+                        cancel: bool|
+         -> Result<(), Box<dyn std::error::Error>> {
+            let mut timing = HttpTiming::new(HttpTimingInput {
+                metrics: metrics.clone(),
+                started_at: Instant::now(),
+                path: "/v1/chat/completions".into(),
+                status,
+                raw_bytes: 9,
+                sent_bytes: 9,
+                compressed: false,
+                traffic: HttpTraffic::DIRECT,
+                failure_reason: None,
+                control: None,
+            });
+            timing.set_metadata(crate::proxy::traffic::RequestMetadata{
+                model:Some("writer".into()),
+                origin:Some(serde_json::from_value(json!({"agent":"pi","targetId":"test","upstreamId":"fixture","version":"v1","apiFormat":"openai_chat"}))?),
+                platform_request_id:Some("private-server-id".into()),
+                ..Default::default()
+            });
+            timing.set_content_type(kind);
+            timing.observe(body.as_bytes());
+            if !cancel {
+                timing.finish_stream_end();
+            }
+            Ok(())
+        };
+        observed(200, "text/event-stream", "data: [DONE]\n\n", false)?;
+        observed(
+            200,
+            "text/event-stream",
+            "data: {\"error\":{\"message\":\"private-body\"}}\n\ndata: [DONE]\n\n",
+            false,
+        )?;
+        observed(
+            200,
+            "text/event-stream",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"output\"}}]}\n\n",
+            true,
+        )?;
+        observed(403, "application/json", r#"{"error":"private-key"}"#, false)?;
+        observed(
+            200,
+            "application/json",
+            r#"{"choices":[{"finish_reason":"stop"}]}"#,
+            false,
+        )?;
+        let events = json!(metrics.traffic_snapshot().recent_requests);
+        assert!(!events.to_string().contains("private-"));
+        let codes: Vec<_> = events
+            .as_array()
+            .ok_or("events")?
+            .iter()
+            .map(|r| r["status"].as_u64().unwrap_or_default())
+            .collect();
+        assert_eq!(codes, [502, 502, 499, 403, 200]);
+        assert_eq!(events[4]["result"], "success");
+        Ok(())
+    }
 }

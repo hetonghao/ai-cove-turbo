@@ -10,6 +10,7 @@ use std::{
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct Candidate {
+    #[allow(clippy::struct_field_names)] // Shared IPC name with defaultId and upstreamId.
     pub candidate_id: String,
     pub upstream_id: String,
     pub raw_model_id: String,
@@ -98,7 +99,7 @@ impl Candidate {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Catalog {
     schema_version: u32,
@@ -109,6 +110,15 @@ pub(crate) struct Catalog {
     extra: BTreeMap<String, Value>,
 }
 impl Catalog {
+    pub(super) const fn empty() -> Self {
+        Self {
+            schema_version: 1,
+            revision: 0,
+            models: vec![],
+            legacy_digest: None,
+            extra: BTreeMap::new(),
+        }
+    }
     pub(crate) fn open(path: &Path, legacy: &Path, source: &str) -> Result<Self> {
         if let Some(book) = read_json::<Self>(path)? {
             if book.schema_version != 1 {
@@ -116,13 +126,7 @@ impl Catalog {
             }
             return Ok(book);
         }
-        let mut book = Self {
-            schema_version: 1,
-            revision: 0,
-            models: vec![],
-            legacy_digest: None,
-            extra: BTreeMap::new(),
-        };
+        let mut book = Self::empty();
         if legacy.try_exists().map_err(|e| e.to_string())? {
             let bytes = fs::read(legacy).map_err(|e| e.to_string())?;
             let doc: Value = serde_json::from_slice(&bytes)
@@ -151,16 +155,20 @@ impl Catalog {
         save_json(path, &book)?;
         Ok(book)
     }
+    pub(super) fn check_current(&self, path: &Path) -> Result<()> {
+        if read_json::<Self>(path)?.as_ref() != Some(self) {
+            return Err("候选清单已被外部修改，请刷新后再操作".into());
+        }
+        Ok(())
+    }
     pub(crate) fn replace(
         &self,
         path: &Path,
         revision: u64,
         mut models: Vec<Candidate>,
     ) -> Result<Self> {
-        if self.revision != revision
-            || read_json::<Self>(path)?
-                .is_none_or(|v| v.schema_version != 1 || v.revision != revision)
-        {
+        self.check_current(path)?;
+        if self.revision != revision {
             return Err("候选清单已更新，请刷新后再保存".into());
         }
         let mut ids = HashSet::new();
@@ -293,7 +301,7 @@ pub(crate) struct Discovery {
     truncated: bool,
 }
 
-pub(super) async fn discover(
+pub(crate) async fn discover(
     source: &super::upstreams::Upstream,
     mut headers: axum::http::HeaderMap,
 ) -> Result<Discovery> {

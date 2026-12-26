@@ -57,14 +57,18 @@ impl TomlPatch {
             if targets.contains(key_path) {
                 continue;
             }
-            let (parent, key) = split(key_path);
+            let (parent, key) = key_path
+                .split_last()
+                .ok_or_else(|| shape_error(path, &[]))?;
             if let Some(table) = table_at_mut(path, root, parent)? {
                 table.remove(key);
             }
         }
 
         for (key_path, item) in &self.set {
-            let (parent, key) = split(key_path);
+            let (parent, key) = key_path
+                .split_last()
+                .ok_or_else(|| shape_error(path, &[]))?;
             let table = ensure_table_mut(path, root, parent)?;
             match table.get_mut(key) {
                 Some(slot) => {
@@ -79,7 +83,9 @@ impl TomlPatch {
         }
 
         for (key_path, item) in &self.seed {
-            let (parent, key) = split(key_path);
+            let (parent, key) = key_path
+                .split_last()
+                .ok_or_else(|| shape_error(path, &[]))?;
             let table = ensure_table_mut(path, root, parent)?;
             if !table.contains_key(key) {
                 table.insert(key, item.clone());
@@ -90,7 +96,9 @@ impl TomlPatch {
             if targets.contains(key_path) {
                 continue;
             }
-            let (parent, key) = split(key_path);
+            let (parent, key) = key_path
+                .split_last()
+                .ok_or_else(|| shape_error(path, &[]))?;
             let Some(table) = table_at_mut(path, root, parent)? else {
                 continue;
             };
@@ -117,15 +125,6 @@ impl<T: TomlDocPatch> LivePatch for T {
         let mut doc = parse(path, pre)?;
         self.apply_to(path, &mut doc)?;
         Ok(doc.to_string().into_bytes())
-    }
-}
-
-/// 在同一份文档上依次应用几个补丁（比如先应用编辑器里的改动，再换关键字段）。
-pub(crate) struct TomlSteps<'a>(pub Vec<&'a dyn TomlDocPatch>);
-
-impl TomlDocPatch for TomlSteps<'_> {
-    fn apply_to(&self, path: &Path, doc: &mut DocumentMut) -> Result<(), LiveWriteError> {
-        self.0.iter().try_for_each(|step| step.apply_to(path, doc))
     }
 }
 
@@ -178,12 +177,6 @@ fn keep_layout(old: &Item, new: &mut Item) {
     }
 }
 
-fn split(key_path: &KeyPath) -> (&[String], &String) {
-    key_path
-        .split_last()
-        .expect("patch paths must name a key, not the document root")
-}
-
 /// 路径上的这一段应该是表，却不是。
 pub(crate) fn shape_error(path: &Path, segments: &[String]) -> LiveWriteError {
     LiveWriteError::Shape {
@@ -206,7 +199,7 @@ fn table_at_mut<'a>(
         };
         current = item
             .as_table_like_mut()
-            .ok_or_else(|| shape_error(path, &segments[..=depth]))?;
+            .ok_or_else(|| shape_error(path, segments.get(..=depth).unwrap_or(segments)))?;
     }
     Ok(Some(current))
 }
@@ -227,7 +220,7 @@ fn ensure_table_mut<'a>(
         current = current
             .get_mut(segment)
             .and_then(Item::as_table_like_mut)
-            .ok_or_else(|| shape_error(path, &segments[..=depth]))?;
+            .ok_or_else(|| shape_error(path, segments.get(..=depth).unwrap_or(segments)))?;
     }
     Ok(current)
 }

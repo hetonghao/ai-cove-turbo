@@ -494,3 +494,42 @@ fn hourly_compaction_discards_data_older_than_twenty_five_hours() -> Result<(), 
     );
     Ok(())
 }
+
+#[test]
+fn observation_separates_two_bindings_and_historical_rows() -> Result<(), Box<dyn Error>> {
+    let tmp = tempdir()?;
+    let file = tmp.path().join("traffic.jsonl");
+    let store = TrafficStore::default();
+    let now = now_ms();
+    store.record(record(now, 100));
+    for agent in ["pi", "opencode"] {
+        let metadata = RequestMetadata {
+            origin: Some(RequestOrigin {
+                agent: agent.into(),
+                target_id: agent.into(),
+                upstream_id: "one".into(),
+                version: "now".into(),
+                api_format: crate::routing::ApiFormat::OpenAiResponses,
+            }),
+            model: Some("same".into()),
+            ..RequestMetadata::default()
+        };
+        store.record_with_timing_and_metadata(record(now, 80), None, Some(10), Some(metadata));
+    }
+    store.save(&file)?;
+    let reload = TrafficStore::load(&file).snapshot_at(now);
+    let json = serde_json::to_value(&reload.windows)?;
+    let series = json[0]["buckets"].as_array().unwrap().last().unwrap()["series"]
+        .as_array()
+        .unwrap();
+    assert_eq!(series.len(), 3);
+    assert_eq!(
+        series.iter().find(|r| r["agent"] == "pi").unwrap()["requests"],
+        1
+    );
+    assert_eq!(
+        series.iter().find(|r| r["agent"] == "opencode").unwrap()["upstreamId"],
+        "one"
+    );
+    Ok(())
+}

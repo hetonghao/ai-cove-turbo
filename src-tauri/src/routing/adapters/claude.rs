@@ -1,6 +1,6 @@
 //! CC Switch live/project/claude.rs:35–115, MIT © 2025 Jason Young.
 //! Restrict the environment projection to opted-in aliases and local authentication.
-use super::*;
+use super::{BTreeMap, Document, Result, Selection, Value, external_proxy, json};
 
 const ALIASES: [(&str, &str); 5] = [
     ("sonnet", "ANTHROPIC_DEFAULT_SONNET_MODEL"),

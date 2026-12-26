@@ -15,6 +15,10 @@ pub(in crate::proxy) struct HybridScope {
 pub(super) struct ScopeFingerprint(u64);
 
 impl HybridScope {
+    pub(in crate::proxy) fn partition(&mut self, version: &str) {
+        self.target.push('#');
+        self.target.push_str(version);
+    }
     pub(in crate::proxy) fn new(target: &Url, client_headers: &HeaderMap) -> Self {
         let connection_headers = blank_connection_headers(client_headers);
         let mut headers = connection_headers

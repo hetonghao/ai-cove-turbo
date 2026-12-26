@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Write},
     path::Path,
@@ -89,9 +89,21 @@ pub(crate) enum FailurePhase {
     HybridActive,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RequestOrigin {
+    agent: String,
+    target_id: String,
+    upstream_id: String,
+    version: String,
+    pub(super) api_format: crate::routing::ApiFormat,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RequestEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<RequestOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     image_compression: Option<crate::image_processing::Report>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -140,7 +152,8 @@ impl RequestEvent {
     }
 
     pub(crate) fn is_successful_responses_for(&self, model: &str) -> bool {
-        self.path == "/v1/responses"
+        self.origin.is_none()
+            && self.path == "/v1/responses"
             && self.model.as_deref() == Some(model)
             && (200..300).contains(&self.status)
             && self.result != TrafficResult::Error
@@ -149,6 +162,7 @@ impl RequestEvent {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RequestMetadata {
+    pub(crate) origin: Option<RequestOrigin>,
     pub(crate) failure_stage: Option<FailureStage>,
     pub(crate) body_bytes: Option<usize>,
     pub(crate) image_compression: Option<crate::image_processing::Report>,
@@ -159,6 +173,34 @@ pub(crate) struct RequestMetadata {
     pub(crate) session_id: Option<String>,
     pub(crate) connection_id: Option<String>,
     pub(crate) temporary_name: Option<String>,
+}
+
+impl RequestMetadata {
+    pub(super) fn assign(&mut self, binding: &crate::routing::Binding) {
+        if let Some(api_format) = self
+            .model
+            .as_ref()
+            .and_then(|m| binding.models.get(m))
+            .copied()
+        {
+            self.origin = Some(RequestOrigin {
+                agent: binding.agent.id().into(),
+                target_id: binding.target_id.clone(),
+                upstream_id: binding.source.id.clone(),
+                version: binding.version.clone(),
+                api_format,
+            });
+        }
+        self.temporary_name = None;
+        self.thread_id = None;
+        self.session_id = None;
+        self.reasoning_effort = self.reasoning_effort.take().filter(|v| {
+            matches!(
+                v.as_str(),
+                "low" | "high" | "medium" | "xhigh" | "none" | "minimal" | "max"
+            )
+        });
+    }
 }
 
 pub(crate) fn request_metadata(headers: &axum::http::HeaderMap, payload: &[u8]) -> RequestMetadata {
@@ -276,6 +318,10 @@ impl TrafficTotals {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TrafficSeries {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upstream_id: Option<String>,
     transport: TrafficTransport,
     result: TrafficResult,
     requests: u64,
@@ -307,8 +353,10 @@ pub(crate) struct TrafficWindow {
     pub(crate) buckets: Vec<TrafficBucket>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct BaseBucket {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    by_source: BTreeMap<String, [TrafficTotals; 6]>,
     start_ms: u64,
     totals: [TrafficTotals; 6],
 }
@@ -497,11 +545,21 @@ impl TrafficStore {
         if record.failure_phase == Some(FailurePhase::HybridIdle) && record.status != 1012 {
             return;
         }
+        let origin = metadata.as_ref().and_then(|m| m.origin.clone());
+        let managed = origin.is_some();
+        let group = origin
+            .as_ref()
+            .map(|o| format!("{}/{}", o.agent, o.upstream_id));
         let event = RequestEvent {
+            origin,
             image_compression: metadata.as_ref().and_then(|m| m.image_compression.clone()),
-            platform_request_id: metadata
-                .as_ref()
-                .and_then(|m| m.platform_request_id.clone()),
+            platform_request_id: if managed {
+                None
+            } else {
+                metadata
+                    .as_ref()
+                    .and_then(|m| m.platform_request_id.clone())
+            },
             id: 0,
             timestamp_ms: record.timestamp_ms,
             status: record.status,
@@ -513,7 +571,13 @@ impl TrafficStore {
             result: record.result,
             route: record.route,
             failure_phase: record.failure_phase,
-            failure_reason: record.failure_reason.map(str::to_owned),
+            failure_reason: record.failure_reason.map(|reason| {
+                if managed {
+                    format!("上游请求失败（{}）", record.status)
+                } else {
+                    reason.to_owned()
+                }
+            }),
             failure_stage: metadata.as_ref().and_then(|m| m.failure_stage).or_else(|| {
                 super::network_diagnostics::failure_stage_from_reason(record.failure_reason)
             }),
@@ -524,8 +588,14 @@ impl TrafficStore {
             reasoning_effort: metadata
                 .as_ref()
                 .and_then(|item| item.reasoning_effort.clone()),
-            thread_id: metadata.as_ref().and_then(|item| item.thread_id.clone()),
-            session_id: metadata.as_ref().and_then(|item| item.session_id.clone()),
+            thread_id: metadata
+                .as_ref()
+                .filter(|_| !managed)
+                .and_then(|item| item.thread_id.clone()),
+            session_id: metadata
+                .as_ref()
+                .filter(|_| !managed)
+                .and_then(|item| item.session_id.clone()),
             connection_id: metadata
                 .as_ref()
                 .and_then(|item| item.connection_id.clone()),
@@ -584,9 +654,11 @@ impl TrafficStore {
                 state.route_counts.record(route);
             }
             if let Some(totals) = state.buckets.get_mut(index).and_then(|bucket| {
-                bucket
-                    .totals
-                    .get_mut(class_index(record.transport, record.result))
+                let totals = match group {
+                    Some(key) => bucket.by_source.entry(key).or_default(),
+                    None => &mut bucket.totals,
+                };
+                totals.get_mut(class_index(record.transport, record.result))
             }) {
                 totals.add_record(record);
             }
@@ -668,7 +740,7 @@ impl TrafficState {
                 .buckets
                 .iter()
                 .filter(|bucket| bucket.start_ms >= start_ms)
-                .copied()
+                .cloned()
                 .collect(),
         }
     }

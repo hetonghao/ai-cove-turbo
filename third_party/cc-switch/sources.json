@@ -25,5 +25,323 @@
     "src-tauri/src/provider.rs": "0cdf9a9d5eab206e097897fa9f4aea143f70d16fc9de9a557e23c517ed9fbaa8",
     "src-tauri/src/services/provider/opencode_tests.rs": "eb5d6f634f8bfec4b2507d1fbf010ee078ebfa7e6df6ef250d495b5eed3065c7",
     "src-tauri/src/services/provider/pi.rs": "9fa6841d04492ff3b736aa10f86bad99de7760f05187e75e3fbab019279d583c"
+  },
+  "ports": {
+    "LICENSE": {
+      "kind": "许可",
+      "symbols": [
+        "MIT License"
+      ],
+      "local": "third_party/cc-switch/LICENSE",
+      "anchor": "Jason Young",
+      "changes": "按原字节保留，分发说明同时保留全文。"
+    },
+    "src-tauri/Cargo.toml": {
+      "kind": "对照",
+      "symbols": [
+        "json-five",
+        "json5",
+        "serde_json",
+        "toml_edit"
+      ],
+      "local": "src-tauri/Cargo.toml",
+      "anchor": "preserve_order",
+      "changes": "仅取保序和语法树依赖，沿用 Turbo 的 Tauri 与 TOML 版本。"
+    },
+    "src-tauri/src/config.rs": {
+      "kind": "适配",
+      "symbols": [
+        "stage_write",
+        "commit_staged"
+      ],
+      "local": "src-tauri/src/routing/transaction.rs",
+      "anchor": "fn stage_write",
+      "changes": "同目录私有暂存，逐个回读文件，额外核对写前摘要和路径。"
+    },
+    "src-tauri/src/deeplink/provider.rs": {
+      "kind": "适配",
+      "symbols": [
+        "ApiFormat",
+        "native_value"
+      ],
+      "local": "src-tauri/src/cc_switch/api_format.rs",
+      "anchor": "enum ApiFormat",
+      "changes": "保留四类映射，增加 New API 别名和 OpenCode V2。未知协议不设默认值。"
+    },
+    "src-tauri/src/deeplink/tests.rs": {
+      "kind": "原例",
+      "symbols": [
+        "api_format_maps_explicit_and_default_protocols_per_app"
+      ],
+      "local": "src-tauri/src/cc_switch/mod.rs",
+      "anchor": "api_format_maps_explicit_and_default_protocols_per_app",
+      "changes": "使用显式协议对照 Pi 和 OpenCode，移除深链构造。",
+      "testFile": "src-tauri/src/cc_switch/mod.rs",
+      "tests": {
+        "api_format_maps_explicit_and_default_protocols_per_app": "api_format_maps_explicit_and_default_protocols_per_app"
+      }
+    },
+    "src-tauri/src/jsonc_document.rs": {
+      "kind": "移植",
+      "symbols": [
+        "JsoncDocument",
+        "validated_source"
+      ],
+      "local": "src-tauri/src/cc_switch/jsonc_document.rs",
+      "anchor": "JsoncDocument",
+      "changes": "保留语法树及原测，简化错误处理，移除用不到的接口，下标改为安全访问。",
+      "testFile": "src-tauri/src/cc_switch/jsonc_document.rs",
+      "tests": {
+        "preserves_comments_and_unchanged_nodes_with_both_line_endings": "preserves_comments_and_unchanged_nodes_with_both_line_endings",
+        "block_comment_boundaries_do_not_swallow_other_fields": "block_comment_boundaries_do_not_swallow_other_fields",
+        "unicode_line_comments_preserve_bytes_before_and_after_editing": "unicode_line_comments_preserve_bytes_before_and_after_editing",
+        "unicode_line_separators_keep_the_following_field_outside_the_comment": "unicode_line_separators_keep_the_following_field_outside_the_comment",
+        "escaped_keys_are_decoded_and_new_keys_are_escaped": "escaped_keys_are_decoded_and_new_keys_are_escaped",
+        "edits_nested_arrays_and_adds_and_removes_object_members": "edits_nested_arrays_and_adds_and_removes_object_members",
+        "removing_members_leaves_no_blank_lines": "removing_members_leaves_no_blank_lines",
+        "appending_keeps_trailing_commas_and_does_not_copy_comments_as_indentation": "appending_keeps_trailing_commas_and_does_not_copy_comments_as_indentation",
+        "rejects_invalid_roots_and_corrupted_output": "rejects_invalid_roots_and_corrupted_output"
+      }
+    },
+    "src-tauri/src/live/engine.rs": {
+      "kind": "适配",
+      "symbols": [
+        "plan_from",
+        "digest"
+      ],
+      "local": "src-tauri/src/routing/transaction.rs",
+      "anchor": "struct Plan",
+      "changes": "接入 Turbo 文档补丁和摘要，在发布前核对外部修改。",
+      "testFile": "src-tauri/src/routing/ported_tests.rs",
+      "tests": {
+        "plan_writes_nothing_and_refuses_broken_files": "plan_writes_nothing_and_refuses_broken_files"
+      }
+    },
+    "src-tauri/src/live/floor.rs": {
+      "kind": "原测辅助",
+      "symbols": [
+        "CLAUDE_PROTOCOL_SELECTORS",
+        "CODEX_FLOOR_TOP",
+        "gemini_floor_env"
+      ],
+      "local": "src-tauri/src/cc_switch/floor.rs",
+      "anchor": "CLAUDE_PROTOCOL_SELECTORS",
+      "changes": "上游广泛清理规则仅供原补丁器测试，生产写入用精确字段。"
+    },
+    "src-tauri/src/live/patch/dotenv.rs": {
+      "kind": "移植",
+      "symbols": [
+        "DotenvPatch",
+        "entries"
+      ],
+      "local": "src-tauri/src/cc_switch/patch/dotenv.rs",
+      "anchor": "DotenvPatch",
+      "changes": "保留原算法和回归，使用 Turbo 错误类型及可见性。仅向明确授权的字段应用补丁。",
+      "testFile": "src-tauri/src/cc_switch/patch/dotenv.rs",
+      "tests": {
+        "key_fields_change_and_other_lines_stay_in_order": "key_fields_change_and_other_lines_stay_in_order",
+        "missing_keys_are_appended_and_crlf_is_kept": "missing_keys_are_appended_and_crlf_is_kept",
+        "remove_drops_every_line_of_the_key_and_entries_take_the_last_value": "remove_drops_every_line_of_the_key_and_entries_take_the_last_value",
+        "remove_if_compares_unquoted_values": "remove_if_compares_unquoted_values"
+      }
+    },
+    "src-tauri/src/live/patch/json.rs": {
+      "kind": "移植",
+      "symbols": [
+        "JsonPatch",
+        "serialize"
+      ],
+      "local": "src-tauri/src/cc_switch/patch/json.rs",
+      "anchor": "JsonPatch",
+      "changes": "保留原算法和回归，使用 Turbo 错误类型及可见性。仅向明确授权的字段应用补丁。",
+      "testFile": "src-tauri/src/cc_switch/patch/json.rs",
+      "tests": {
+        "tombstones_blank_cleared_keys_in_place_and_skip_targets_and_blanks": "tombstones_blank_cleared_keys_in_place_and_skip_targets_and_blanks",
+        "key_fields_are_replaced_in_place_and_the_rest_keeps_its_order": "key_fields_are_replaced_in_place_and_the_rest_keeps_its_order",
+        "removing_a_key_does_not_move_the_last_key_into_its_place": "removing_a_key_does_not_move_the_last_key_into_its_place",
+        "new_keys_go_to_the_end_of_their_parent_and_missing_parents_are_created": "new_keys_go_to_the_end_of_their_parent_and_missing_parents_are_created",
+        "remove_drops_named_paths_but_keeps_their_siblings": "remove_drops_named_paths_but_keeps_their_siblings",
+        "seed_writes_only_when_missing": "seed_writes_only_when_missing",
+        "remove_if_only_removes_matching_values_and_yields_to_targets": "remove_if_only_removes_matching_values_and_yields_to_targets",
+        "second_write_is_byte_stable": "second_write_is_byte_stable",
+        "keeps_indent_trailing_newline_and_line_endings": "keeps_indent_trailing_newline_and_line_endings",
+        "absent_or_blank_files_start_from_an_empty_object": "absent_or_blank_files_start_from_an_empty_object",
+        "broken_files_are_refused_with_a_location": "broken_files_are_refused_with_a_location",
+        "a_non_object_parent_is_refused_instead_of_overwritten": "a_non_object_parent_is_refused_instead_of_overwritten"
+      }
+    },
+    "src-tauri/src/live/patch/mod.rs": {
+      "kind": "移植",
+      "symbols": [
+        "KeyPath",
+        "LivePatch",
+        "LiveWriteError",
+        "decode_utf8"
+      ],
+      "local": "src-tauri/src/cc_switch/patch/mod.rs",
+      "anchor": "KeyPath",
+      "changes": "保留原算法和回归，使用 Turbo 错误类型及可见性。仅向明确授权的字段应用补丁。",
+      "testFile": "src-tauri/src/cc_switch/patch/mod.rs",
+      "tests": {
+        "line_column_counts_from_one": "line_column_counts_from_one"
+      }
+    },
+    "src-tauri/src/live/patch/toml.rs": {
+      "kind": "移植",
+      "symbols": [
+        "TomlPatch",
+        "apply_to"
+      ],
+      "local": "src-tauri/src/cc_switch/patch/toml.rs",
+      "anchor": "TomlPatch",
+      "changes": "保留原算法和回归，使用 Turbo 错误类型及可见性。仅向明确授权的字段应用补丁。",
+      "testFile": "src-tauri/src/cc_switch/patch/toml.rs",
+      "tests": {
+        "key_fields_are_replaced_and_everything_else_is_untouched": "key_fields_are_replaced_and_everything_else_is_untouched",
+        "a_new_table_goes_to_the_end": "a_new_table_goes_to_the_end",
+        "remove_if_ignores_layout_and_yields_to_targets": "remove_if_ignores_layout_and_yields_to_targets",
+        "inline_tables_are_navigated_too": "inline_tables_are_navigated_too",
+        "broken_files_and_wrong_shapes_are_refused": "broken_files_and_wrong_shapes_are_refused"
+      }
+    },
+    "src-tauri/src/live/project/claude.rs": {
+      "kind": "适配",
+      "symbols": [
+        "ClaudeProjection",
+        "remove_if"
+      ],
+      "local": "src-tauri/src/routing/adapters/claude.rs",
+      "anchor": "ANTHROPIC_BASE_URL",
+      "changes": "只投影用户授权的 env 键，字段摘要判定移至通用恢复流程。",
+      "testFile": "src-tauri/src/routing/document.rs",
+      "tests": {
+        "exclusive_fields_leave_only_when_unchanged": "exclusive_fields_leave_only_when_unchanged"
+      }
+    },
+    "src-tauri/src/live/project/codex.rs": {
+      "kind": "适配",
+      "symbols": [
+        "declared_auth",
+        "check_effective_route",
+        "CodexConfigPatch"
+      ],
+      "local": "src-tauri/src/routing/adapters/codex.rs",
+      "anchor": "check_effective_route",
+      "changes": "复用档位覆盖检查，另建供应商以保留旧表和认证。模型目录由 Turbo 管理。",
+      "testFile": "src-tauri/src/routing/ported_tests.rs",
+      "tests": {
+        "a_table_with_its_own_credentials_gets_no_key": "a_table_with_its_own_credentials_gets_no_key",
+        "route_patch_preserves_codex_owned_and_user_mcp_servers": "route_patch_preserves_codex_owned_and_user_mcp_servers"
+      }
+    },
+    "src-tauri/src/live/project/gemini.rs": {
+      "kind": "适配",
+      "symbols": [
+        "GeminiProjection",
+        "proxy_contract",
+        "env_patch",
+        "settings_patch"
+      ],
+      "local": "src-tauri/src/routing/adapters/gemini.rs",
+      "anchor": "GOOGLE_GEMINI_BASE_URL",
+      "changes": "授权时仅切到 API Key，其他认证数据保留。原测试覆盖反向切换，在本地补验撤销。",
+      "testFile": "src-tauri/src/routing/ported_tests.rs",
+      "tests": {
+        "settings_switch_touches_only_the_two_key_paths": "settings_switch_touches_only_the_two_key_paths"
+      }
+    },
+    "src-tauri/src/mode/operation.rs": {
+      "kind": "适配",
+      "symbols": [
+        "recover",
+        "run"
+      ],
+      "local": "src-tauri/src/routing/transaction.rs",
+      "anchor": "fn recover",
+      "changes": "复用发布标记与写前写后摘要判定。缺失暂存或外部改动阻止激活。",
+      "testFile": "src-tauri/src/routing/transaction.rs",
+      "tests": {
+        "a_crash_before_publishing_is_discarded": "a_crash_before_publishing_is_discarded",
+        "a_crash_halfway_through_publishing_rolls_forward": "a_crash_halfway_through_publishing_rolls_forward"
+      }
+    },
+    "src-tauri/src/mode/state.rs": {
+      "kind": "适配",
+      "symbols": [
+        "PendingFile"
+      ],
+      "local": "src-tauri/src/routing/transaction.rs",
+      "anchor": "struct PendingFile",
+      "changes": "只保留路径、摘要及暂存信息。每个应用独立提交和恢复。"
+    },
+    "src-tauri/src/opencode_config.rs": {
+      "kind": "移植",
+      "symbols": [
+        "native_provider_problem",
+        "validate_native_provider",
+        "native_model_problem"
+      ],
+      "local": "src-tauri/src/cc_switch/opencode.rs",
+      "anchor": "fn validate_native_provider",
+      "changes": "移植 V2 字段校验及原测。适配器另行选择方言，拒绝不确定的配置归属。",
+      "testFile": "src-tauri/src/cc_switch/opencode.rs",
+      "tests": {
+        "native_provider_problem_names_the_invalid_field": "native_provider_problem_names_the_invalid_field"
+      }
+    },
+    "src-tauri/src/pi_config/mod.rs": {
+      "kind": "移植",
+      "symbols": [
+        "validate_provider_node"
+      ],
+      "local": "src-tauri/src/cc_switch/pi.rs",
+      "anchor": "fn validate_provider_node",
+      "changes": "移植节点校验并替换错误类型。清单版本与外部变更检查统一进入事务。",
+      "testFile": "src-tauri/src/cc_switch/pi.rs",
+      "tests": {
+        "provider_node_accepts_unknown_native_fields": "provider_node_accepts_unknown_native_fields",
+        "provider_node_ownership_depends_on_models_json_membership": "provider_node_ownership_depends_on_models_json_membership"
+      }
+    },
+    "src-tauri/src/provider.rs": {
+      "kind": "对照",
+      "symbols": [
+        "OpenCodeConfigFormat"
+      ],
+      "local": "src-tauri/src/routing/adapters/mod.rs",
+      "anchor": "enum Dialect",
+      "changes": "V1 和 V2 之外增加自动检测选项。"
+    },
+    "src-tauri/src/services/provider/opencode_tests.rs": {
+      "kind": "原例",
+      "symbols": [
+        "opencode_jsonc_provider_and_mcp_workflows_preserve_comments"
+      ],
+      "local": "src-tauri/src/routing/ported_tests.rs",
+      "anchor": "opencode_jsonc_provider_and_mcp_workflows_preserve_comments",
+      "changes": "复用注释与 MCP 样本。两份配置同时存在时单独报冲突，禁止误写。",
+      "testFile": "src-tauri/src/routing/ported_tests.rs",
+      "tests": {
+        "opencode_jsonc_provider_and_mcp_workflows_preserve_comments": "opencode_jsonc_provider_and_mcp_workflows_preserve_comments"
+      }
+    },
+    "src-tauri/src/services/provider/pi.rs": {
+      "kind": "原例",
+      "symbols": [
+        "provider_membership_never_changes_pi_auth_or_defaults"
+      ],
+      "local": "src-tauri/src/routing/ported_tests.rs",
+      "anchor": "provider_membership_never_changes_pi_auth_or_defaults",
+      "changes": "保留合成登录与默认值样本，通过 Turbo 预览、应用和解除接入核对。",
+      "testFile": "src-tauri/src/routing/ported_tests.rs",
+      "tests": {
+        "provider_membership_never_changes_pi_auth_or_defaults": "provider_membership_never_changes_pi_auth_or_defaults"
+      }
+    }
+  },
+  "additionalTests": {
+    "src-tauri/src/pi_config/mod.rs": "stale_models_revision_does_not_overwrite_an_external_edit",
+    "src-tauri/src/mode/operation.rs": "a_broken_file_stops_the_whole_operation_up_front",
+    "src-tauri/src/opencode_config.rs": "native_provider_write_and_remove_preserve_other_declarations"
   }
 }

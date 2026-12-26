@@ -3,7 +3,9 @@ pub(crate) mod api_format;
 #[cfg(test)]
 mod floor;
 pub(crate) mod jsonc_document;
+pub(crate) mod opencode;
 pub(crate) mod patch;
+pub(crate) mod pi;
 
 #[cfg(test)]
 mod tests {

@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use super::{
     BaseBucket, TrafficBucket, TrafficResult, TrafficSeries, TrafficTotals, TrafficTransport,
@@ -35,7 +35,7 @@ fn build_window(
     let range_start_ms = current_period_start_ms.saturating_sub(
         bucket_ms.saturating_mul(u64::try_from(bucket_count.saturating_sub(1)).unwrap_or_default()),
     );
-    let mut totals = vec![[TrafficTotals::default(); 6]; bucket_count];
+    let mut totals = vec![BTreeMap::<&str, [TrafficTotals; 6]>::new(); bucket_count];
     for base in base_buckets {
         if base.start_ms < range_start_ms || base.start_ms >= current_period_start_ms + bucket_ms {
             continue;
@@ -46,8 +46,17 @@ fn build_window(
         let Some(bucket_totals) = totals.get_mut(index) else {
             continue;
         };
-        for (target, source) in bucket_totals.iter_mut().zip(base.totals) {
-            target.add_totals(source);
+        for (group, classes) in std::iter::once(("", &base.totals))
+            .chain(base.by_source.iter().map(|(key, val)| (key.as_str(), val)))
+        {
+            for (target, source) in bucket_totals
+                .entry(group)
+                .or_default()
+                .iter_mut()
+                .zip(classes)
+            {
+                target.add_totals(*source);
+            }
         }
     }
     let buckets = totals
@@ -61,17 +70,24 @@ fn build_window(
                 end_ms: start_ms + bucket_ms,
                 series: totals
                     .into_iter()
-                    .enumerate()
-                    .filter(|(_, totals)| totals.requests > 0)
-                    .map(|(index, totals)| {
-                        let (transport, result) = class_values(index);
-                        TrafficSeries {
-                            transport,
-                            result,
-                            requests: totals.requests,
-                            raw_bytes: totals.raw_bytes,
-                            sent_bytes: totals.sent_bytes,
-                        }
+                    .flat_map(|(group, classes)| {
+                        let identity = group.split_once('/');
+                        classes
+                            .into_iter()
+                            .enumerate()
+                            .filter(|(_, value)| value.requests > 0)
+                            .map(move |(index, value)| {
+                                let (transport, result) = class_values(index);
+                                TrafficSeries {
+                                    agent: identity.map(|(app, _)| app.to_owned()),
+                                    upstream_id: identity.map(|(_, id)| id.to_owned()),
+                                    transport,
+                                    result,
+                                    requests: value.requests,
+                                    raw_bytes: value.raw_bytes,
+                                    sent_bytes: value.sent_bytes,
+                                }
+                            })
                     })
                     .collect(),
             }

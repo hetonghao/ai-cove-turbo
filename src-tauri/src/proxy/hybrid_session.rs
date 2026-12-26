@@ -64,7 +64,10 @@ impl Session {
         let probe = state.capability_probe.for_headers(&client_headers);
         state.capability_cache = std::sync::Arc::clone(&probe.cache);
         state.capability_probe = probe;
-        let pool_scope = HybridScope::new(&target, &client_headers);
+        let mut pool_scope = HybridScope::new(&target, &client_headers);
+        if let Some(binding) = &state.binding {
+            pool_scope.partition(&binding.version);
+        }
         let handle = state
             .hybrid_pool
             .open_session(&pool_scope, target.clone(), client_headers.clone())

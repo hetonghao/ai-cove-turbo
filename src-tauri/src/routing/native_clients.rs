@@ -1,0 +1,147 @@
+//! Explicit local smoke test. Real clients only see a temporary home and a loopback fixture.
+use super::*;
+use crate::routing::ApiFormat;
+use std::path::Path;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires isolated client binaries and OS-level network isolation"]
+async fn native_client_matrix() -> Result<()> {
+    let dir = tempfile::Builder::new()
+        .prefix("turbo-clients-")
+        .tempdir()
+        .map_err(|e| e.to_string())?;
+    let home = dir.path();
+    let mut app = prepared(home)?;
+    let addr: std::net::SocketAddr = std::env::var("TURBO_FIXTURE_UPSTREAM")
+        .map_err(|_| "run via agent-client-qa.mjs")?
+        .parse()
+        .map_err(|_| "invalid fixture")?;
+    app.point_to_fixture(addr, false)?;
+    let metrics = Arc::new(Metrics::default());
+    let proxy = proxy::start_proxy_with_routes(
+        ProxyOptions {
+            upstream: format!("http://{addr}/v1")
+                .parse()
+                .map_err(|_| "fixture URL")?,
+            compression_enabled: Arc::new(AtomicBool::new(false)),
+            websocket_enabled: Arc::new(AtomicBool::new(false)),
+            ai_cove_private_websocket_zstd: false,
+            metrics: metrics.clone(),
+            listen_port: 0,
+        },
+        ModelPolicyStore::automatic(home.join("policy.json")),
+        None,
+        app.registry.clone(),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    app.listen(proxy.endpoint());
+    let models = [
+        ("writer", "openai-response"),
+        ("reviewer", "openai"),
+        ("claude-sonnet-4-5", "anthropic"),
+        ("gemini-2.5-flash", "gemini"),
+    ]
+    .into_iter()
+    .map(|(name, api)| {
+        Candidate::from_entry(
+            PRESET,
+            name,
+            &json!({"supported_endpoint_types":[api],"context_window":128000}),
+            "manual",
+        )
+    })
+    .collect::<Vec<_>>();
+    app.save_candidates(1, models.clone())?;
+    for agent in Agent::ALL {
+        let mut request = choose(&app, agent)?;
+        request.model_ids = models
+            .iter()
+            .filter(|m| match agent {
+                Agent::Codex => m.api_format == Some(ApiFormat::OpenAiResponses),
+                Agent::Claude => m.api_format == Some(ApiFormat::Anthropic),
+                Agent::Gemini => m.api_format == Some(ApiFormat::GeminiNative),
+                Agent::Opencode | Agent::Pi => true,
+            })
+            .map(|m| m.candidate_id.clone())
+            .collect();
+        request.default_id = request.model_ids.first().cloned();
+        if agent == Agent::Opencode {
+            if std::env::var("TURBO_QA_DIALECT").as_deref() == Ok("v2") {
+                request.dialect = super::super::adapters::Dialect::V2;
+            }
+            for (role, candidate) in ["plan", "build"].into_iter().zip(&models) {
+                request
+                    .roles
+                    .insert(role.to_owned(), candidate.candidate_id.clone());
+            }
+        }
+        let preview = app.preview(&request)?;
+        app.apply(&preview.ticket)?;
+    }
+    let result = tokio::process::Command::new(
+        std::env::var_os("TURBO_QA_NODE").ok_or("missing test runtime")?,
+    )
+    .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/agent-client-qa.mjs"))
+    .arg("invoke-clients")
+    .arg(home)
+    .status()
+    .await
+    .map_err(|e| e.to_string())?;
+    let rows = serde_json::to_value(metrics.traffic_snapshot().recent_requests)
+        .map_err(|e| e.to_string())?;
+    let events=rows.as_array().ok_or("expected events")?.iter().map(|r|json!({"agent":r["origin"]["agent"],"apiFormat":r["origin"]["apiFormat"],"model":r["model"],"path":r["path"],"result":r["result"],"status":r["status"]})).collect::<Vec<_>>();
+    eprintln!("local mock observations {}", json!(events));
+    if let Some(e) = std::env::var_os("E") {
+        super::super::save_json(&Path::new(&e).join("22-native/requests.json"), &events)?;
+    }
+    app.shutdown()?;
+    proxy.stop().await;
+    assert!(result.success(), "client checks incomplete");
+    for (agent, expected) in [
+        (Agent::Codex, &models[0..1]),
+        (Agent::Pi, &models[..]),
+        (Agent::Opencode, &models[..]),
+        (Agent::Claude, &models[2..3]),
+        (Agent::Gemini, &models[3..4]),
+    ] {
+        for model in expected {
+            let api = model.api_format.ok_or("missing API")?;
+            let path = api
+                .endpoint(&model.raw_model_id)
+                .replace(":generateContent", ":streamGenerateContent");
+            assert!(
+                events.iter().any(|e| e["agent"] == agent.id()
+                    && e["apiFormat"] == json!(api)
+                    && e["model"] == model.raw_model_id
+                    && e["path"] == path
+                    && e["status"] == 200
+                    && e["result"] == "success"),
+                "{} {} not observed",
+                agent.name(),
+                path
+            );
+        }
+        for (path, kind) in agent.files(home)? {
+            if path.exists() {
+                let restored = super::super::document::Document::load(&path, kind)?;
+                let contents = restored.value.to_string();
+                let keys = restored
+                    .value
+                    .as_object()
+                    .ok_or("invalid client data")?
+                    .keys()
+                    .collect::<Vec<_>>();
+                eprintln!("{} retained client settings {keys:?}", agent.id());
+                assert!(
+                    !contents.contains("turbo_local_")
+                        && !contents.contains("127.0.0.1")
+                        && !contents.contains("turbo-"),
+                    "{} kept managed values",
+                    agent.id()
+                );
+            }
+        }
+    }
+    Ok(())
+}

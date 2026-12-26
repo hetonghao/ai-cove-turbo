@@ -27,6 +27,7 @@ impl JsoncDocument {
         Self::parse_root(source, false)
     }
 
+    #[cfg(test)]
     pub(crate) fn parse_array(source: &str) -> Result<Self, AppError> {
         Self::parse_root(source, true)
     }
@@ -57,31 +58,8 @@ impl JsoncDocument {
         })
     }
 
-    pub(crate) fn value(&self) -> &Value {
+    pub(crate) const fn value(&self) -> &Value {
         &self.semantic
-    }
-
-    /// Remove selected root-array entries without reserializing the retained
-    /// entries. Their comments and formatting stay attached to the same values.
-    pub(crate) fn retain_array(&mut self, keep: impl Fn(&Value) -> bool) -> Result<(), AppError> {
-        let (RtJSONValue::JSONArray { values, context }, Value::Array(current)) =
-            (&mut self.text.value, &mut self.semantic)
-        else {
-            return Err(AppError::Config(
-                "JSONC config root must be a JSON array".into(),
-            ));
-        };
-        for index in (0..current.len()).rev() {
-            if !keep(&current[index]) {
-                remove_array_value_at(values, context, index);
-                current.remove(index);
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn original_source(&self) -> &str {
-        &self.original_source
     }
 
     pub(crate) fn root_key_count(&self, name: &str) -> Result<usize, AppError> {
@@ -249,7 +227,7 @@ fn ensure_array_value_context(value: &mut RtJSONArrayValue) -> &mut RtArrayValue
 
 fn object_layout(
     pairs: &[RtJSONKeyValuePair],
-    context: &Option<RtJSONObjectContext>,
+    context: Option<&RtJSONObjectContext>,
     parent_indent: &str,
 ) -> (bool, String) {
     let mut is_multiline = false;
@@ -290,7 +268,7 @@ fn object_layout(
 
 fn array_layout(
     values: &[RtJSONArrayValue],
-    context: &Option<RtJSONArrayContext>,
+    context: Option<&RtJSONArrayContext>,
     parent_indent: &str,
 ) -> (bool, String) {
     let mut is_multiline = false;
@@ -343,7 +321,10 @@ fn remove_object_pair_at(
             let leading = &mut ensure_object_context(context).wsc.0;
             *leading = merge_gap(leading, &after_comma, Gap::Before);
         } else {
-            let previous = ensure_kvp_context(&mut pairs[index - 1]);
+            let Some(previous) = pairs.get_mut(index - 1) else {
+                return;
+            };
+            let previous = ensure_kvp_context(previous);
             let separator = previous.wsc.3.take().unwrap_or_default();
             previous.wsc.3 = Some(merge_gap(&separator, &after_comma, Gap::Before));
         }
@@ -354,7 +335,10 @@ fn remove_object_pair_at(
             object_context.wsc.0.push_str(&after_comma);
         }
     } else {
-        let previous = ensure_kvp_context(&mut pairs[index - 1]);
+        let Some(previous) = pairs.get_mut(index - 1) else {
+            return;
+        };
+        let previous = ensure_kvp_context(previous);
         let separator = previous.wsc.3.take().unwrap_or_default();
         if let Some(after_comma) = removed_context.wsc.3 {
             previous.wsc.3 = Some(merge_gap(&separator, &after_comma, Gap::After));
@@ -403,7 +387,10 @@ fn remove_array_value_at(
             let leading = &mut ensure_array_context(context).wsc.0;
             *leading = merge_gap(leading, &after_comma, Gap::Before);
         } else {
-            let previous = ensure_array_value_context(&mut values[index - 1]);
+            let Some(previous) = values.get_mut(index - 1) else {
+                return;
+            };
+            let previous = ensure_array_value_context(previous);
             let separator = previous.wsc.1.take().unwrap_or_default();
             previous.wsc.1 = Some(merge_gap(&separator, &after_comma, Gap::Before));
         }
@@ -414,7 +401,10 @@ fn remove_array_value_at(
             array_context.wsc.0.push_str(&after_comma);
         }
     } else {
-        let previous = ensure_array_value_context(&mut values[index - 1]);
+        let Some(previous) = values.get_mut(index - 1) else {
+            return;
+        };
+        let previous = ensure_array_value_context(previous);
         let separator = previous.wsc.1.take().unwrap_or_default();
         if let Some(after_comma) = removed_context.wsc.1 {
             previous.wsc.1 = Some(merge_gap(&separator, &after_comma, Gap::After));
@@ -433,7 +423,7 @@ fn append_object_pair(
     parent_indent: &str,
     line_ending: &str,
 ) -> Result<(), AppError> {
-    let (is_multiline, child_indent) = object_layout(pairs, context, parent_indent);
+    let (is_multiline, child_indent) = object_layout(pairs, context.as_ref(), parent_indent);
     let separator = if is_multiline {
         format!("{line_ending}{child_indent}")
     } else {
@@ -479,7 +469,7 @@ fn append_array_value(
     parent_indent: &str,
     line_ending: &str,
 ) -> Result<(), AppError> {
-    let (is_multiline, child_indent) = array_layout(values, context, parent_indent);
+    let (is_multiline, child_indent) = array_layout(values, context.as_ref(), parent_indent);
     let separator = if is_multiline {
         format!("{line_ending}{child_indent}")
     } else {
@@ -537,12 +527,12 @@ fn merge_rt_value(
             Value::Object(current),
             Value::Object(desired),
         ) => {
-            let (_, child_indent) = object_layout(key_value_pairs, context, parent_indent);
+            let (_, child_indent) = object_layout(key_value_pairs, context.as_ref(), parent_indent);
             let mut changed = false;
             let mut seen = std::collections::HashSet::new();
             let mut index = 0;
-            while index < key_value_pairs.len() {
-                let key = json5_key_name(&key_value_pairs[index].key)?;
+            while let Some(pair) = key_value_pairs.get_mut(index) {
+                let key = json5_key_name(&pair.key)?;
                 let Some(desired_value) = desired.get(&key) else {
                     remove_object_pair_at(key_value_pairs, context, index);
                     changed = true;
@@ -560,7 +550,7 @@ fn merge_rt_value(
 
                 let current_value = current.get(&key).unwrap_or(&Value::Null);
                 changed |= merge_rt_value(
-                    &mut key_value_pairs[index].value,
+                    &mut pair.value,
                     current_value,
                     desired_value,
                     &child_indent,
@@ -590,26 +580,18 @@ fn merge_rt_value(
             Value::Array(current),
             Value::Array(desired),
         ) => {
-            let (_, child_indent) = array_layout(values, context, parent_indent);
-            let common_len = values.len().min(current.len()).min(desired.len());
+            let (_, child_indent) = array_layout(values, context.as_ref(), parent_indent);
             let mut changed = false;
-            for index in 0..common_len {
-                changed |= merge_rt_value(
-                    &mut values[index].value,
-                    &current[index],
-                    &desired[index],
-                    &child_indent,
-                    line_ending,
-                )?;
+            for ((item, old), new) in values.iter_mut().zip(current).zip(desired) {
+                changed |= merge_rt_value(&mut item.value, old, new, &child_indent, line_ending)?;
             }
             while values.len() > desired.len() {
                 let index = values.len() - 1;
                 remove_array_value_at(values, context, index);
                 changed = true;
             }
-            while values.len() < desired.len() {
-                let index = values.len();
-                append_array_value(values, context, &desired[index], parent_indent, line_ending)?;
+            for item in desired.iter().skip(values.len()) {
+                append_array_value(values, context, item, parent_indent, line_ending)?;
                 changed = true;
             }
             Ok(changed)

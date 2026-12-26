@@ -73,14 +73,18 @@ impl JsonPatch {
             if targets.contains(key_path) {
                 continue;
             }
-            let (parent, key) = split(key_path);
+            let (parent, key) = key_path
+                .split_last()
+                .ok_or_else(|| shape_error(path, &[]))?;
             if let Some(map) = object_at_mut(path, doc, parent)? {
                 map.shift_remove(key);
             }
         }
 
         for (key_path, value) in &self.set {
-            let (parent, key) = split(key_path);
+            let (parent, key) = key_path
+                .split_last()
+                .ok_or_else(|| shape_error(path, &[]))?;
             let map = ensure_object_mut(path, doc, parent)?;
             match map.get_mut(key) {
                 Some(slot) => *slot = value.clone(),
@@ -91,7 +95,9 @@ impl JsonPatch {
         }
 
         for (key_path, value) in &self.seed {
-            let (parent, key) = split(key_path);
+            let (parent, key) = key_path
+                .split_last()
+                .ok_or_else(|| shape_error(path, &[]))?;
             let map = ensure_object_mut(path, doc, parent)?;
             if !map.contains_key(key) {
                 map.insert(key.clone(), value.clone());
@@ -102,7 +108,9 @@ impl JsonPatch {
             if targets.contains(key_path) {
                 continue;
             }
-            let (parent, key) = split(key_path);
+            let (parent, key) = key_path
+                .split_last()
+                .ok_or_else(|| shape_error(path, &[]))?;
             let Some(map) = object_at_mut(path, doc, parent)? else {
                 continue;
             };
@@ -115,7 +123,9 @@ impl JsonPatch {
             if targets.contains(key_path) {
                 continue;
             }
-            let (parent, key) = split(key_path);
+            let (parent, key) = key_path
+                .split_last()
+                .ok_or_else(|| shape_error(path, &[]))?;
             let Some(map) = object_at_mut(path, doc, parent)? else {
                 continue;
             };
@@ -155,13 +165,6 @@ fn has_value(value: &Value) -> bool {
     }
 }
 
-/// 文档里 `path` 处的值。
-pub(crate) fn value_at<'a>(doc: &'a Value, path: &KeyPath) -> Option<&'a Value> {
-    path.0
-        .iter()
-        .try_fold(doc, |current, segment| current.get(segment))
-}
-
 impl LivePatch for JsonPatch {
     fn apply(&self, path: &Path, pre: Option<&[u8]>) -> Result<Vec<u8>, LiveWriteError> {
         let (mut doc, style) = parse(path, pre)?;
@@ -197,10 +200,9 @@ pub(crate) fn parse(path: &Path, pre: Option<&[u8]>) -> Result<(Value, JsonStyle
         return Ok((Value::Object(Map::new()), JsonStyle::default()));
     };
     let text = decode_utf8(path, bytes)?;
-    let (bom, text) = match text.strip_prefix('\u{feff}') {
-        Some(rest) => (true, rest),
-        None => (false, text),
-    };
+    let (bom, text) = text
+        .strip_prefix('\u{feff}')
+        .map_or((false, text), |rest| (true, rest));
     if text.trim().is_empty() {
         return Ok((
             Value::Object(Map::new()),
@@ -282,12 +284,6 @@ fn detect_indent(text: &str) -> Option<Vec<u8>> {
     })
 }
 
-fn split(key_path: &KeyPath) -> (&[String], &String) {
-    key_path
-        .split_last()
-        .expect("patch paths must name a key, not the document root")
-}
-
 fn shape_error(path: &Path, segments: &[String]) -> LiveWriteError {
     LiveWriteError::Shape {
         path: path.to_path_buf(),
@@ -306,7 +302,7 @@ fn object_at_mut<'a>(
     for (depth, segment) in segments.iter().enumerate() {
         let map = current
             .as_object_mut()
-            .ok_or_else(|| shape_error(path, &segments[..depth]))?;
+            .ok_or_else(|| shape_error(path, segments.get(..depth).unwrap_or(segments)))?;
         match map.get_mut(segment) {
             Some(next) => current = next,
             None => return Ok(None),
@@ -328,7 +324,7 @@ fn ensure_object_mut<'a>(
     for (depth, segment) in segments.iter().enumerate() {
         let map = current
             .as_object_mut()
-            .ok_or_else(|| shape_error(path, &segments[..depth]))?;
+            .ok_or_else(|| shape_error(path, segments.get(..depth).unwrap_or(segments)))?;
         current = map
             .entry(segment.clone())
             .or_insert_with(|| Value::Object(Map::new()));

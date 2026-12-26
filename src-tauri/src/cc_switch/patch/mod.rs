@@ -22,7 +22,7 @@ impl KeyPath {
         Self(segments.iter().map(|s| (*s).to_string()).collect())
     }
 
-    pub(crate) fn root() -> Self {
+    pub(crate) const fn root() -> Self {
         Self(Vec::new())
     }
 
@@ -77,11 +77,12 @@ pub(crate) enum LiveWriteError {
 /// 字节偏移 → (行, 列)，都从 1 开始。
 pub(crate) fn line_column(text: &str, offset: usize) -> (usize, usize) {
     let offset = offset.min(text.len());
-    let before = &text[..offset];
+    let before = text.get(..offset).unwrap_or_default();
     let line = before.matches('\n').count() + 1;
-    let column = before.rfind('\n').map_or(before.chars().count(), |nl| {
-        before[nl + 1..].chars().count()
-    }) + 1;
+    let column = before.rfind('\n').map_or_else(
+        || before.chars().count(),
+        |nl| before.get(nl + 1..).unwrap_or_default().chars().count(),
+    ) + 1;
     (line, column)
 }
 
@@ -89,7 +90,8 @@ pub(crate) fn decode_utf8<'a>(path: &Path, bytes: &'a [u8]) -> Result<&'a str, L
     std::str::from_utf8(bytes).map_err(|err| {
         let (line, column) = line_column(
             // valid_up_to 之前的部分一定是合法 UTF-8。
-            std::str::from_utf8(&bytes[..err.valid_up_to()]).unwrap_or_default(),
+            std::str::from_utf8(bytes.get(..err.valid_up_to()).unwrap_or_default())
+                .unwrap_or_default(),
             err.valid_up_to(),
         );
         LiveWriteError::Parse {

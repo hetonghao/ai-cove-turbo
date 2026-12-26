@@ -48,6 +48,14 @@ pub(super) struct Ownership {
     parents: BTreeSet<Vec<String>>,
 }
 impl Ownership {
+    pub(super) fn matches_disk(&self) -> bool {
+        self.fields.is_empty()
+            || Document::load(&self.path, self.kind).is_ok_and(|doc| {
+                self.fields
+                    .iter()
+                    .all(|f| doc.fingerprint(&f.path) == f.written)
+            })
+    }
     pub(crate) fn cleanup(&self, vault: &Vault) {
         for field in &self.fields {
             if let Original::Protected(id) = &field.before {
@@ -83,6 +91,8 @@ fn protected(key: &[String]) -> bool {
                 | "experimental_bearer_token"
                 | "ANTHROPIC_AUTH_TOKEN"
                 | "ANTHROPIC_API_KEY"
+                | "ANTHROPIC_BASE_URL"
+                | "GOOGLE_GEMINI_BASE_URL"
                 | "GEMINI_API_KEY"
         )
     })
@@ -108,18 +118,21 @@ fn at<'a>(doc: &'a Value, path: &[String]) -> Option<&'a Value> {
     path.iter().try_fold(doc, |node, k| node.get(k))
 }
 fn apply(doc: &mut Value, path: &Path, keys: &[String], value: Option<Value>) -> Result<()> {
-    let mut patch = JsonPatch::default();
+    let mut edits = JsonPatch::default();
     let key = KeyPath(keys.to_vec());
     if let Some(value) = value {
-        patch.set.push((key, value));
+        edits.set.push((key, value));
     } else {
-        patch.remove.push(key);
+        edits.remove.push(key);
     }
-    patch
+    edits
         .apply_to(path, doc)
         .map_err(|_| "配置层级不匹配，已保留原文件".to_owned())
 }
 impl Document {
+    pub(super) fn owns(&self, key: &[String]) -> bool {
+        self.managed.contains(key)
+    }
     pub(crate) fn load(path: &Path, kind: Kind) -> Result<Self> {
         let bytes = read_current(path)?;
         Self::parse(path, kind, bytes)
@@ -185,6 +198,29 @@ impl Document {
         if owner.path != self.path || owner.kind != self.kind {
             return Err("受管配置位置已变更".into());
         }
+        // Never restore a former API key under a newly edited host (or vice versa).
+        for (base, auth) in [
+            ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"),
+            ("GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY"),
+        ] {
+            let find = |name: &str| {
+                owner
+                    .fields
+                    .iter()
+                    .find(|f| f.path.last().is_some_and(|k| k == name))
+            };
+            if let (Some(address), Some(key)) = (find(base), find(auth)) {
+                let endpoint_changed = self.fingerprint(&address.path) != address.written;
+                let credential_changed = self.fingerprint(&key.path) != key.written;
+                if endpoint_changed != credential_changed
+                    && (credential_changed || !matches!(key.before, Original::Missing))
+                {
+                    return Err(format!(
+                        "{base} 和 {auth} 只有一项发生了外部修改。请核对这两个字段后重试解除接入。"
+                    ));
+                }
+            }
+        }
         let mut conflict = false;
         for f in &owner.fields {
             if field_hash(at(&self.value, &f.path)) != f.written {
@@ -217,6 +253,9 @@ impl Document {
     pub(crate) fn revision(&self) -> Option<String> {
         self.bytes.as_deref().map(digest)
     }
+    pub(super) fn fingerprint(&self, key: &[String]) -> String {
+        field_hash(at(&self.value, key))
+    }
     pub(crate) fn changes(&self) -> Vec<String> {
         self.touched
             .iter()
@@ -230,7 +269,9 @@ impl Document {
             .collect()
     }
     pub(crate) fn prepare(self, vault: &Vault, commit: bool) -> Result<(Plan, Ownership)> {
-        let after = if !self.existed
+        let after = if self.touched.is_empty() {
+            self.bytes.clone()
+        } else if !self.existed
             && self
                 .value
                 .as_object()
@@ -293,7 +334,7 @@ impl Document {
                 doc.validated_source().map_err(|_| fail())?.into_bytes()
             }
             Kind::Toml => {
-                let mut patch = TomlPatch::default();
+                let mut edits = TomlPatch::default();
                 for key in &self.touched {
                     let path = KeyPath(key.clone());
                     let v = match at(&self.value, key) {
@@ -301,28 +342,28 @@ impl Document {
                         Some(Value::Bool(b)) => toml_edit::value(*b),
                         Some(Value::Object(_)) => continue,
                         None => {
-                            patch.remove.push(path);
+                            edits.remove.push(path);
                             continue;
                         }
                         _ => return Err(fail()),
                     };
-                    patch.set.push((path, v));
+                    edits.set.push((path, v));
                 }
-                patch.apply(path, pre).map_err(|_| fail())?
+                edits.apply(path, pre).map_err(|_| fail())?
             }
             Kind::Env => {
-                let mut patch = DotenvPatch::default();
+                let mut edits = DotenvPatch::default();
                 for key in &self.touched {
                     let name = key.first().ok_or_else(fail)?.clone();
                     match at(&self.value, key) {
                         Some(Value::String(v)) if !v.contains(['\n', '\r', '\0']) => {
-                            patch.set.push((name, v.clone()))
+                            edits.set.push((name, v.clone()));
                         }
-                        None => patch.remove.push(name),
+                        None => edits.remove.push(name),
                         _ => return Err(fail()),
                     }
                 }
-                patch.apply(path, pre).map_err(|_| fail())?
+                edits.apply(path, pre).map_err(|_| fail())?
             }
         };
         let reread = Self::parse(path, self.kind, Some(bytes.clone()))?;
@@ -350,17 +391,27 @@ mod tests {
         let mut doc = Document::load(&path, Kind::Json)?;
         doc.set(&["env", "ANTHROPIC_AUTH_TOKEN"], json!("temporary"))?;
         doc.set(&["env", "ANTHROPIC_BASE_URL"], json!("local"))?;
+        doc.set(&["env", "CLAUDE_CODE_DISABLE_ARTIFACT"], json!("1"))?;
         let (plan, receipt) = doc.prepare(&vault, true)?;
         let record = serde_json::to_string(&receipt).map_err(|e| e.to_string())?;
         assert!(!record.contains("former-secret") && !record.contains("temporary"));
         let mut changed: Value =
             serde_json::from_slice(&plan.after.ok_or("missing")?).map_err(|e| e.to_string())?;
-        changed["env"]["ANTHROPIC_BASE_URL"] = json!("user-edit");
+        changed["env"]["ANTHROPIC_BASE_URL"] = json!("https://other.example");
+        std::fs::write(&path, changed.to_string()).map_err(|e| e.to_string())?;
+        let mut redirected = Document::load(&path, Kind::Json)?;
+        assert!(
+            redirected.restore(&receipt, &vault).is_err(),
+            "never restore an old key under an externally changed endpoint"
+        );
+        assert!(!redirected.value.to_string().contains("former-secret"));
+        changed["env"]["ANTHROPIC_BASE_URL"] = json!("local");
+        changed["env"]["CLAUDE_CODE_DISABLE_ARTIFACT"] = json!("0");
         std::fs::write(&path, changed.to_string()).map_err(|e| e.to_string())?;
         let mut doc = Document::load(&path, Kind::Json)?;
         assert!(doc.restore(&receipt, &vault)?);
         assert_eq!(doc.value["env"]["ANTHROPIC_AUTH_TOKEN"], "former-secret");
-        assert_eq!(doc.value["env"]["ANTHROPIC_BASE_URL"], "user-edit");
+        assert_eq!(doc.value["env"]["CLAUDE_CODE_DISABLE_ARTIFACT"], "0");
         assert_eq!(doc.value["permissions"]["allow"], json!(["read"]));
         Ok(())
     }

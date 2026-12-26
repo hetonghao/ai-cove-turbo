@@ -4,8 +4,8 @@
 #![allow(clippy::redundant_pub_crate)] // Private modules expose crate-scoped test seams.
 
 pub(crate) mod catalog;
-mod cc_switch;
 mod catalog_discovery;
+mod cc_switch;
 #[cfg(any(test, target_os = "windows"))]
 mod codex_desktop_windows;
 mod codex_thread_title;
@@ -126,6 +126,17 @@ pub fn run() -> tauri::Result<()> {
         .plugin(updater.build())
         .invoke_handler(tauri::generate_handler![
             get_app_status,
+            routing::commands::get_routing_state,
+            routing::commands::save_upstream,
+            routing::commands::remove_upstream,
+            routing::commands::revoke_credential,
+            routing::commands::discover_models,
+            routing::commands::save_candidates,
+            routing::commands::preview_application,
+            routing::commands::apply_application,
+            routing::commands::export_application,
+            routing::commands::release_target,
+            routing::commands::retry_target,
             reset_route_metrics,
             update_model_policy,
             // Fast 暂停：随平台需求恢复设置指令。
@@ -152,9 +163,6 @@ pub fn run() -> tauri::Result<()> {
             restart_codex,
             retry_takeover,
             set_ai_cove_upstream,
-            set_upstream_override,
-            set_api_key,
-            persist_api_key,
             confirm_non_ai_cove,
             check_for_updates,
             install_update,
@@ -190,6 +198,7 @@ pub fn run() -> tauri::Result<()> {
             });
             initialize_desktop_preferences(app.handle(), &runtime);
             install_tray(app)?;
+            let tray_app = app.handle().clone();
             if background_requested() {
                 #[cfg(target_os = "macos")]
                 sync_dock_policy(app.handle())?;
@@ -198,6 +207,7 @@ pub fn run() -> tauri::Result<()> {
             }
             tauri::async_runtime::spawn(async move {
                 runtime.initialize().await;
+                update_tray_status(&tray_app, &runtime);
             });
             Ok(())
         })
@@ -235,17 +245,29 @@ pub fn run() -> tauri::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+type TrayStatus = IconMenuItem<tauri::Wry>;
+#[cfg(not(target_os = "macos"))]
+type TrayStatus = MenuItem<tauri::Wry>;
+
+fn update_tray_status(app: &AppHandle, runtime: &AppRuntime) {
+    if let Some(status) = app.try_state::<TrayStatus>() {
+        let _ = status.set_text(runtime.tray_text());
+    }
+}
+
 fn install_tray(app: &tauri::App) -> tauri::Result<()> {
     #[cfg(target_os = "macos")]
     let status = IconMenuItem::with_native_icon(
         app,
-        "AI Cove Turbo 正在运行",
+        "Turbo 正在启动",
         false,
         Some(NativeIcon::StatusAvailable),
         None::<&str>,
     )?;
     #[cfg(not(target_os = "macos"))]
-    let status = MenuItem::new(app, "AI Cove Turbo 正在运行", false, None::<&str>)?;
+    let status = MenuItem::new(app, "Turbo 正在启动", false, None::<&str>)?;
+    app.manage(status.clone());
     let status_separator = PredefinedMenuItem::separator(app)?;
     let open = MenuItem::with_id(app, OPEN_MENU_ID, "打开主界面", true, None::<&str>)?;
     let open_ai_cove = MenuItem::with_id(
@@ -402,12 +424,15 @@ fn quit_after_restore(app: &AppHandle) {
 
 #[tauri::command]
 async fn get_app_status(
+    app: AppHandle,
     runtime: State<'_, Arc<AppRuntime>>,
     include_connections: Option<bool>,
 ) -> Result<AppStatus, String> {
-    Ok(runtime
+    let status = runtime
         .status_with_connections(include_connections.unwrap_or_default())
-        .await)
+        .await;
+    update_tray_status(&app, &runtime);
+    Ok(status)
 }
 
 #[tauri::command]
@@ -630,6 +655,7 @@ async fn set_websocket(
 ) -> Result<AppStatus, String> {
     runtime
         .set_websocket(enabled)
+        .await
         .map_err(|error| error.to_string())?;
     Ok(runtime.status().await)
 }
@@ -698,33 +724,6 @@ async fn set_ai_cove_upstream(runtime: State<'_, Arc<AppRuntime>>) -> Result<App
         .set_ai_cove_upstream()
         .await
         .map_err(|error| error.to_string())?;
-    Ok(runtime.status().await)
-}
-
-#[tauri::command]
-async fn persist_api_key(
-    runtime: State<'_, Arc<AppRuntime>>,
-    api_key: String,
-) -> Result<AppStatus, String> {
-    runtime.persist_api_key(&api_key).await?;
-    Ok(runtime.status().await)
-}
-
-#[tauri::command]
-async fn set_api_key(
-    runtime: State<'_, Arc<AppRuntime>>,
-    api_key: String,
-) -> Result<AppStatus, String> {
-    runtime.set_api_key(&api_key).await?;
-    Ok(runtime.status().await)
-}
-
-#[tauri::command]
-async fn set_upstream_override(
-    runtime: State<'_, Arc<AppRuntime>>,
-    upstream: String,
-) -> Result<AppStatus, String> {
-    runtime.set_upstream_override(&upstream).await?;
     Ok(runtime.status().await)
 }
 
