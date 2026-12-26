@@ -11,6 +11,40 @@
 
 `main` 的 `rust-cache.yml` 在依赖、工具链或缓存配置变化时预热，支持手动补齐。只改应用版本时跳过编译。macOS 发布依赖使用同一 Tauri CLI 的 `--no-bundle` 编译，按正式目标系统版本构建，不签名。保存缓存前按对应构建模式清除应用自身产物。标签任务只读缓存，缺失时从头编译。
 
+## 多智能体接入验证
+
+[操作说明与当前证据范围](../specs/turbo-agent-routing.md)区分应用配置、CLI 出站和公网增强。两个系统分别记录平台、Git 提交、凭据库授权、拒绝授权、文件恢复及回滚。安装标识保持 `com.aicove.turbo`。macOS 的 CLI 结果只能用于对应平台。
+
+在独立的 Turbo 检出目录中使用 Node 22 和任务专属 Rust 构建目录。保持现有实例、用户配置和正式发布通道不变。`E` 指向仓库外的验收目录，浏览器脚本临时占用 `127.0.0.1:41738`，端口冲突时停止。
+
+```sh
+export CARGO_TARGET_DIR="$(mktemp -d /tmp/ai-cove-turbo-target-qa.XXXXXXXX)"
+export E="$(mktemp -d /tmp/ai-cove-turbo-evidence.XXXXXXXX)"
+npm ci
+npm run check
+npm test
+node scripts/check-cc-switch.mjs --verify-upstream
+npx playwright install chromium
+node scripts/agent-ui-qa.mjs assignment
+node scripts/agent-ui-qa.mjs conflict
+node scripts/agent-ui-qa.mjs shell
+node scripts/agent-ui-qa.mjs shell-conflict
+node scripts/agent-client-qa.mjs isolation-faults
+npm run desktop:build -- --no-bundle
+```
+
+以下真实 CLI 场景适用于提供 `sandbox-exec` 的 macOS arm64。将对应版本 Codex CLI、Pi 的绝对路径分别放入 `TURBO_QA_CODEX`、`TURBO_QA_PI`，默认读取 `/opt/homebrew/bin/codex` 和 `/opt/homebrew/bin/pi`。其他 CLI 仅安装到该任务的临时目录。模拟上游使用假密钥，子进程使用临时主目录并只允许回环连接。Gemini 测试仅信任本次创建的空测试目录。
+
+```sh
+npm install --prefix "$CARGO_TARGET_DIR/clients" --ignore-scripts --no-audit --no-fund --save-exact \
+  opencode-darwin-arm64@1.19.6 @opencode/cli-darwin-arm64@2.6.7 \
+  @anthropic-ai/claude-code-darwin-arm64@2.1.358 @google/gemini-cli@0.74.1
+node scripts/agent-client-qa.mjs native-matrix
+TURBO_QA_EVIDENCE="$E" node --test tests/agent-support-docs.test.mjs
+```
+
+最后一项需在已提交且干净的当前版本上运行，核对两版 OpenCode 和其他客户端的哈希、版本、角色、工具回合、协议和出站路径。证据保存在 `$E/22-native` 与 `$E/opencode-v2/22-native`。确认构建、测试和文件占用已结束后，清理本次任务的 `CARGO_TARGET_DIR`。未覆盖的系统或真实服务保持未验证标记。
+
 ## 签名 Secrets
 
 工作流只读取以下 GitHub Actions Secrets，不生成、不写入仓库：
