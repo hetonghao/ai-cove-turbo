@@ -1,0 +1,91 @@
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { mkdir, readFile, realpath } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright";
+import { install, exercise } from "../tests/e2e/routing-ui.mjs";
+
+const mode = process.argv[2] ?? "assignment";
+assert.ok(["shell", "shell-conflict", "assignment", "conflict"].includes(mode));
+const root = await realpath(fileURLToPath(new URL("../src/", import.meta.url)));
+const evidence = path.resolve(process.env.E || ".omo/evidence/agent-routing", mode);
+await mkdir(evidence, { recursive: true });
+const origin = "http://127.0.0.1:41738";
+const types = {
+  ".html": "text/html",
+  ".css": "text/css",
+  ".js": "text/javascript",
+  ".png": "image/png",
+  ".svg": "image/svg+xml",
+  ".woff2": "font/woff2",
+};
+function listen(server) {
+  return new Promise((resolve, reject) => server.once("error", reject).listen(41738, "127.0.0.1", resolve));
+}
+const server = createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url, origin);
+    const file = await realpath(
+      path.join(root, url.pathname === "/" ? "index.html" : decodeURIComponent(url.pathname)),
+    );
+    const mime = types[path.extname(file)];
+    if (!file.startsWith(root + path.sep) || !mime || req.method !== "GET") throw Error("Not found");
+    const bytes = await readFile(file);
+    res.writeHead(200, { "Content-Type": mime, "Cache-Control": "no-store" });
+    res.end(bytes);
+  } catch {
+    res.writeHead(404);
+    res.end();
+  }
+});
+await listen(server);
+let browser;
+try {
+  if (mode === "shell-conflict") {
+    const second = createServer();
+    await assert.rejects(listen(second), { code: "EADDRINUSE" });
+  } else {
+    assert.deepEqual(
+      Buffer.from(await (await fetch(origin)).arrayBuffer()),
+      await readFile(path.join(root, "index.html")),
+    );
+    browser = await chromium.launch({ headless: true });
+    for (const width of [1440, 390]) {
+      const context = await browser.newContext({
+        viewport: { width, height: width === 390 ? 844 : 940 },
+        colorScheme: width === 390 ? "light" : "dark",
+        reducedMotion: width === 390 ? "reduce" : "no-preference",
+      });
+      const page = await context.newPage();
+      const errors = [];
+      page.setDefaultTimeout(5000);
+      page.on("pageerror", (e) => errors.push(e.message));
+      await context.route("**/*", (route) =>
+        route
+          .request()
+          .url()
+          .startsWith(origin + "/")
+          ? route.continue()
+          : route.abort(),
+      );
+      await page.addInitScript(install, mode);
+      const snap = (name) => page.screenshot({ path: path.join(evidence, `${width}-${name}.png`) });
+      try {
+        await page.goto(origin + "/?tab=config&view=catalog");
+        await exercise(page, mode, snap);
+        assert.deepEqual(errors, []);
+        console.log(mode, width, "通过");
+      } catch (error) {
+        await snap("failure");
+        console.error(errors);
+        throw error;
+      } finally {
+        await context.close();
+      }
+    }
+  }
+} finally {
+  await browser?.close();
+  server.close();
+}

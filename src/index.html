@@ -9,6 +9,7 @@
     <script>if (window.__TAURI__ && /Macintosh/.test(navigator.userAgent)) document.documentElement.classList.add("is-macos-overlay");</script>
     <link rel="icon" type="image/png" href="./assets/turbo-icon.png" />
     <link rel="stylesheet" href="./styles.css?catalog-repair=1" />
+    <link rel="stylesheet" href="./agent-settings.css" />
   </head>
   <body>
     <a class="sr-only" href="#main-content">跳到主要内容</a>
@@ -93,7 +94,7 @@
                         </button>
                       </dt>
                       <dd>
-                        <button id="live-upstream" type="button" class="c-route__upstream" data-upstream-trigger aria-haspopup="dialog" aria-controls="upstream-override-dialog" aria-label="当前上游，连续点击三次可编辑">
+                        <button id="live-upstream" type="button" class="c-route__upstream" data-upstream-trigger aria-controls="config-view-panel-upstreams" aria-label="管理上游">
                           <code id="live-upstream-address" data-state="upstream">—</code>
                           <span class="c-upstream-non-ai" data-upstream-non-ai role="img" aria-label="非 AI Cove" title="非 AI Cove" hidden><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5 14 4v3.5c0 3.2-2.1 5.8-6 7-3.9-1.2-6-3.8-6-7V4l6-2.5Z"/><path d="M8 4.5v3.2M8 10.5h.01"/></svg></span>
                         </button>
@@ -137,6 +138,7 @@
                   <header class="c-terminal__header">
                     <div><span class="c-overline">TRANSFER STREAM</span><h2 id="request-stream-title">传输终端</h2></div>
                     <div class="c-terminal__actions">
+                      <select class="rt-live-filter" data-live-agent aria-label="筛选实时应用"><option value="all">全部应用</option><option value="codex">Codex</option><option value="opencode">OpenCode</option><option value="pi">Pi</option><option value="claude">Claude Code</option><option value="gemini">Gemini CLI</option><option value="manual">手工与旧版</option></select>
                       <span class="c-stream" data-live-stream-state><i aria-hidden="true"></i><span data-live-stream-label>实时更新</span></span>
                       <button type="button" data-action="toggle-stream" aria-pressed="false"><span data-live-action-label>暂停</span></button>
                       <button type="button" data-action="clear-stream">清空</button>
@@ -186,6 +188,8 @@
             <div class="c-titlebar c-titlebar--statistics">
               <div><p class="c-overline">STATISTICS / AGGREGATES</p><h1>传输统计</h1><p>汇总请求趋势、传输体积与节省效果，快速了解 Turbo 的运行表现。</p></div>
               <form class="c-filters" aria-label="统计筛选">
+                <label><span>应用</span><select data-filter="agent"><option value="all">全部应用</option><option value="codex">Codex</option><option value="opencode">OpenCode</option><option value="pi">Pi</option><option value="claude">Claude Code</option><option value="gemini">Gemini CLI</option><option value="manual">手工与旧版</option></select></label>
+                <label><span>上游</span><select data-filter="upstream"><option value="all">全部上游</option></select></label>
                 <label><span>时间范围</span><select data-filter="range"><option value="1">最近 1 分钟</option><option value="10">最近 10 分钟</option><option value="60">最近 1 小时</option><option value="1440" selected>最近 1 天</option></select></label>
                 <label><span>传输方式</span><select data-filter="transport"><option value="all" selected>全部方式</option><option value="HTTP">HTTP</option><option value="WS">WebSocket</option></select></label>
                 <label><span>结果</span><select data-filter="result"><option value="all" selected>全部结果</option><option value="success">成功</option><option value="fallback">回退</option><option value="error">失败</option></select></label>
@@ -238,10 +242,13 @@
                     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="8" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="10" cy="18" r="2"/></svg><span>运行偏好</span>
                     <span class="b-config-view-indicator" aria-hidden="true"></span>
                   </button>
-                  <button id="config-view-catalog" type="button" role="tab" aria-selected="false" aria-controls="config-view-panel-catalog" data-config-view="catalog" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 12 9 5 9-5M3 16l9 5 9-5"/></svg><span>模型候选</span><b data-model-catalog-count>0</b></button>
+                  <button id="config-view-catalog" type="button" role="tab" aria-selected="false" aria-controls="config-view-panel-catalog" data-config-view="catalog" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 12 9 5 9-5M3 16l9 5 9-5"/></svg><span>模型候选</span><b data-candidate-count>0</b></button>
+                  <button id="config-view-agents" type="button" role="tab" aria-selected="false" aria-controls="config-view-panel-agents" data-config-view="agents" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="6" width="16" height="13" rx="3"/><path d="M12 3v3m-3 6v1m6-1v1M2 11v3m20-3v3"/></svg><span>智能体</span></button>
+                  <button id="config-view-upstreams" type="button" role="tab" aria-selected="false" aria-controls="config-view-panel-upstreams" data-config-view="upstreams" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4m-6 6 6-6 6 6M4 16v4h16v-4"/></svg><span>上游</span></button>
                   <button id="config-view-skills" type="button" role="tab" aria-selected="false" aria-controls="config-view-panel-skills" data-config-view="skills" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4V3a3 3 0 0 1 6 0v1h4a1 1 0 0 1 1 1v4h1a3 3 0 0 1 0 6h-1v4a1 1 0 0 1-1 1h-4v-1a3 3 0 0 0-6 0v1H5a1 1 0 0 1-1-1v-4h1a3 3 0 0 0 0-6H4V5a1 1 0 0 1 1-1Z" transform="translate(1 1) scale(.9)"/></svg><span>Skills</span><b data-skills-count>0</b></button>
                 </div>
               </header>
+              <p class="rt-notice" data-routing-notice role="status" hidden></p>
               <div id="config-view-panel-settings" class="b-config-view" data-config-view-panel="settings" role="tabpanel" aria-labelledby="config-view-settings">
             <article class="b-popover b-popover--wide turbo-tilt-bubble" data-tilt-only>
               <div class="b-config-layout">
@@ -277,7 +284,7 @@
 
                   <aside class="b-notice b-notice--warn is-conditional" data-visible="ai-cove-upstream" hidden><strong>检测到本地上游</strong><p>当前配置指向本机地址，Turbo 无法再次代理本地通道。是否将上游设置为 <code>https://api.ai-cove.com/v1</code>？</p><button type="button" data-action="set-ai-cove-upstream">设置为 AI Cove</button></aside>
                   <aside class="b-notice b-notice--warn is-conditional" data-visible="non-ai-cove" hidden><strong>上游不是 AI Cove</strong><p>当前配置可能不生效，甚至发生错误；Turbo 将持续显示此兼容性提醒。</p><button type="button" data-action="confirm-non-ai-cove" data-visible="confirm-non-ai-cove">我已了解并继续</button></aside>
-                  <aside class="b-notice is-conditional" data-visible="retry" hidden><strong>配置接管未完成</strong><p data-state="config-message">等待重新检查 Codex 配置。</p><button type="button" data-action="retry-takeover">重试接管</button></aside>
+                  <aside class="b-notice is-conditional" data-visible="retry" hidden><strong>Codex 配置需要处理</strong><p data-state="config-message">等待重新检查 Codex 配置。</p><button type="button" data-action="retry-takeover">重试接管</button></aside>
                 </div>
 
                 <div class="b-config-column b-config-column--controls">
@@ -368,8 +375,11 @@
             </article>
               </div>
               <div id="config-view-panel-catalog" class="b-config-view" data-config-view-panel="catalog" role="tabpanel" aria-labelledby="config-view-catalog" hidden>
+                <section class="rt-card" data-routing-catalog aria-label="模型候选"><p class="rt-empty">正在读取模型候选…</p></section>
+                <div data-codex-catalog hidden>
+                <button class="rt-button rt-back" data-rt="all-models" type="button">← 返回模型候选</button>
                 <section class="b-model-catalog b-model-catalog--wide turbo-tilt-bubble" data-tilt-only aria-labelledby="b-model-catalog-title">
-                  <header class="b-config-heading b-config-heading--catalog"><div><p class="eyebrow">MODEL CATALOG</p><h2 id="b-model-catalog-title">模型候选</h2><p>选择显示给 Codex 的模型，拖动调整优先级。</p><!-- Fast 暂停：平台再次需要时恢复说明。
+                  <header class="b-config-heading b-config-heading--catalog"><div><p class="eyebrow">MODEL CATALOG</p><h2 id="b-model-catalog-title">Codex 目录设置</h2><p>选择显示给 Codex 的模型，拖动调整优先级。</p><!-- Fast 暂停：平台再次需要时恢复说明。
                     <p id="model-fast-description" class="b-model-catalog__fast-note">启用 Fast 模式，速度提升约1.5倍至2.5倍（因模型而异），价格也会成倍提升，具体数据请参考官方口径或 AI Cove 平台实际请求倍率。<span data-model-fast-unavailable hidden>当前上游不是 AI Cove，Fast 模式不可用。</span></p>
                   --></div><div class="b-catalog-review-actions"><button type="button" class="b-catalog-review-open" data-model-differences="" aria-haspopup="dialog" aria-controls="catalog-differences-dialog">查看差异 <span data-catalog-difference-total>0</span></button><button class="b-model-catalog__info" type="button" data-model-catalog-info aria-label="查看模型候选源文件及根目录同步状态" data-tooltip="模型候选源文件：正在读取">!</button></div></header>
                   <div class="b-model-catalog__toolbar">
@@ -500,6 +510,13 @@
                   </form>
                 </dialog>
               </div>
+              </div>
+              <div class="b-config-view" id="config-view-panel-agents" data-config-view-panel="agents" role="tabpanel" aria-labelledby="config-view-agents" hidden>
+                <section class="rt-card" data-routing-agents aria-label="智能体"><p class="rt-empty">正在检测客户端…</p></section>
+              </div>
+              <div class="b-config-view" id="config-view-panel-upstreams" data-config-view-panel="upstreams" role="tabpanel" aria-labelledby="config-view-upstreams" hidden>
+                <section class="rt-card" data-routing-upstreams aria-label="上游"><p class="rt-empty">正在读取上游…</p></section>
+              </div>
               <div id="config-view-panel-skills" class="b-config-view" data-config-view-panel="skills" role="tabpanel" aria-labelledby="config-view-skills" hidden>
                 <section class="b-skills" aria-labelledby="b-skills-title">
                   <header class="b-skills__toolbar">
@@ -537,19 +554,7 @@
             <p class="b-hint">从菜单栏或系统托盘重新打开 · 关闭窗口不会停止 Turbo</p>
           </div>
         </section>
-        <dialog class="b-model-dialog c-upstream-dialog" id="upstream-override-dialog" data-upstream-dialog aria-labelledby="upstream-override-title">
-          <form method="dialog" class="b-model-dialog__surface c-upstream-dialog__surface">
-            <header><div><p class="eyebrow">UPSTREAM OVERRIDE</p><h2 id="upstream-override-title">切换 Turbo 上游</h2><p>只改 Turbo 转发目标，Codex 仍连接本机。</p></div><button type="button" class="b-model-dialog__close" data-upstream-dialog-close aria-label="关闭上游设置">×</button></header>
-            <div class="c-upstream-dialog__body">
-              <div class="c-upstream-candidates" data-upstream-candidates aria-label="候选上游"><button class="c-upstream-candidate" type="button" data-upstream-candidate="https://api.ai-cove.com/v1"><span>固定 AI Cove</span><code>https://api.ai-cove.com/v1</code></button><button class="c-upstream-candidate" type="button" data-upstream-candidate="https://example.com/v1"><span>接管前的原始 Codex 上游</span><code>https://example.com/v1</code></button></div>
-              <label class="b-model-editor__field c-upstream-dialog__field"><span>上游地址</span><input data-upstream-field type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://gateway.example/v1" aria-describedby="upstream-override-hint" required /></label>
-              <label class="b-model-editor__field c-upstream-dialog__field"><span>上游密钥</span><input data-upstream-key-field type="password" autocomplete="new-password" spellcheck="false" placeholder="留空恢复本次启动时的 Codex 密钥" aria-describedby="upstream-override-hint" /></label>
-              <p id="upstream-override-hint" class="c-upstream-dialog__hint">保存会中断当前进行中的请求；新请求会立即使用新地址。</p>
-            </div>
-            <p class="b-model-dialog__error" data-upstream-error role="alert"></p>
-            <footer><button type="button" data-upstream-dialog-close>取消</button><button type="button" data-action="persist-api-key">保存密钥</button><button type="button" data-action="save-upstream">保存并切换</button></footer>
-          </form>
-        </dialog>
+        <dialog class="rt-dialog" id="routing-dialog" aria-labelledby="rt-form-heading"></dialog>
       </main>
     </div>
 
@@ -558,6 +563,8 @@
     <script src="./connection-dom.js"></script>
     <script src="./skills.js"></script>
     <script src="./catalog-differences.js"></script>
+    <script src="./model-candidates.js"></script>
+    <script src="./agent-settings.js"></script>
     <script src="./app.js?catalog-repair=1"></script>
   </body>
 </html>

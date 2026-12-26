@@ -1,0 +1,221 @@
+import assert from "node:assert/strict";
+
+// Only the desktop IPC boundary is simulated. No user files or remote credentials are used.
+export function install(mode) {
+  const row = (id, apiFormat) => ({
+    candidateId: id,
+    rawModelId: id,
+    displayName: id,
+    contextWindow: 128000,
+    upstreamId: "ai-cove",
+    apiFormat,
+  });
+  const catalog = {
+    revision: 1,
+    models: [row("writer", "openai_responses"), row("reviewer", "openai_chat")],
+  };
+  const names = {
+    codex: "Codex",
+    opencode: "OpenCode",
+    pi: "Pi",
+    claude: "Claude Code",
+    gemini: "Gemini CLI",
+  };
+  const paths = {
+    codex: ["~/.codex/config.toml", "~/.codex/model-catalogs/ai_cove_turbo.json"],
+    opencode: ["~/.config/opencode/opencode.json"],
+    pi: ["~/.pi/agent/models.json", "~/.pi/agent/settings.json"],
+    claude: ["~/.claude/settings.json"],
+    gemini: ["~/.gemini/.env", "~/.gemini/settings.json"],
+  };
+  const agents = Object.entries(names).map(([id, name]) => ({
+    id,
+    name,
+    detected: id !== "codex",
+    paths: paths[id],
+  }));
+  const routing = {
+    catalog,
+    agents,
+    targets: [],
+    problems: {},
+    endpoint: "http://127.0.0.1:44175",
+    upstreams: [
+      {
+        id: "ai-cove",
+        name: "AI Cove",
+        root: "https://api.ai-cove.com",
+        auth: "bearer",
+        credentialVersion: "v",
+      },
+    ],
+  };
+  const tickets = new Map();
+  const calls = [];
+  window.agentTest = { calls, routing };
+  window.__TAURI__ = {
+    core: {
+      async invoke(command, args) {
+        calls.push(command);
+        if (command === "get_app_status")
+          return {
+            serviceHealthy: true,
+            configState: "blocked",
+            codexState: "unavailable",
+            configMessage: "未检测到 Codex",
+            endpoint: routing.endpoint + "/v1",
+            upstream: "https://api.ai-cove.com/v1",
+          };
+        if (command === "get_skills") return { skills: [] };
+        if (command === "get_routing_state") return structuredClone(routing);
+        if (command === "discover_models")
+          return { models: [row("editor", "openai_chat"), row("writer", "openai_chat")], truncated: false };
+        if (command === "save_candidates") {
+          catalog.revision++;
+          catalog.models = args.models.map((m) => ({ ...m, candidateId: m.candidateId || m.rawModelId }));
+          return;
+        }
+        if (command === "save_upstream") throw Error("系统凭据库不可用");
+        if (command === "preview_application") {
+          const r = args.request;
+          if (r.agent === "codex") throw Error("Codex 不支持 Chat Completions");
+          const prior = routing.targets.find((t) => t.id === r.agent)?.selection.models || [];
+          const retained = prior.filter(
+            (m) => !r.modelIds.includes(m.candidateId) && !r.removeIds.includes(m.candidateId),
+          );
+          const models = [
+            ...retained,
+            ...catalog.models.filter((m) => r.modelIds.includes(m.candidateId)),
+          ].map((m) => ({ ...m, apiFormat: r.overrides[m.candidateId] || m.apiFormat }));
+          const preview = {
+            ticket: r.agent,
+            selection: { ...r, models },
+            files: [{ path: paths[r.agent][0], fields: ["models", "defaultModel"] }],
+            routes: models.map((m) => ({
+              model: m.rawModelId,
+              apiFormat: m.apiFormat,
+              url:
+                routing.upstreams[0].root +
+                (m.apiFormat === "openai_responses" ? "/v1/responses" : "/v1/chat/completions"),
+            })),
+            warnings: [],
+          };
+          tickets.set(r.agent, preview);
+          return preview;
+        }
+        if (command === "apply_application") {
+          const v = tickets.get(args.ticket);
+          if (mode === "conflict" && args.ticket === "pi") throw Error("文件在预览后被修改");
+          routing.targets = routing.targets.filter((t) => t.id !== v.ticket);
+          routing.targets.push({ id: v.ticket, version: "1", active: true, selection: v.selection });
+          return v.ticket;
+        }
+        if (command === "release_target") {
+          routing.targets = routing.targets.filter((t) => t.id !== args.id);
+          return;
+        }
+        return {};
+      },
+    },
+  };
+}
+export async function exercise(page, mode, snap) {
+  const role = (role, name) => page.getByRole(role, { name, exact: true });
+  const button = (name) => role("button", name);
+  const tab = (name) => role("tab", name);
+  const dialog = page.getByRole("dialog");
+  await page.locator('[data-candidate="writer"]').waitFor();
+  await snap("catalog");
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+  if (mode === "shell") {
+    await page.locator('[data-config-view="catalog"][role=tab]').press("ArrowRight");
+    await page.locator("[data-routing-agents] .rt-agent").first().waitFor();
+    await snap("agents");
+    return;
+  }
+  await button("从上游发现").click();
+  await button("获取列表").click();
+  await dialog.locator('[value="editor"]').check();
+  await button("加入候选").click();
+  await page.locator('[data-candidate="editor"]').waitFor();
+  await role("combobox", "editor 的 API 端点").selectOption("openai_responses");
+  await page.waitForFunction(
+    () => window.agentTest.routing.catalog.models[2].apiFormat === "openai_responses",
+  );
+  await role("checkbox", "选择 writer").check();
+  await role("checkbox", "选择 reviewer").check();
+  await button("应用到智能体").click();
+  for (const id of ["opencode", "pi"])
+    await dialog.locator(`[data-agent="${id}"] [data-choose-agent]`).check();
+  await dialog.locator("[data-role=plan]").selectOption("writer");
+  await dialog.locator("[data-role=build]").selectOption("reviewer");
+  await snap("roles");
+  await button("预览变更").click();
+  await button("确认应用").waitFor();
+  assert.match(await dialog.innerText(), /chat\/completions/);
+  assert.match(await dialog.innerText(), /responses/);
+  assert.ok(!(await page.evaluate(() => window.agentTest.calls.includes("apply_application"))));
+  await snap("preview");
+  await button("返回调整").click();
+  assert.equal(await dialog.locator("[data-role=plan]").inputValue(), "writer");
+  assert.equal(await dialog.locator("[data-role=build]").inputValue(), "reviewer");
+  assert.ok(await dialog.locator("[data-agent=pi] [data-choose-agent]").isChecked());
+  await button("预览变更").click();
+  await button("确认应用").click();
+  if (mode === "conflict") {
+    await dialog.getByText("文件在预览后被修改", { exact: false }).waitFor();
+    assert.equal(await page.evaluate(() => window.agentTest.routing.targets.length), 1);
+    await snap("conflict");
+    await page.keyboard.press("Escape");
+    await page.locator('[data-config-view="upstreams"][role=tab]').click();
+    await button("更换密钥").click();
+    await dialog.locator("[name=apiKey]").fill("mock-only");
+    await button("保存并授权").click();
+    await dialog.getByText(/系统凭据库不可用/).waitFor();
+    assert.equal(await dialog.locator("[name=apiKey]").inputValue(), "");
+    await snap("locked");
+    return;
+  }
+  await page.locator('[data-verify="pi"]').waitFor();
+  await snap("agents");
+  await page.locator('[data-config-view="catalog"][role=tab]').click();
+  await role("combobox", "writer 的 API 端点").selectOption("openai_chat");
+  await page.waitForFunction(() => window.agentTest.routing.catalog.models[0].apiFormat === "openai_chat");
+  await role("checkbox", "选择 writer").check();
+  await button("应用到智能体").click();
+  await dialog.locator("[data-agent=pi] [data-choose-agent]").check();
+  await button("预览变更").click();
+  await button("确认应用").waitFor();
+  assert.doesNotMatch(await dialog.innerText(), /v1\/responses/);
+  await snap("single-update");
+  await button("确认应用").click();
+  await page.locator('[data-verify="pi"]').waitFor();
+  assert.deepEqual(
+    await page.evaluate(() =>
+      Object.fromEntries(
+        window.agentTest.routing.targets.map((t) => [
+          t.id,
+          t.selection.models.find((m) => m.rawModelId === "writer").apiFormat,
+        ]),
+      ),
+    ),
+    { pi: "openai_chat", opencode: "openai_responses" },
+  );
+  await page.locator("[data-rt=configure][data-id=opencode]").click();
+  assert.equal(await dialog.locator("[data-model-id=writer] select").inputValue(), "saved");
+  await page.keyboard.press("Escape");
+  await page.locator("[data-rt=select-agent][data-id=pi]").click();
+  await dialog.locator("[name=chosen][value=editor]").check();
+  await button("下一步").click();
+  await button("预览变更").click();
+  assert.match(await dialog.innerText(), /editor/);
+  await page.keyboard.press("Escape");
+  await page.locator("[data-rt=release][data-id=pi]").click();
+  await dialog.getByRole("button", { name: "解除接入" }).click();
+  await page.waitForFunction(() => window.agentTest.routing.targets.length === 1);
+  assert.equal(await page.evaluate(() => window.agentTest.routing.targets[0].id), "opencode");
+  await page.locator('[data-config-view="catalog"][role=tab]').click();
+  await button("Codex 目录设置").click();
+  await button("← 返回模型候选").click();
+  await page.locator('[data-candidate="writer"]').waitFor();
+}

@@ -214,12 +214,12 @@ async function catalogHarness({ context, failSave = false, failDiscovery = false
   const repairControl = element({ action: "repair-model-catalog" });
   repairControl.hidden = true;
   repairControl.closest = (selector) => selector === "[data-action]" ? repairControl : null;
-  const configViewButtons = ["settings", "catalog", "skills"].map((configView) => {
+  const configViewButtons = ["settings", "catalog", "agents", "upstreams", "skills"].map((configView) => {
     const target = element({ configView });
     target.closest = (selector) => selector === '[data-config-view][role="tab"]' || selector === "[data-config-view]" ? target : null;
     return target;
   });
-  const configViewPanels = ["settings", "catalog", "skills"].map((configView) => {
+  const configViewPanels = ["settings", "catalog", "agents", "upstreams", "skills"].map((configView) => {
     const panel = motionElement({ configViewPanel: configView });
     const rows = Array.from({ length: 8 }, () => motionElement());
     panel.clientWidth = 980;
@@ -543,7 +543,7 @@ async function catalogHarness({ context, failSave = false, failDiscovery = false
 }
 
 test("进入配置页即激活 Skills 加载，无需选中 Skills 标签", async () => {
-  for (const initialConfigView of ["settings", "catalog", "skills"]) {
+  for (const initialConfigView of ["settings", "catalog", "agents", "upstreams", "skills"]) {
     const harness = await catalogHarness({ initialConfigView });
     assert.equal(harness.skillsActive(), true, initialConfigView);
     harness.setHidden(true);
@@ -577,6 +577,10 @@ test("配置工作区通过顶部 Tab 切换并同步 URL 与键盘状态", asyn
   harness.keydownConfig("End");
   assert.equal(harness.configView(), "skills");
   harness.keydownConfig("ArrowLeft");
+  assert.equal(harness.configView(), "upstreams");
+  harness.keydownConfig("ArrowLeft");
+  assert.equal(harness.configView(), "agents");
+  harness.keydownConfig("ArrowLeft");
   assert.equal(harness.configView(), "catalog");
 });
 
@@ -594,6 +598,8 @@ test("配置面板切换可中断，同一标签和状态刷新不重播动画",
   harness.keydownConfig("ArrowLeft");
   assert.equal(skills[0].cancelled, true);
   assert.ok(rows.every((animation) => animation.cancelled));
+  assert.equal(harness.configView(), "upstreams");
+  harness.selectConfigView("catalog");
   assert.match(catalog[0].keyframes[0].transform, /translate3d\(-76px, 0, -64px\) rotateY\(-5deg\)/);
 
   harness.selectConfigView("catalog");
@@ -1700,6 +1706,7 @@ async function liveTailHarness(overrides = {}) {
 }
 
 async function liveRecoveryHarness(status) {
+  const states = ["service-title", "activation-summary", "config-state", "restart-runtime"].map(state => element({state}));
   const source = await readFile(new URL("../src/app.js", import.meta.url), "utf8");
   const recovery = motionElement({}, true);
   const title = element();
@@ -1716,7 +1723,7 @@ async function liveRecoveryHarness(status) {
     body: element(),
     addEventListener() {},
     querySelector(selector) { return selectors.get(selector) ?? null; },
-    querySelectorAll() { return []; },
+    querySelectorAll(selector) { return selector === "[data-state]" ? states : []; },
   };
   const window = {
     __TAURI__: { core: { invoke: async () => status } },
@@ -1728,8 +1735,16 @@ async function liveRecoveryHarness(status) {
 
   await runApp(source, { document, window, URL, Intl });
   await new Promise((resolve) => setImmediate(resolve));
-  return { action, message, recovery, title };
+  return { action, message, recovery, title, states };
 }
+
+test("未配置 Codex 时本地服务可独立运行", async () => {
+  const { recovery, states } = await liveRecoveryHarness({
+    serviceHealthy: true, configState: "blocked", codexState: "unavailable",
+  });
+  assert.equal(recovery.hidden, true);
+  assert.deepEqual(states.map(el => el.textContent), ["本地通道可用", "请在智能体中查看各自的接入状态", "Codex 未接入", "未接入"]);
+});
 
 test("Tauri 首帧在真实状态返回前保持未验证", async () => {
   const source = await readFile(new URL("../src/app.js", import.meta.url), "utf8");

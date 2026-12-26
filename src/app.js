@@ -18,8 +18,6 @@
   const CONNECTION_DRAG_THRESHOLD_PX = 36;
   const LIVE_TAIL_THRESHOLD_PX = 24;
   const AI_COVE_URL = "https://ai-cove.com";
-  const AI_COVE_UPSTREAM = "https://api.ai-cove.com/v1";
-  const UPSTREAM_TRIPLE_CLICK_WINDOW_MS = 600;
   const HTTP_DEGRADATION_WINDOW_MS = 5 * 60_000;
   const HTTP_DEGRADATION_MIN_SPAN_MS = 30_000;
   const HTTP_DEGRADATION_MIN_REQUESTS = 5;
@@ -268,9 +266,7 @@
   let connectionPanelTrigger = null;
   let connectionDockOffset = 0;
   let aiCoveBubbleOpen = false;
-  let upstreamClickTimes = [];
-  let upstreamDialogTrigger = null;
-  let renderedUpstreamCandidateMarkup = "";
+  let routing;
   let routeResetOpen = false;
   let routeResetTrigger = null;
   let updateBubbleOpen = !invoke;
@@ -332,7 +328,7 @@
     return "live";
   }
 
-  const CONFIG_VIEWS = ["settings", "catalog", "skills"];
+  const CONFIG_VIEWS = ["settings", "catalog", "agents", "upstreams", "skills"];
 
   function readConfigView() {
     const requestedView = new URL(window.location.href).searchParams.get("view");
@@ -342,6 +338,7 @@
   function syncSkillsActivation() {
     const active = state.tab === "config" && !document.hidden;
     window.TurboSkills?.activate?.(active);
+    routing?.activate(active ? state.configView : null);
   }
 
   function updateUrl() {
@@ -500,7 +497,13 @@
     if (!aiCoveBubbleOpen && restoreFocus) trigger?.focus?.();
   }
 
+  function standalone() {
+    return state.serviceHealthy && state.codexState === "unavailable" && state.configState === "blocked";
+  }
+
   function formatConfigState() {
+    if (standalone()) return "Codex 未接入";
+    if (state.codexState === "assigned") return "已写入";
     const labels = {
       active: "已生效",
       healthy: "已生效",
@@ -587,12 +590,14 @@
   }
 
   function activationSummary(noWebsocketModels) {
+    if (standalone()) return "请在智能体中查看各自的接入状态";
     if (String(state.configState).toLowerCase() === "needs_https") return "请先将上游改为 HTTPS";
     if (!state.serviceHealthy) return "本地通道尚未就绪";
     if (!configReady()) return "等待 Turbo 完成配置";
     const codex = String(state.codexState).toLowerCase();
     const pending = {
       checking: "正在检查 Codex 状态",
+      assigned: "请在智能体中查看 Codex 的验证状态",
       restart_required: "需要重启 Codex 才会生效",
       waiting_start: "等待启动 Codex",
       restarting: "正在重启 Codex",
@@ -788,6 +793,8 @@
     const meta = [
       detailField("模型", requestModel(request)),
       detailField("思考强度", request.reasoningEffort || "—"),
+      request.origin ? detailField("智能体", window.TurboAgents?.names[request.origin.agent] || "—") : "",
+      request.origin ? detailField("上游", routing?.sourceName(request.origin.upstreamId) || "—") : "",
       detailField("请求端点", request.path || "—"),
       detailField("首帧/耗时", `${telemetry.formatDuration(request?.firstFrameMs ?? request?.first_frame_ms)} / ${telemetry.formatDuration(request?.durationMs ?? request?.duration_ms)}`),
       isWebSocket ? detailField("会话/连接", `${requestSessionSequence(threadId)} · ${requestConnectionSequence(request, threadId)}`) : "",
@@ -846,6 +853,8 @@
 
   function formatCodexState() {
     const labels = {
+      unavailable: "未接入",
+      assigned: "已配置 · 待验证",
       checking: "检查中",
       restart_required: "需要重启",
       waiting_start: "等待启动",
@@ -875,7 +884,7 @@
     const values = {
       "runtime-mode": invoke ? "DESKTOP" : "PREVIEW",
       "service-label": `${invoke ? "AI Cove" : "PREVIEW"} / ${starting ? "正在读取状态" : needsHttps ? "上游需要 HTTPS" : state.serviceHealthy ? "本地服务正常" : "本地服务异常"}`,
-      "service-title": starting ? "正在读取状态" : needsHttps ? "请将上游改为 HTTPS" : state.serviceHealthy ? "已连接并生效" : "通道未就绪",
+      "service-title": starting ? "正在读取状态" : state.serviceHealthy ? "本地通道可用" : "通道未就绪",
       endpoint: state.endpoint || "—",
       "config-state": formatConfigState(),
       "config-message": state.configMessage || "—",
@@ -916,7 +925,7 @@
       "websocket-runtime": !state.websocketEnabled ? "已关闭" : state.websocketVerified ? "已验证" : String(state.websocketState).toLowerCase() === "failed" ? "连接失败" : "待验证",
       "websocket-zstd-runtime": !state.websocketEnabled ? "已关闭" : state.websocketZstdVerified ? "已验证" : "待验证",
       "service-prerequisite": starting ? "检查中" : needsHttps ? "待调整" : state.serviceHealthy ? "正常" : "异常",
-      "config-prerequisite": starting ? "检查中" : configReady() ? "已生效" : formatConfigState(),
+      "config-prerequisite": starting ? "检查中" : formatConfigState(),
       "restart-prerequisite": formatCodexState(),
       "http-status": needsHttps ? "等待配置" : state.serviceHealthy ? "通道可用" : "通道不可用",
       "http-zstd-status": !state.compressionEnabled ? "已关闭" : state.compressionVerified ? "压缩已验证" : "等待验证",
@@ -974,6 +983,7 @@
       return state.serviceHealthy ? "verified" : configState === "starting" ? "waiting" : configState === "needs_https" ? "required" : "blocked";
     }
     if (key.startsWith("config")) {
+      if (standalone()) return "disabled";
       const configState = String(state.configState).toLowerCase();
       return configReady() ? "verified" : configState === "starting" ? "waiting" : configState === "needs_https" ? "required" : "blocked";
     }
@@ -1016,7 +1026,7 @@
         detail: state.technicalDetail,
       };
     }
-    if (!configReady()) {
+    if (!configReady() && !standalone()) {
       const retryable = ["blocked", "conflict", "error"].includes(configState)
         && !state.aiCoveUpstreamFixAvailable;
       const messages = {
@@ -1128,10 +1138,10 @@
       dock: Boolean(state.dockControlAvailable),
       "websocket-no-models": noWebsocketModels,
       "websocket-verification": !noWebsocketModels,
-      "non-ai-cove": !state.aiCoveUpstream && !state.aiCoveUpstreamFixAvailable,
+      "non-ai-cove": !standalone() && !state.aiCoveUpstream && !state.aiCoveUpstreamFixAvailable,
       "ai-cove-upstream": Boolean(state.aiCoveUpstreamFixAvailable),
       "confirm-non-ai-cove": configState === "warning" && !state.nonAiCoveConfirmed,
-      retry: !state.aiCoveUpstreamFixAvailable && (configState === "blocked" || configState === "needs_https" || (configState === "conflict" && !state.serviceHealthy)),
+      retry: !state.aiCoveUpstreamFixAvailable && (!standalone() || state.codexConfigPresent) && (configState === "blocked" || configState === "needs_https" || (configState === "conflict" && !state.serviceHealthy)),
       "install-update": ["available", "downloaded", "downloading", "installing", "error"].includes(updateState),
       "update-progress": ["downloading", "installing"].includes(updateState),
     };
@@ -1888,101 +1898,6 @@
     ], 680);
   }
 
-  function upstreamCandidates() {
-    const original = String(state.originalUpstream || "").trim();
-    return [
-      { value: AI_COVE_UPSTREAM, label: "固定 AI Cove" },
-      ...(original && original !== AI_COVE_UPSTREAM
-        ? [{ value: original, label: "接管前的原始 Codex 上游" }]
-        : []),
-    ];
-  }
-
-  function renderUpstreamDialog() {
-    const candidates = $("[data-upstream-candidates]");
-    if (!candidates) return;
-    const markup = upstreamCandidates().map(({ value, label }) =>
-      `<button class="c-upstream-candidate" type="button" data-upstream-candidate="${escapeHtml(value)}"><span>${escapeHtml(label)}</span><code>${escapeHtml(value)}</code></button>`,
-    ).join("");
-    if (markup === renderedUpstreamCandidateMarkup) return;
-    candidates.innerHTML = markup;
-    renderedUpstreamCandidateMarkup = markup;
-  }
-
-  function openUpstreamDialog(trigger = null) {
-    const dialog = $("[data-upstream-dialog]");
-    if (!dialog) return;
-    upstreamClickTimes = [];
-    upstreamDialogTrigger = trigger;
-    const field = $("[data-upstream-field]");
-    const error = $("[data-upstream-error]");
-    const keyField = $("[data-upstream-key-field]");
-    if (keyField) keyField.value = "";
-    if (field) field.value = state.upstream === "—" ? "" : String(state.upstream || "");
-    if (error) error.textContent = "";
-    renderUpstreamDialog();
-    dialog.hidden = false;
-    if (dialog.showModal) dialog.showModal();
-    else dialog.open = true;
-    field?.focus?.();
-    field?.select?.();
-  }
-
-  function closeUpstreamDialog({ restoreFocus = true } = {}) {
-    const dialog = $("[data-upstream-dialog]");
-    if (!dialog) return;
-    if (dialog.open && dialog.close) dialog.close();
-    dialog.hidden = true;
-    if (restoreFocus) upstreamDialogTrigger?.focus?.();
-    upstreamDialogTrigger = null;
-  }
-
-  async function saveUpstreamOverride() {
-    if (pendingAction) return;
-    const field = $("[data-upstream-field]");
-    const error = $("[data-upstream-error]");
-    const keyField = $("[data-upstream-key-field]");
-    const value = String(field?.value || "").trim();
-    const apiKey = String(keyField?.value || "").trim();
-    if (!value) {
-      if (error) error.textContent = "请输入上游地址。";
-      return;
-    }
-    pendingAction = "save-upstream";
-    const save = $("[data-action=\"save-upstream\"]");
-    if (save) {
-      save.disabled = true;
-      save.textContent = "切换中…";
-    }
-    try {
-      if (invoke) {
-        applyStatus(await invoke("set_upstream_override", { upstream: value }));
-        applyStatus(await invoke("set_api_key", { apiKey }));
-      } else {
-        applyPreviewAction("set_upstream_override", { upstream: value });
-        applyPreviewAction("set_api_key", { apiKey });
-      }
-      closeUpstreamDialog();
-    } catch (saveError) {
-      if (error) error.textContent = saveError instanceof Error ? saveError.message : String(saveError);
-      state.technicalDetail = saveError instanceof Error ? saveError.message : String(saveError);
-    } finally {
-      pendingAction = "";
-      if (save) {
-        save.disabled = false;
-        save.textContent = "保存并切换";
-      }
-      renderState();
-    }
-  }
-
-  function registerUpstreamClick(trigger, eventTime) {
-    const now = typeof eventTime === "number" && Number.isFinite(eventTime) ? eventTime : Date.now();
-    upstreamClickTimes = upstreamClickTimes.filter((timestamp) => now - timestamp <= UPSTREAM_TRIPLE_CLICK_WINDOW_MS);
-    upstreamClickTimes.push(now);
-    if (upstreamClickTimes.length >= 3) openUpstreamDialog(trigger);
-  }
-
   function openModelEditor(model, mode, sourceSlug = "") {
     const draftKey = `${mode}:${sourceSlug || model?.slug || "new"}`;
     const reuseDraft = editorDraftKey === draftKey && editorDraftDirty();
@@ -2456,7 +2371,7 @@
       button.disabled = !address || address === "—";
     });
     renderUpstreamMarker();
-    renderUpstreamDialog();
+    routing?.observe(state.recentRequests,state.serviceHealthy);
     renderUpdateCurrentMark();
     const updateProgress = Math.max(0, Math.min(100, Number(state.updateProgress) || 0));
     all("[data-state-progress]").forEach((target) => {
@@ -3532,7 +3447,9 @@
 
   function syncLiveRequests() {
     if (streamPaused) return;
+    const application = $("[data-live-agent]")?.value || "all";
     const nextRequests = (Array.isArray(state.recentRequests) ? state.recentRequests : [])
+      .filter(request => application === "all" || (request.origin?.agent || "manual") === application)
       .filter((request) => Number(request.id) > clearedThroughId)
       .slice(-100);
     const currentIds = new Set(displayedRequests.map((request) => String(request.id)));
@@ -3548,7 +3465,7 @@
     const recovering = request.failurePhase === "hybridIdle";
     const releaseRebuild = recovering && status === 1012 && request.failureReason === "service restarting";
     const failed = request.result === "error" && !recovering;
-    const route = REQUEST_ROUTE_LABELS[request.route];
+    const route = request.origin && request.route === "directHttp" && !request.compressed ? "HTTP" : REQUEST_ROUTE_LABELS[request.route];
     const protocol = isLocalBodyReadFailure(request) ? "HTTP" : route ?? request.transport;
     const networkIssue = isNetworkIssue(request);
     const detail = requestFailureDetail(request, { releaseRebuild, recovering });
@@ -3563,7 +3480,7 @@
             ? `${protocol} · ${requestFailureLabel(request)}`
             : route ?? (fallback ? `${request.transport} · 回退` : request.transport);
     const networkMarkup = requestDetailMarkup(request, detail, tooltipId, transportLabel);
-    const model = [requestModel(request), request.reasoningEffort].filter(Boolean).join(" · ");
+    const model = [window.TurboAgents?.names[request.origin?.agent], requestModel(request), request.reasoningEffort].filter(Boolean).join(" · ");
     const modelMarkup = `<code class="c-transport__detail c-request-model" tabindex="0" aria-describedby="${tooltipId}">${escapeHtml(model)}</code>`;
     const transfer = telemetry.formatBytePair(request.rawBytes, request.sentBytes);
     const saving = request.sentBytes > 0 ? telemetry.formatRate(request.rawBytes, request.sentBytes, { signed: true }) : "—";
@@ -3661,7 +3578,13 @@
     const range = Number($('[data-filter="range"]')?.value ?? 1_440);
     const transport = $('[data-filter="transport"]')?.value ?? "all";
     const result = $('[data-filter="result"]')?.value ?? "all";
-    const chart = telemetry.selectWindow(state.trafficWindows, range);
+    const agent = $('[data-filter="agent"]')?.value || 'all';
+    const source = $('[data-filter="upstream"]')?.value || 'all';
+    const windowsForFilter = agent === 'all' && source === 'all' ? state.trafficWindows : state.trafficWindows.map(w => ({
+      ...w, buckets: w.buckets.map(b => ({...b, series: b.series.filter(item =>
+        (agent === 'all' || (item.agent || 'manual') === agent) && (source === 'all' || item.upstreamId === source))}))
+    }));
+    const chart = telemetry.selectWindow(windowsForFilter, range);
     const buckets = chart?.buckets ?? [];
     const totals = telemetry.summarizeBuckets(buckets, transport, result);
     const speed = telemetry.estimateSpeed(buckets, transport, result);
@@ -3680,7 +3603,7 @@
     const transportLabel = transport === "all" ? "全部方式" : transport === "WS" ? "WebSocket" : "HTTP";
     const resultLabel = result === "all" ? "全部结果" : result === "success" ? "成功" : result === "fallback" ? "回退" : "失败";
     const summary = $("[data-stats-summary]");
-    if (summary) summary.textContent = `${RANGE_LABELS[range] ?? RANGE_LABELS[1440]} / ${transportLabel} / ${resultLabel}`;
+    if (summary) summary.textContent = [RANGE_LABELS[range] ?? RANGE_LABELS[1440], transportLabel, resultLabel, agent === 'all' ? '' : window.TurboAgents?.names[agent] || '手工与旧版', source === 'all' ? '' : routing?.sourceName(source)].filter(Boolean).join(' / ');
     const granularity = $("[data-stat-granularity]");
     if (granularity) granularity.textContent = telemetry.granularityLabel(chart?.bucketSeconds ?? 3_600);
 
@@ -3717,7 +3640,7 @@
     const windows = $("[data-stat-windows]");
     if (windows) {
       windows.innerHTML = ROLLING_WINDOWS.map((minutes) => {
-        const window = telemetry.selectWindow(state.trafficWindows, minutes);
+        const window = telemetry.selectWindow(windowsForFilter, minutes);
         const windowTotals = telemetry.summarizeBuckets(window?.buckets ?? [], transport, result);
         return `<article class="c-window-card"><header><span>${RANGE_LABELS[minutes]}</span><strong>${numberFormatter.format(windowTotals.requests)} 个请求</strong></header><div><p><span>请求数</span><strong>${numberFormatter.format(windowTotals.requests)}</strong></p><p><span>原始 → 发送</span><strong>${telemetry.formatBytes(windowTotals.rawBytes)} → ${telemetry.formatBytes(windowTotals.sentBytes)}</strong></p><p><span>节省率</span><strong>${telemetry.formatRate(windowTotals.rawBytes, windowTotals.sentBytes)}</strong></p></div></article>`;
       }).join("");
@@ -3783,13 +3706,6 @@
       state.upstream = "https://api.ai-cove.com/v1";
       state.configState = "managed";
       state.serviceHealthy = true;
-    }
-    if (command === "set_upstream_override") {
-      state.upstream = args.upstream;
-      state.aiCoveUpstream = isAiCoveUpstream(args.upstream);
-      state.configState = "managed";
-      state.serviceHealthy = true;
-      state.configMessage = "Preview：强制上游已生效，等待新的请求验证";
     }
     if (command === "confirm_non_ai_cove") state.nonAiCoveConfirmed = true;
     if (command === "reset_route_metrics") {
@@ -4444,6 +4360,10 @@
         renderState();
       },
     });
+    routing = window.TurboAgents?.bind({ invoke, navigate(view) {
+      selectTab("config");
+      selectConfigView(view, { focus:true });
+    }});
     state.tab = readTab();
     state.configView = readConfigView();
     syncLiveRequests();
@@ -4466,7 +4386,10 @@
         if (dialog.getAttribute("aria-busy") !== "true") closeModelDialog(dialog);
       });
     });
-    $("[data-upstream-dialog]")?.addEventListener?.("cancel", () => closeUpstreamDialog());
+    $("[data-live-agent]")?.addEventListener?.("change", () => {
+      syncLiveRequests();
+      renderLiveStream({animateNew:false});
+    });
     const terminal = $(".c-terminal__window");
     terminal?.addEventListener("animationend", (event) => {
       if (event.animationName === "c-request-arrival") event.target.classList.remove("is-new");
@@ -4493,42 +4416,14 @@
         void copyPlatformRequestId(requestCopy);
         return;
       }
-      if (!event.target?.closest?.("[data-upstream-trigger]")) upstreamClickTimes = [];
       const configView = event.target.closest?.('[data-config-view][role="tab"]');
       if (configView) {
         selectConfigView(configView.dataset.configView, { focus: true });
         return;
       }
-      const upstreamClose = event.target.closest?.("[data-upstream-dialog-close]");
-      if (upstreamClose) {
-        closeUpstreamDialog();
-        return;
-      }
-      const upstreamCandidate = event.target.closest?.("[data-upstream-candidate]");
-      if (upstreamCandidate) {
-        const field = $("[data-upstream-field]");
-        if (field) {
-          field.value = upstreamCandidate.dataset.upstreamCandidate || "";
-          field.focus?.();
-          field.select?.();
-        }
-        return;
-      }
-      const persistKey = event.target.closest?.('[data-action="persist-api-key"]');
-      if (persistKey) {
-        const key = String($('[data-upstream-key-field]')?.value || '').trim();
-        if (invoke) void invoke('persist_api_key', { apiKey: key }).then(applyStatus);
-        else applyPreviewAction('persist_api_key', { apiKey: key });
-        return;
-      }
-      const upstreamSave = event.target.closest?.('[data-action="save-upstream"]');
-      if (upstreamSave) {
-        void saveUpstreamOverride();
-        return;
-      }
-      const upstreamTrigger = event.target?.closest?.("[data-upstream-trigger]");
-      if (upstreamTrigger) {
-        registerUpstreamClick(upstreamTrigger, event.timeStamp);
+      if (event.target.closest?.("[data-upstream-trigger]")) {
+        selectTab("config");
+        selectConfigView("upstreams", {focus:true});
         return;
       }
       const dialogClose = event.target.closest?.("[data-model-dialog-close]");
