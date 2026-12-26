@@ -4,6 +4,7 @@
 #![allow(clippy::redundant_pub_crate)] // Private modules expose crate-scoped test seams.
 
 pub(crate) mod catalog;
+mod cc_switch;
 mod catalog_discovery;
 #[cfg(any(test, target_os = "windows"))]
 mod codex_desktop_windows;
