@@ -107,7 +107,7 @@
   function modelGroups(app, targets, catalog) {
     const assignments = targets.filter((target) => target.selection.agent === app.id);
     const configured = new Map(nativeModels(app).map((model) => [model.rawModelId, model]));
-    let defaultModel = app.native?.defaultModel;
+    let defaultModel = app.native?.defaultModel || app.inheritedDefault;
     let customOrder;
     for (const { selection, active, attached } of assignments) {
       if ((!active && !attached) || selection.upstreamId !== "ai-cove") continue;

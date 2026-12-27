@@ -98,6 +98,10 @@ impl Manager {
         })
     }
     pub(crate) fn rescan(&mut self) {
+        if self.problems.contains_key("references") {
+            self.recover();
+            self.resume();
+        }
         self.auto_connect(self.legacy_codex, self.skip_codex);
     }
     fn direct_agents(&self) -> Result<BTreeSet<Agent>> {
@@ -170,6 +174,9 @@ impl Manager {
             else {
                 continue;
             };
+            if self.waiting_for_recovery.contains(&agent) {
+                continue;
+            }
             let id = agent.native_id();
             let journal = self.client_journal(agent);
             if journal.is_file()
@@ -444,6 +451,7 @@ impl Manager {
         agent: Agent,
         docs: Vec<super::Document>,
     ) -> Result<FileRevisions> {
+        self.require_recovered(agent)?;
         let plans = docs
             .into_iter()
             .map(|doc| doc.prepare(&self.vault, false).map(|p| p.0))

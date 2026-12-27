@@ -117,11 +117,22 @@ impl ProviderSummary {
 
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct DefaultOptions {
+    missing_default: bool,
+    default_choices: Vec<String>,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(in crate::routing) struct Inspection {
     pub providers: Vec<ProviderSummary>,
     pub default_model: Option<String>,
-    pub missing_default: bool,
-    pub default_choices: Vec<String>,
+    // Used only to disclose an explicit change of provider in the default
+    // preview. Never treat this as an AI Cove model or removal candidate.
+    #[serde(skip)]
+    pub other_default: Option<String>,
+    #[serde(flatten)]
+    defaults: DefaultOptions,
     pub official_login: bool,
     pub external_key: bool,
     #[serde(skip)]
@@ -816,14 +827,17 @@ impl Agent {
         {
             reader.note_key("/OPENAI_API_KEY", key);
         }
-        if let Some((id, model)) = reader.selected
-            && reader
+        if let Some((id, model)) = reader.selected {
+            if reader
                 .output
                 .providers
                 .iter()
                 .any(|p| p.id == id && p.route.is_some())
-        {
-            reader.output.default_model = Some(model);
+            {
+                reader.output.default_model = Some(model);
+            } else if matches!(self, Self::Pi | Self::Mcode) && safe_label(&id) {
+                reader.output.other_default = Some(format!("{id}/{model}"));
+            }
         }
         reader.output
     }
@@ -879,8 +893,10 @@ impl Agent {
             .into_iter()
             .find(|f| f.name == "default")
         {
-            view.missing_default = field.missing;
-            view.default_choices = field.choices;
+            view.defaults = DefaultOptions {
+                missing_default: field.missing,
+                default_choices: field.choices,
+            };
         }
         Ok(view)
     }

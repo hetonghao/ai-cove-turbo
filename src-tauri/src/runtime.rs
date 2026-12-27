@@ -520,7 +520,10 @@ impl AppRuntime {
             routing.listen(&endpoint);
             routing.recover();
         }
-        if lock_mutex(&self.managed).is_none()
+        let recovery = lock_mutex(&self.routing).require_recovered(crate::routing::Agent::Codex);
+        if let Err(error) = recovery {
+            self.codex_blocked(&error);
+        } else if lock_mutex(&self.managed).is_none()
             && lock_mutex(&self.routing).codex_binding().is_none()
         {
             self.attach_codex().await;

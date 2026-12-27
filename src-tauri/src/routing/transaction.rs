@@ -269,6 +269,16 @@ pub(super) fn commit(journal: &Path, plans: &[Plan]) -> Result<()> {
     fs::remove_file(journal).map_err(|e| e.to_string())
 }
 
+// The paths are untrusted. Only use them to narrow an independently resolved
+// client file list before acquiring its native locks for recovery.
+pub(super) fn pending_paths(journal: &Path) -> Result<Vec<PathBuf>> {
+    Ok(read_json::<Pending>(journal)?
+        .into_iter()
+        .flat_map(|p| p.files)
+        .map(|f| f.path)
+        .collect())
+}
+
 pub(super) fn recover(journal: &Path, allowed: &[PathBuf]) -> Result<()> {
     enum At {
         Pre,

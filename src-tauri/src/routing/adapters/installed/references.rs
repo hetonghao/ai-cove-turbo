@@ -258,6 +258,9 @@ impl Inspection {
             let root = &config.value;
             let profile = text(root, &["/profile"]).filter(|id| safe_label(id));
             let active = profile.and_then(|id| root.get("profiles")?.get(id));
+            if root.get("profile").is_some() && active.is_none() {
+                return fields;
+            }
             let mut choices = self.direct_ids();
             if let Some(rows) = docs
                 .get(1)
@@ -291,9 +294,9 @@ impl Inspection {
                     continue;
                 }
                 let mut key = Vec::new();
-                if let Some(id) = profile
-                    && (local.is_some() || name == "default")
-                {
+                // Pin inherited choices to the active profile. The root may
+                // be used by a different provider or by other profiles.
+                if let Some(id) = profile {
                     key.extend(["profiles", id]);
                 }
                 key.extend_from_slice(path);

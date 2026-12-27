@@ -155,11 +155,15 @@ impl Ownership {
             })
     }
     pub(crate) fn cleanup(&self, vault: &Vault) {
-        for field in &self.fields {
-            if let Original::Protected(id) = &field.before {
-                let _ = vault.remove(id);
-            }
+        for id in self.backup_ids() {
+            let _ = vault.remove(id);
         }
+    }
+    pub(super) fn backup_ids(&self) -> impl Iterator<Item = &String> {
+        self.fields.iter().filter_map(|f| match &f.before {
+            Original::Protected(id) => Some(id),
+            _ => None,
+        })
     }
     // With several providers, the last one removed may not be the one that
     // created the file. Only inherit missing ancestors and structural defaults.
@@ -567,6 +571,18 @@ impl Document {
             .collect()
     }
     pub(crate) fn prepare(self, vault: &Vault, commit: bool) -> Result<(Plan, Ownership)> {
+        self.prepare_with(|id, value| {
+            if commit {
+                vault.set(id, &value.to_string())?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn prepare_with(
+        self,
+        mut backup: impl FnMut(&str, &Value) -> Result<()>,
+    ) -> Result<(Plan, Ownership)> {
         let after = if self.touched.is_empty() {
             self.bytes.clone()
         } else {
@@ -592,9 +608,7 @@ impl Document {
                 None => Original::Missing,
                 Some(v) if protected(&key) => {
                     let id = format!("previous-{}", random_id()?);
-                    if commit {
-                        vault.set(&id, &v.to_string())?;
-                    }
+                    backup(&id, v)?;
                     Original::Protected(id)
                 }
                 Some(v) => Original::Plain(v.clone()),

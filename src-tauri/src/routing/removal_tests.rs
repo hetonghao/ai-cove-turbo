@@ -34,6 +34,42 @@ fn confirm(app: &mut Manager, preview: &CandidateRemovalPreview, agents: &[Agent
 }
 
 #[test]
+fn pi_repair_does_not_delete_a_namesake_on_a_second_cove_provider() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let mut app = prepared(home)?;
+    let file = ".pi/agent/settings.json";
+    put(
+        home,
+        file,
+        r#"{"defaultProvider":"first","defaultModel":"writer"}"#,
+    )?;
+    let models = ".pi/agent/models.json";
+    put(
+        home,
+        models,
+        r#"{"providers":{"first":{"baseUrl":"https://api.ai-cove.com/v1","models":[{"id":"reviewer"}]},"second":{"baseUrl":"https://api.ai-cove.com/v1","models":[{"id":"writer"}]}}}"#,
+    )?;
+    app.auto_connect(false, false);
+    let before = fs::read(home.join(models))?;
+    let view = json!(app.preview_removing_model(Agent::Pi, "writer", None, &Default::default())?);
+    let key = field(&view, "/references/0/key")?.as_str().ok_or("key")?;
+    assert_eq!(view["references"][0]["missing"], true);
+    let preview = app.preview_removing_model(
+        Agent::Pi,
+        "writer",
+        None,
+        &[(key.into(), "reviewer".into())].into(),
+    )?;
+    assert_eq!(json!(preview)["files"], json!([home.join(file)]));
+    app.apply_model_removal(&preview.ticket)?;
+    assert_eq!(read(home, file)?["defaultModel"], "reviewer");
+    assert_eq!(fs::read(home.join(models))?, before);
+    app.shutdown()?;
+    Ok(())
+}
+
+#[test]
 fn stale_pi_default_is_repairable_without_recreating_a_model() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let home = tmp.path();
@@ -214,6 +250,43 @@ fn manual_opencode_replaces_default_and_role_without_losing_the_assignment() -> 
 }
 
 #[test]
+fn stale_opencode_model_needs_both_default_and_role_choices() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let mut app = prepared(tmp.path())?;
+    let file = ".config/opencode/opencode.json";
+    let original = r#"{"provider":{"cove":{"options":{"baseURL":"https://api.ai-cove.com/v1"},"models":{"reviewer":{}}}},"model":"cove/writer","agent":{"plan":{"model":"cove/writer"}}}"#;
+    put(tmp.path(), file, original)?;
+    let initial = json!(deleting(&mut app, &["writer"])?);
+    let refs = field(&initial, "/agents/opencode/references")?
+        .as_array()
+        .ok_or("references")?;
+    assert_eq!(refs.len(), 2);
+    let selection = choose(&app, Agent::Opencode)?;
+    let mut picks = std::collections::BTreeMap::new();
+    for (index, r) in refs.iter().enumerate() {
+        picks.insert(
+            r["key"].as_str().ok_or("ref")?.to_owned(),
+            "reviewer".to_owned(),
+        );
+        let ids = selection.model_ids.iter().take(1).cloned().collect();
+        let preview = app.preview_replacing_candidates(selection.revision, ids, &picks)?;
+        if index == 0 {
+            assert_eq!(json!(preview)["agents"]["opencode"]["models"], json!([]));
+            assert!(confirm(&mut app, &preview, &[Agent::Opencode]).is_err());
+            assert_eq!(fs::read_to_string(tmp.path().join(file))?, original);
+        } else {
+            confirm(&mut app, &preview, &[Agent::Opencode])?;
+            assert_eq!(read(tmp.path(), file)?["model"], "cove/reviewer");
+            assert_eq!(
+                read(tmp.path(), file)?["agent"]["plan"]["model"],
+                "cove/reviewer"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn native_opencode_role_replacement_respects_provider_and_custom_roles() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let home = tmp.path();
@@ -297,6 +370,50 @@ fn native_default_matrix_updates_the_same_defaults_used_by_the_client_adapters()
         assert_eq!(app.state().catalog.models.len(), 2);
         app.shutdown()?;
     }
+    Ok(())
+}
+
+#[test]
+fn interrupted_reference_edits_wait_for_the_affected_client_lock() -> TestResult {
+    use super::super::transaction::{Plan, crash_after_first_file};
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let mut app = prepared(home)?;
+    let unrelated = app.preview(&choose(&app, Agent::Opencode)?)?;
+    let id = app.apply(&unrelated.ticket)?;
+    app.shutdown()?;
+    let mut app = Manager::new(home.into(), &home.join("data"));
+    app.listen("http://127.0.0.1:34910/v1");
+    let pi = ".pi/agent/settings.json";
+    let mcode = ".minimax/config.yaml";
+    put(home, pi, r#"{"defaultModel":"writer"}"#)?;
+    put(home, mcode, "defaultModel: custom_provider:mine/writer\n")?;
+    let plans = [pi, mcode].map(|file| {
+        let path = home.join(file);
+        let old = fs::read_to_string(&path).unwrap();
+        let next = old.replace("writer", "reviewer");
+        Plan::new(path, Some(old.into_bytes()), Some(next.into_bytes()))
+    });
+    let journal = home.join("data/routing/reference-edits.json");
+    crash_after_first_file(&journal, &plans)?;
+    let lock = home.join(".minimax/config.yaml.lock");
+    fs::create_dir(&lock)?;
+    app.recover();
+    assert!(journal.is_file() && lock.is_dir());
+    let state = json!(app.state());
+    assert!(
+        state["targets"]
+            .as_array()
+            .ok_or("targets")?
+            .iter()
+            .any(|target| target["id"] == id)
+    );
+    assert!(fs::read_to_string(home.join(mcode))?.contains("mine/writer"));
+    fs::remove_dir(lock)?;
+    app.rescan();
+    assert!(!journal.exists());
+    assert!(fs::read_to_string(home.join(mcode))?.contains("mine/reviewer"));
+    assert_eq!(read(home, pi)?["defaultModel"], "reviewer");
     Ok(())
 }
 
@@ -453,6 +570,33 @@ fn shared_pi_reference_and_two_sources_commit_as_one_edit() -> TestResult {
 }
 
 #[test]
+fn setting_pi_default_previews_the_actual_external_provider_without_exposing_credentials()
+-> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let mut app = prepared(home)?;
+    let file = ".pi/agent/settings.json";
+    put(
+        home,
+        file,
+        r#"{"defaultProvider":"outside","defaultModel":"writer","extra":"private-fixture"}"#,
+    )?;
+    put(
+        home,
+        ".pi/agent/models.json",
+        r#"{"providers":{"cove":{"baseUrl":"https://api.ai-cove.com/v1","models":[{"id":"writer"}]}}}"#,
+    )?;
+    let preview = app.preview_default_model(Agent::Pi, "writer", None)?;
+    let view = json!(preview);
+    assert_eq!(view["previousDefault"], "outside/writer");
+    assert!(!view.to_string().contains("private-fixture"));
+    assert_eq!(read(home, file)?["defaultProvider"], "outside");
+    app.apply_default_model(&preview.ticket)?;
+    assert_eq!(read(home, file)?["defaultProvider"], "cove");
+    Ok(())
+}
+
+#[test]
 fn set_default_is_scoped_previewed_and_blocks_stale_or_foreign_models() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let home = tmp.path();
@@ -498,8 +642,60 @@ fn set_default_is_scoped_previewed_and_blocks_stale_or_foreign_models() -> TestR
 }
 
 #[test]
+fn codex_profile_replacement_does_not_rewrite_inherited_vendor_roles() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let mut app = prepared(home)?;
+    let path = ".codex/config.toml";
+    let catalog = crate::catalog::fixed_catalog_path(home);
+    put(
+        home,
+        path,
+        &format!(
+            "profile='cove'\nmodel_provider='outside'\nreview_model='writer'\nmodel_catalog_json='{}'\n[agents]\ndefault_subagent_model='writer'\n[profiles.cove]\nmodel_provider='here'\nmodel='reviewer'\n[model_providers.here]\nbase_url='https://api.ai-cove.com/v1'\n[model_providers.outside]\nbase_url='https://vendor.example/v1'\n",
+            catalog.display()
+        ),
+    )?;
+    put(
+        home,
+        ".codex/model-catalogs/ai_cove_turbo.json",
+        r#"{"models":[{"slug":"writer"},{"slug":"reviewer"}]}"#,
+    )?;
+    let preview = app.preview_removing_model(Agent::Codex, "writer", None, &Default::default())?;
+    let view = json!(preview);
+    let picks = view["references"]
+        .as_array()
+        .ok_or("refs")?
+        .iter()
+        .map(|r| (r["key"].as_str().unwrap().to_owned(), "reviewer".into()))
+        .collect();
+    let change = app.preview_removing_model(Agent::Codex, "writer", None, &picks)?;
+    app.apply_model_removal(&change.ticket)?;
+    let cfg = fs::read_to_string(home.join(path))?.parse::<toml_edit::DocumentMut>()?;
+    assert_eq!(cfg["review_model"].as_str(), Some("writer"));
+    assert_eq!(
+        cfg["agents"]["default_subagent_model"].as_str(),
+        Some("writer")
+    );
+    assert_eq!(
+        cfg["profiles"]["cove"]["review_model"].as_str(),
+        Some("reviewer")
+    );
+    assert_eq!(
+        cfg["profiles"]["cove"]["agents"]["default_subagent_model"].as_str(),
+        Some("reviewer")
+    );
+    Ok(())
+}
+
+#[test]
 fn replacing_an_assigned_codex_default_keeps_the_original_provider_default_for_release()
 -> TestResult {
+    check_codex_assignment_default(true)?;
+    check_codex_assignment_default(false)
+}
+
+fn check_codex_assignment_default(explicit: bool) -> TestResult {
     let tmp = tempfile::tempdir()?;
     let home = tmp.path();
     let mut app = prepared(home)?;
@@ -515,7 +711,9 @@ fn replacing_an_assigned_codex_default_keeps_the_original_provider_default_for_r
     }
     app.save_candidates(1, rows)?;
     let mut request = choose(&app, Agent::Codex)?;
-    request.default_id = request.model_ids.first().cloned();
+    if explicit {
+        request.default_id = request.model_ids.first().cloned();
+    }
     let p = app.preview(&request)?;
     let id = app.apply(&p.ticket)?;
     let view = json!(deleting(&mut app, &["writer"])?);

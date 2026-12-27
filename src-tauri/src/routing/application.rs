@@ -134,6 +134,7 @@ pub(crate) struct Manager {
     previews: BTreeMap<String, PendingPreview>,
     removal: Option<removal::PendingRemoval>,
     staged_edits: Option<removal::StagedEdits>,
+    waiting_for_recovery: std::collections::BTreeSet<Agent>,
     key_notes: BTreeMap<Agent, String>,
     problems: BTreeMap<String, String>,
 }
@@ -190,6 +191,7 @@ impl Manager {
             previews: BTreeMap::new(),
             removal: None,
             staged_edits: None,
+            waiting_for_recovery: std::collections::BTreeSet::new(),
             key_notes: BTreeMap::new(),
             problems,
         }
@@ -354,6 +356,16 @@ impl Manager {
                 .targets
                 .get(&native_id)
                 .is_some_and(|r| !r.selection.native);
+            if assigned
+                && agent == Agent::Codex
+                && let Some(receipt) = self
+                    .targets
+                    .get(&native_id)
+                    .filter(|r| !r.files.is_empty() && r.selection.default_id.is_none())
+            {
+                row["inheritedDefault"] =
+                    json!(self.assigned_default(&receipt.selection).ok().flatten());
+            }
             if !assigned {
                 if let Some(binding) = self.registry.find(&native_id) {
                     row["nativeVersion"] = json!(binding.version);
@@ -361,6 +373,9 @@ impl Manager {
                 row["modeProblem"] = json!(self.problems.get(&native_id));
             }
             row["keyNotice"] = json!(self.key_notes.get(&agent));
+            if self.waiting_for_recovery.contains(&agent) {
+                row["error"] = json!(self.problems.get("references"));
+            }
             row["keySource"] = json!(if self.sources.agent_keys.contains_key(&agent) {
                 "agent"
             } else if global_key {
@@ -412,6 +427,9 @@ impl Manager {
         }
     }
     pub(crate) fn save_candidates(&mut self, revision: u64, models: Vec<Candidate>) -> Result<()> {
+        if let Some(problem) = self.problems.get("references") {
+            return Err(problem.clone());
+        }
         for row in &models {
             if row.upstream_id != "legacy" {
                 self.sources.get(&row.upstream_id)?;

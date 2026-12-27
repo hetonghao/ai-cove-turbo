@@ -8,6 +8,7 @@ pub(super) type Edits = BTreeMap<String, Edit>;
 pub(super) struct Edit {
     pub from: Option<String>,
     pub to: String,
+    pub missing: bool,
 }
 
 #[derive(Serialize)]
@@ -27,8 +28,9 @@ impl Reference {
     pub(super) fn selected(
         references: &[Self],
         choices: &BTreeMap<String, String>,
-    ) -> Result<Edits> {
+    ) -> Result<(Edits, BTreeSet<String>)> {
         let mut edits = Edits::new();
+        let mut protected = BTreeSet::new();
         for reference in references {
             if let Some(to) = choices.get(&reference.key) {
                 if !reference.choices.contains(to) {
@@ -39,11 +41,14 @@ impl Reference {
                     Edit {
                         from: Some(reference.model_id.clone()),
                         to: to.clone(),
+                        missing: reference.missing,
                     },
                 );
+            } else {
+                protected.insert(reference.model_id.clone());
             }
         }
-        Ok(edits)
+        Ok((edits, protected))
     }
 }
 
@@ -93,6 +98,60 @@ impl Selection {
 }
 
 impl Manager {
+    pub(in crate::routing::application) fn assigned_default(
+        &self,
+        selection: &Selection,
+    ) -> Result<Option<String>> {
+        let mut effective = selection.clone();
+        if effective.default_id.is_none() {
+            self.include_inherited_codex(&mut effective, None)?;
+        }
+        effective
+            .default_id
+            .as_ref()
+            .map(|id| effective.model(id).map(|m| m.raw_model_id.clone()))
+            .transpose()
+    }
+
+    // A Codex assignment can inherit a root default or role. Resolve the live
+    // reference for previews, but only claim fields explicitly being changed.
+    pub(super) fn include_inherited_codex(
+        &self,
+        selection: &mut Selection,
+        requested: Option<&Edits>,
+    ) -> Result<()> {
+        if selection.agent != Agent::Codex
+            || selection.native
+            || requested.is_some_and(Edits::is_empty)
+        {
+            return Ok(());
+        }
+        let docs = selection.documents(&self.home, false)?;
+        let local = self.endpoint.as_deref().ok_or(STALE)?;
+        let info = Agent::Codex.inspect_documents(&docs, local, false);
+        for field in info.model_fields(Agent::Codex, &docs) {
+            let Some(current) = field.current else {
+                continue;
+            };
+            let Some(model) = selection.models.iter().find(|m| m.raw_model_id == current) else {
+                continue;
+            };
+            if field.name == "default" {
+                if selection.default_id.is_none()
+                    && requested.is_none_or(|e| e.contains_key("default"))
+                {
+                    selection.default_id = Some(model.candidate_id.clone());
+                }
+            } else if requested.is_none_or(|e| e.contains_key(&format!("role:{}", field.name))) {
+                selection
+                    .roles
+                    .entry(field.name)
+                    .or_insert_with(|| model.candidate_id.clone());
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn removal_references(
         &self,
         agent: Agent,
@@ -131,13 +190,14 @@ impl Manager {
             });
         };
         if let Some(id) = target {
-            let selection = &self.targets.get(id).ok_or(STALE)?.selection;
+            let mut selection = self.targets.get(id).ok_or(STALE)?.selection.clone();
             if selection.agent != agent
                 || selection.native
                 || selection.upstream_id != super::PRESET
             {
                 return Err(STALE.into());
             }
+            self.include_inherited_codex(&mut selection, None)?;
             let scope = selection.project.as_ref().map_or_else(
                 || "手动分配".to_owned(),
                 |p| format!("项目 · {}", p.display()),

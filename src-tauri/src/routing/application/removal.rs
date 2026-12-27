@@ -74,16 +74,11 @@ impl Manager {
             return Err("请在客户端内更改默认模型。".into());
         }
         let previous_default = if let Some(id) = target_id {
-            let selection = &self.targets.get(id).ok_or(STALE)?.selection;
-            selection
-                .default_id
-                .as_ref()
-                .map(|key| selection.model(key).map(|m| m.raw_model_id.clone()))
-                .transpose()?
+            self.assigned_default(&self.targets.get(id).ok_or(STALE)?.selection)?
         } else {
-            agent
-                .inspection(&self.home, self.endpoint.as_deref().ok_or(STALE)?, false)?
-                .default_model
+            let info =
+                agent.inspection(&self.home, self.endpoint.as_deref().ok_or(STALE)?, false)?;
+            info.default_model.or(info.other_default)
         };
         if previous_default.as_deref() == Some(model) {
             return Err("已经是默认模型。".into());
@@ -93,6 +88,7 @@ impl Manager {
             references::Edit {
                 from: None,
                 to: model.to_owned(),
+                missing: false,
             },
         )]
         .into();
@@ -147,11 +143,11 @@ impl Manager {
     ) -> Result<RemovalPreview> {
         self.removal = None;
         let references = self.removal_references(agent, target_id, &[model].into())?;
-        let edits = references::Reference::selected(&references, replacements)?;
+        let (edits, protected) = references::Reference::selected(&references, replacements)?;
         if replacements.len() != edits.len() {
             return Err(STALE.into());
         }
-        if edits.len() != references.len() {
+        if !protected.is_empty() {
             return Ok(RemovalPreview {
                 ticket: String::new(),
                 references,
@@ -242,6 +238,7 @@ impl Manager {
         edits: &Edits,
     ) -> Result<Selection> {
         let mut next = saved.selection.clone();
+        self.include_inherited_codex(&mut next, Some(edits))?;
         next.redirect_references(edits)?;
         if !models.is_empty() {
             // Check references in the projected client, not the independent
@@ -305,31 +302,31 @@ impl Manager {
         edits: &Edits,
     ) -> Result<(Vec<Document>, usize)> {
         let local = self.endpoint.as_deref().ok_or("本机通道尚未启动")?;
-        let mut docs = if let Some(r) = prior {
-            if !r.selection.native
+        // A missing Pi default belongs to the configured provider, even if
+        // another provider still has a model with exactly the same ID.
+        let retained;
+        let models = if agent == Agent::Pi
+            && let Some(repair) = edits.get("default").filter(|e| e.missing)
+        {
+            retained = models
+                .iter()
+                .filter(|id| repair.from.as_ref() != Some(*id))
+                .cloned()
+                .collect::<Vec<_>>();
+            retained.as_slice()
+        } else {
+            models
+        };
+        if let Some(r) = prior
+            && (!r.selection.native
                 || r.files.is_empty()
-                || self.registry.find(&r.selection.id()).is_none()
-            {
-                return Err("接入状态已变化，请先处理接入问题并重新检测。".into());
-            }
-            // A preference-only edit uses the live files so it cannot rewrite
-            // the client's connection, read its previous key or rotate a token.
-            let mut live = agent.native_documents(&self.home, false)?;
-            if let Some(stage) = &self.staged_edits {
-                stage.overlay(&mut live)?;
-            }
-            let missing_pi_default = agent == Agent::Pi
-                && !edits.is_empty()
-                && !agent
-                    .inspect_documents(&live, local, false)
-                    .providers
-                    .iter()
-                    .any(|p| p.route.is_some() && p.models.iter().any(|id| models.contains(id)));
-            if models.is_empty() || missing_pi_default {
-                live
-            } else {
-                self.docs(&r.selection, false)?.0
-            }
+                || self.registry.find(&r.selection.id()).is_none())
+        {
+            return Err("接入状态已变化，请先处理接入问题并重新检测。".into());
+        }
+        // A preference-only edit leaves the client's connection and key alone.
+        let mut docs = if let Some(r) = prior.filter(|_| !models.is_empty()) {
+            self.docs(&r.selection, false)?.0
         } else {
             let mut docs = agent.native_documents(&self.home, false)?;
             if let Some(stage) = &self.staged_edits {

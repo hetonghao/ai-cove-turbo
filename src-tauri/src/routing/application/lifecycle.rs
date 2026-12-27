@@ -29,6 +29,7 @@ impl Manager {
         self.root.join("intent").join(format!("{id}.json"))
     }
     fn write_target(&mut self, receipt: Receipt, mut plans: Vec<Plan>) -> Result<FileRevisions> {
+        self.require_recovered(receipt.selection.agent)?;
         let id = receipt.selection.id();
         let path = self.target_path(&id);
         let bytes = serde_json::to_vec_pretty(&receipt).map_err(|e| e.to_string())?;
@@ -138,7 +139,15 @@ impl Manager {
         let mut plans = vec![];
         let mut files: Vec<Ownership> = vec![];
         for doc in docs {
-            match doc.prepare(&self.vault, true) {
+            let prepared = if let Some(stage) = &mut self.staged_edits {
+                doc.prepare_with(|id, value| {
+                    stage.backup(id, value);
+                    Ok(())
+                })
+            } else {
+                doc.prepare(&self.vault, true)
+            };
+            match prepared {
                 Ok((plan, mut owned)) => {
                     for peer in self
                         .targets
@@ -152,8 +161,10 @@ impl Manager {
                     files.push(owned);
                 }
                 Err(e) => {
-                    for f in files {
-                        f.cleanup(&self.vault);
+                    if self.staged_edits.is_none() {
+                        for f in files {
+                            f.cleanup(&self.vault);
+                        }
                     }
                     return Err(e);
                 }
@@ -353,12 +364,24 @@ impl Manager {
         }
         Ok(())
     }
-    pub(crate) fn recover(&mut self) {
-        if let Err(error) = self.recover_reference_edits() {
-            self.problems.insert("references".into(), error);
-            return;
+    pub(crate) fn require_recovered(&self, agent: super::Agent) -> Result<()> {
+        if self.waiting_for_recovery.contains(&agent) {
+            return Err(self
+                .problems
+                .get("references")
+                .cloned()
+                .unwrap_or_else(|| "该智能体仍在等待配置恢复。".into()));
         }
-        self.problems.remove("references");
+        Ok(())
+    }
+
+    pub(crate) fn recover(&mut self) {
+        let retrying = std::mem::take(&mut self.waiting_for_recovery);
+        if let Err(error) = self.recover_reference_edits() {
+            self.pause_reference_edits(&error);
+        } else {
+            self.problems.remove("references");
+        }
         for folder in ["intent", "targets"] {
             let dir = self.root.join(folder);
             let entries = match fs::read_dir(&dir) {
@@ -379,19 +402,21 @@ impl Manager {
                 };
                 let result = (|| -> Result<()> {
                     transaction::guard_path(&path)?;
-                    if folder == "intent" {
-                        let intent: Receipt = read_json(&path)?.ok_or("恢复记录丢失")?;
-                        if intent.schema_version != 1 || intent.selection.id() != id {
-                            return Err("恢复目标不匹配".into());
-                        }
-                        self.targets
-                            .entry(id.into())
-                            .or_insert_with(|| intent.clone());
-                        return self.recover_intent(&intent);
-                    }
                     let saved: Receipt = read_json(&path)?.ok_or("配置记录丢失")?;
                     if saved.schema_version != 1 || saved.selection.id() != id {
                         return Err("无法识别接入记录，已保留原文件".into());
+                    }
+                    let agent = saved.selection.agent;
+                    if self.waiting_for_recovery.contains(&agent)
+                        || (!retrying.is_empty() && !retrying.contains(&agent))
+                    {
+                        return Ok(());
+                    }
+                    if folder == "intent" {
+                        self.targets
+                            .entry(id.into())
+                            .or_insert_with(|| saved.clone());
+                        return self.recover_intent(&saved);
                     }
                     let active = !saved.files.is_empty();
                     let custom = saved.selection.upstream_id != crate::routing::PRESET;
@@ -455,6 +480,7 @@ impl Manager {
             .iter()
             .filter(|(id, r)| {
                 !r.selection.native
+                    && !self.waiting_for_recovery.contains(&r.selection.agent)
                     && !self.prefers_direct(r.selection.agent)
                     && r.resume
                     && !self.problems.contains_key(*id)

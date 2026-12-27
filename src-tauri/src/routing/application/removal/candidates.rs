@@ -88,10 +88,20 @@ impl Manager {
     ) -> Result<(AgentPreview, Vec<Change>)> {
         let mut summary = AgentPreview::default();
         let mut proposed = Vec::new();
-        for (target, models) in self.related_sources(agent, selected) {
+        for (target, mut models) in self.related_sources(agent, selected) {
             let references = self.removal_references(agent, target.as_deref(), selected)?;
-            let edits = Reference::selected(&references, replacements)?;
+            let (edits, protected) = Reference::selected(&references, replacements)?;
             summary.references.extend(references);
+            for model in protected {
+                summary.blocked.insert(
+                    model,
+                    "默认模型或角色仍在使用这个模型，请先更换所有引用。".into(),
+                );
+            }
+            models.retain(|id| !summary.blocked.contains_key(id));
+            if models.is_empty() {
+                continue;
+            }
             let plan = self.plan_removal(agent, &models, target.as_deref(), &edits);
             if let Err(reason) = &plan {
                 // A default or role protects that model across all sources of
@@ -152,6 +162,9 @@ impl Manager {
         replacements: &BTreeMap<String, String>,
     ) -> Result<CandidateRemovalPreview> {
         self.removal = None;
+        if let Some(problem) = self.problems.get("references") {
+            return Err(problem.clone());
+        }
         let catalog = self.catalog()?;
         catalog.check_current(&self.root.join("candidates.json"))?;
         let selected: BTreeSet<_> = catalog

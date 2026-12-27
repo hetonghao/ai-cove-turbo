@@ -53,6 +53,32 @@ fn references(root: &Value, provider: &str, model: &str) -> bool {
         let value = s.trim().trim_start_matches("custom_provider:");
         value == model || value == qualified
     };
+    // A Codex profile can override a role inherited from a different root
+    // provider. Keep checking every other field and every other profile.
+    let mut effective;
+    let root = if let Some(profile) =
+        text(root, &["/profile"]).and_then(|name| root.get("profiles")?.get(name))
+        && text(profile, &["/model_provider"]) == Some(provider)
+        && let Some(other) = text(root, &["/model_provider"]).filter(|id| *id != provider)
+        && let Some(url) = root
+            .get("model_providers")
+            .and_then(|p| p.get(other))
+            .and_then(|p| text(p, &["/base_url"]))
+        && url.starts_with("https://")
+        && !super::is_cove_address(url)
+    {
+        effective = root.clone();
+        for path in ["/model", "/review_model", "/agents/default_subagent_model"] {
+            if profile.pointer(path).is_some_and(Value::is_string)
+                && let Some(value) = effective.pointer_mut(path)
+            {
+                *value = Value::Null;
+            }
+        }
+        &effective
+    } else {
+        root
+    };
     walk(root, &matches, false, provider)
         || text(root, &["/models/defaultModelId"]).is_some_and(matches)
 }
