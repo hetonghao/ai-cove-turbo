@@ -714,7 +714,11 @@ async fn codex_upgrade_recognizes_key_only_auth_without_modifying_the_login() ->
         .ok_or("未接管")?;
     assert_eq!(binding.source.owner, Some(Agent::Codex));
     assert_eq!(
-        app.registry.local_headers(Some(Agent::Codex)).await?["authorization"],
+        app.registry
+            .local_headers(Some(Agent::Codex))
+            .await?
+            .get("authorization")
+            .ok_or("authorization")?,
         "Bearer sk-codex-fixture"
     );
     assert!(app.registry.local_headers(None).await.is_err());
@@ -743,14 +747,12 @@ fn codex_key_only_login_requires_an_unambiguous_cove_provider() -> Result<()> {
         config,
         &json!({"auth_mode":"apiKey", "OPENAI_API_KEY":"sk-fixture-key"})
     )?);
-    for extra in [
-        json!({"auth_mode":"chatgpt"}),
-        json!({"auth_mode":null}),
-        json!({"tokens":{"access_token":"oauth-fixture"}}),
-        json!({"OPENAI_BASE_URL":"https://example.org/v1"}),
+    for auth in [
+        json!({"OPENAI_API_KEY":"sk-fixture-key", "auth_mode":"chatgpt"}),
+        json!({"OPENAI_API_KEY":"sk-fixture-key", "auth_mode":null}),
+        json!({"OPENAI_API_KEY":"sk-fixture-key", "tokens":{"access_token":"oauth-fixture"}}),
+        json!({"OPENAI_API_KEY":"sk-fixture-key", "OPENAI_BASE_URL":"https://example.org/v1"}),
     ] {
-        let mut auth = extra;
-        auth["OPENAI_API_KEY"] = key["OPENAI_API_KEY"].clone();
         assert!(!inspect(config, &auth)?);
     }
     for example in [
@@ -1407,7 +1409,12 @@ experimental_bearer_token = "PROXY_MANAGED"
         assert!(route.accepts(cached), "T3 仍持有重启前的令牌");
         assert!(!route.accepts("PROXY_MANAGED") && !route.accepts("turbo_local_invalid"));
         assert_eq!(
-            route.authorize().await.map_err(|()| "auth")?["authorization"],
+            route
+                .authorize()
+                .await
+                .map_err(|()| "auth")?
+                .get("authorization")
+                .ok_or("authorization")?,
             "Bearer sk-fixture-1"
         );
     }
@@ -1489,7 +1496,7 @@ experimental_bearer_token = "PROXY_MANAGED"
             .ok_or("custom")?;
         let expected = format!("{active}[model_providers.custom]{external}");
         let config = match scenario {
-            "returned" => expected.clone(),
+            "returned" => expected,
             "still-managed" => format!("{current}[model_providers.custom]{external}"),
             "partial-custom" => format!(
                 "{active}[model_providers.custom]{}",

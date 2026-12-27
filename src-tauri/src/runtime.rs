@@ -3177,6 +3177,33 @@ supports_websockets = false
         Ok(())
     }
 
+    fn codex_restart_config(local: &str) -> String {
+        format!(
+            r#"model_provider = "ai-cove"
+model = "writer"
+[model_providers.ai-cove]
+base_url = "https://api.ai-cove.com/v1"
+wire_api = "responses"
+env_key = "TEST_CODEX_KEY"
+[model_providers.custom]
+base_url = "{local}"
+wire_api = "responses"
+experimental_bearer_token = "PROXY_MANAGED"
+"#
+        )
+    }
+
+    fn codex_provider_token<'a>(
+        config: &'a toml_edit::DocumentMut,
+        provider: &str,
+    ) -> Option<&'a str> {
+        config
+            .get("model_providers")?
+            .get(provider)?
+            .get("experimental_bearer_token")?
+            .as_str()
+    }
+
     #[tokio::test]
     async fn codex_runtime_restart_keeps_a_running_t3_client_authorized()
     -> Result<(), Box<dyn Error>> {
@@ -3197,28 +3224,14 @@ supports_websockets = false
         };
         fs::write(
             &cfg,
-            format!(
-                r#"model_provider = "ai-cove"
-model = "writer"
-[model_providers.ai-cove]
-base_url = "https://api.ai-cove.com/v1"
-wire_api = "responses"
-env_key = "TEST_CODEX_KEY"
-[model_providers.custom]
-base_url = "http://127.0.0.1:{port}/v1"
-wire_api = "responses"
-experimental_bearer_token = "PROXY_MANAGED"
-"#
-            ),
+            codex_restart_config(&format!("http://127.0.0.1:{port}/v1")),
         )?;
         let first = make();
         lock_mutex(&first.routing)
             .set_key(Some(crate::routing::Agent::Codex), Some("sk-fixture"))?;
         first.initialize().await;
         let config = fs::read_to_string(&cfg)?.parse::<toml_edit::DocumentMut>()?;
-        let cached = config["model_providers"]["custom"]["experimental_bearer_token"]
-            .as_str()
-            .ok_or("token")?;
+        let cached = codex_provider_token(&config, "custom").ok_or("token")?;
         assert!(cached.starts_with(crate::routing::LOCAL_PREFIX));
         first.shutdown().await?;
         drop(first);
@@ -3256,22 +3269,7 @@ experimental_bearer_token = "PROXY_MANAGED"
             .local_addr()?
             .port();
         let local = format!("http://127.0.0.1:{port}/v1");
-        fs::write(
-            &config_path,
-            format!(
-                r#"model_provider = "ai-cove"
-model = "writer"
-[model_providers.ai-cove]
-base_url = "https://api.ai-cove.com/v1"
-wire_api = "responses"
-env_key = "TEST_CODEX_KEY"
-[model_providers.custom]
-base_url = "{local}"
-wire_api = "responses"
-experimental_bearer_token = "PROXY_MANAGED"
-"#
-            ),
-        )?;
+        fs::write(&config_path, codex_restart_config(&local))?;
         let paths = RuntimePaths {
             config_path: config_path.clone(),
             data_dir,
@@ -3321,8 +3319,9 @@ experimental_bearer_token = "PROXY_MANAGED"
         assert!(binding.authorize().await.is_ok());
         assert_eq!(runtime.status().await.config_state, "managed");
         let inventory = serde_json::to_value(lock_mutex(&runtime.routing).refresh())?;
-        let row = inventory["agents"]
-            .as_array()
+        let row = inventory
+            .get("agents")
+            .and_then(serde_json::Value::as_array)
             .ok_or("agents")?
             .iter()
             .find(|row| row["id"] == "codex")
@@ -3332,9 +3331,7 @@ experimental_bearer_token = "PROXY_MANAGED"
         let managed = fs::read_to_string(&config_path)?;
         assert!(managed.contains("/t/codex-") && managed.ends_with(&external));
         let config = managed.parse::<toml_edit::DocumentMut>()?;
-        let cached = config["model_providers"]["ai-cove"]["experimental_bearer_token"]
-            .as_str()
-            .ok_or("缺少恢复后令牌")?;
+        let cached = codex_provider_token(&config, "ai-cove").ok_or("缺少恢复后令牌")?;
         assert!(cached.starts_with(crate::routing::LOCAL_PREFIX) && binding.accepts(cached));
         runtime.shutdown().await?;
         drop(runtime);

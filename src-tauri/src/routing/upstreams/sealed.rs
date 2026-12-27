@@ -267,15 +267,18 @@ impl Store {
         let mut session = self.lock()?;
         let file = self.load()?.ok_or(STORE_ERROR)?;
         let key = self.unlock(vault, &mut session, &file.account, KeyAccess::Silent)?;
-        if let Some(record) = previous {
+        let pair = if let Some(record) = previous {
             let token = key
                 .open(context, record)
                 .map_err(|_| self.report(INVALID, DAMAGED))?;
-            return Ok((token, record.clone()));
-        }
-        let token = format!("{}{}", super::LOCAL_PREFIX, super::random_id()?);
-        let record = key.seal(context, &token)?;
-        Ok((token, record))
+            (token, record.clone())
+        } else {
+            let token = format!("{}{}", super::LOCAL_PREFIX, super::random_id()?);
+            let record = key.seal(context, &token)?;
+            (token, record)
+        };
+        drop(session);
+        Ok(pair)
     }
 
     pub(super) fn prepare(

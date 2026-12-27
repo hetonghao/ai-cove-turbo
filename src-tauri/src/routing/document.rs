@@ -199,9 +199,12 @@ impl Ownership {
                 let before = item.previous(vault)?;
                 if item.path == field.path
                     && provider == "custom"
-                    && doc.value["model_provider"] != "custom"
-                    && doc.value["model_providers"]["custom"]["experimental_bearer_token"]
-                        == super::CC_SWITCH_PLACEHOLDER
+                    && doc.value.get("model_provider").and_then(Value::as_str) != Some("custom")
+                    && doc
+                        .value
+                        .pointer("/model_providers/custom/experimental_bearer_token")
+                        .and_then(Value::as_str)
+                        == Some(super::CC_SWITCH_PLACEHOLDER)
                     && current
                         .and_then(Value::as_str)
                         .is_some_and(external_loopback)
