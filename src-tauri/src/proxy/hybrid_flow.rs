@@ -194,6 +194,7 @@ async fn start_response(
     if !prepared.has_request_source {
         return close_missing_continuation(client).await;
     }
+    session.bind_first_agent(&metadata).await;
     if !session.bind_thread_id(prepared.thread_id).await {
         return reject_thread_switch(client).await;
     }

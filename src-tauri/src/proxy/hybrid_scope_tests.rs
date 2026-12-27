@@ -28,6 +28,19 @@ fn metadata_headers(thread: &'static str, session: &'static str) -> HeaderMap {
 }
 
 #[test]
+fn warm_sockets_are_partitioned_by_stable_agent_id() -> Result<(), url::ParseError> {
+    let target = Url::parse("https://api.ai-cove.com/v1/responses")?;
+    let mut headers = HeaderMap::new();
+    let unknown = HybridScope::new(&target, &headers);
+    headers.insert("x-ai-cove-agent", HeaderValue::from_static("0"));
+    let codex = HybridScope::new(&target, &headers);
+    assert_ne!(unknown, codex);
+    headers.insert("x-ai-cove-agent", HeaderValue::from_static("2"));
+    assert_ne!(codex, HybridScope::new(&target, &headers));
+    Ok(())
+}
+
+#[test]
 fn dynamic_codex_metadata_shares_blank_pool_scope() {
     let target = Url::parse("https://api.ai-cove.com/v1/responses").expect("valid URL");
     let mut parent = metadata_headers("parent", "root");

@@ -118,27 +118,32 @@
   }
 
   function estimateSpeed(buckets, transport, result) {
-    const totals = (buckets ?? []).flatMap((bucket) => bucket?.series ?? [])
-      .filter((series) => (transport === "all" || series.transport === transport)
-        && (result === "all" || series.result === result)
-        && series.result !== "error")
-      .reduce((estimate, series) => {
-        const requests = Number(series.requests) || 0;
-        return {
-          requests: estimate.requests + requests,
-          savedBytes: estimate.savedBytes + Math.max(0, (Number(series.rawBytes) || 0) - (Number(series.sentBytes) || 0)),
-          websocketRequests: estimate.websocketRequests + (series.transport === "WS" ? requests : 0),
-        };
-      }, { requests: 0, savedBytes: 0, websocketRequests: 0 });
-    if (!totals.requests) return { requests: 0, firstPercent: 0, completePercent: 0 };
+    let requests = 0, rawBytes = 0, sentBytes = 0, websocketRequests = 0;
+    for (const bucket of buckets ?? []) {
+      for (const series of bucket?.series ?? []) {
+        if ((transport !== "all" && series.transport !== transport)
+          || (result !== "all" && series.result !== result)
+          || !["success", "fallback"].includes(series.result)) continue;
+        if (!(series.requests > 0) || ![series.requests, series.rawBytes, series.sentBytes]
+          .every((value) => Number.isSafeInteger(value) && value >= 0)) continue;
+        requests += series.requests;
+        rawBytes += series.rawBytes;
+        sentBytes += series.sentBytes;
+        if (series.transport === "WS" && series.result === "success") websocketRequests += series.requests;
+      }
+    }
+    if (!requests) return { requests: 0, firstPercent: 0, completePercent: 0 };
 
-    const uploadSavedMs = totals.savedBytes * 8 * 1_000 / SPEED_ESTIMATE.uplinkBitsPerSecond;
-    const firstSavedMs = uploadSavedMs + totals.websocketRequests * SPEED_ESTIMATE.websocketFirstTokenSavedMs;
-    const completeSavedMs = uploadSavedMs + totals.websocketRequests * SPEED_ESTIMATE.websocketCompleteSavedMs;
+    const msPerByte = 8 * 1_000 / SPEED_ESTIMATE.uplinkBitsPerSecond;
+    function reduction(baselineMs, websocketSavedMs) {
+      const before = requests * baselineMs + rawBytes * msPerByte;
+      const after = requests * baselineMs + sentBytes * msPerByte - websocketRequests * websocketSavedMs;
+      return (before - after) / before * 100;
+    }
     return {
-      requests: totals.requests,
-      firstPercent: Math.min(99, firstSavedMs / (totals.requests * SPEED_ESTIMATE.baselineFirstTokenMs) * 100),
-      completePercent: Math.min(99, completeSavedMs / (totals.requests * SPEED_ESTIMATE.baselineCompleteMs) * 100),
+      requests,
+      firstPercent: reduction(SPEED_ESTIMATE.baselineFirstTokenMs, SPEED_ESTIMATE.websocketFirstTokenSavedMs),
+      completePercent: reduction(SPEED_ESTIMATE.baselineCompleteMs, SPEED_ESTIMATE.websocketCompleteSavedMs),
     };
   }
 

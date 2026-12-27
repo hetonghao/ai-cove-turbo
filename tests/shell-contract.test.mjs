@@ -367,7 +367,7 @@ test("模型候选共用一份清单和编辑表单，保留紧凑行、拖拽�
   assert.match(css, /\.b-model-row\.is-dragging::after[\s\S]*?border:\s*1px dashed/);
   assert.match(css, /\.b-model-row\.is-drop-target::after[\s\S]*?border:\s*2px dashed var\(--b-accent\)/);
   assert.doesNotMatch(css, /\.b-model-catalog__list\s*\{[^}]*overflow:\s*visible;/);
-  assert.match(css, /\.b-model-editor__efforts\s*\{[^}]*grid-template-columns:\s*repeat\(6, minmax\(0, 1fr\)\)/);
+  assert.match(css, /\.b-model-editor__efforts\s*\{[^}]*grid-template-columns:\s*repeat\(7, minmax\(0, 1fr\)\)/);
   assert.match(css, /\.b-model-editor__efforts\s*\{[^}]*grid-template-columns:\s*repeat\(3, minmax\(0, 1fr\)\)/);
   assert.match(css, /\.b-model-editor__efforts label:has\(:focus-visible\)/);
   assert.match(css, /\.b-model-dialog__surface\s*\{[\s\S]*?block-size:\s*min\(760px, calc\(100dvh - 28px\)\);[\s\S]*?grid-template-rows:\s*auto minmax\(0, 1fr\) auto auto;/);
@@ -411,7 +411,7 @@ test("模型目录支持上游发现、编辑向导与完整能力字段", async
   assert.match(app, /discover_model_catalog/);
   assert.match(app, /MODEL_REASONING_OPTIONS/);
   assert.match(app, /MODEL_CONTEXT_DEFAULT = 275_000/);
-  assert.match(app, /MODEL_REASONING_OPTIONS = \["low", "medium", "high", "xhigh", "max", "ultra"\]/);
+  assert.match(app, /MODEL_REASONING_OPTIONS = \["minimal", "low", "medium", "high", "xhigh", "max", "ultra"\]/);
   assert.match(app, /function renderEditorEffortOptions[\s\S]*MODEL_REASONING_OPTIONS\.map/);
   assert.match(app, /supportedReasoningLevels: \[\{ effort: "low", description: "" \}, \{ effort: "medium", description: "" \}, \{ effort: "high", description: "" \}, \{ effort: "xhigh", description: "" \}\]/);
   assert.match(app, /defaultReasoningLevel: "high"/);
@@ -729,12 +729,28 @@ test("macOS Dock 点击会重新显示被隐藏的主窗口", async () => {
   );
 });
 
-test("macOS 升级后首次显示 Dock 且后续尊重用户选择", async () => {
+test("macOS 默认隐藏 Dock 图标，启动时尊重已有偏好", async () => {
   const rust = await readFile(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
   const runtime = await readFile(new URL("../src-tauri/src/runtime.rs", import.meta.url), "utf8");
+  const app = await readFile(new URL("app.js", sourceUrl), "utf8");
+  assert.doesNotMatch(rust, /runtime\.set_dock_state\(true\)/);
+  assert.match(runtime, /dock_visible:\s*false/);
+  assert.match(runtime, /preferences\.dock_visible = visible;/);
+  assert.match(app, /dockVisible:\s*false/);
+});
 
-  assert.match(rust, /if !runtime\.dock_initialized\(\) \{\s*runtime\.set_dock_state\(true\);\s*\}/s);
-  assert.match(runtime, /dock_visible:\s*true/);
-  assert.match(runtime, /dock_initialized:\s*false/);
-  assert.match(runtime, /preferences\.dock_visible = visible;\s*preferences\.dock_initialized = true;/s);
+test("运行偏好的开关独立于卡片文字与齿轮，开关关联名称和说明", async () => {
+  const html = await readFile(new URL("index.html", sourceUrl), "utf8");
+  const css = await readFile(new URL("styles.css", sourceUrl), "utf8");
+  const controls = html.split('<section class="b-controls"')[1].split("</section>")[0];
+  assert.equal(controls.match(/<div class="b-control[" ]/g)?.length, 4);
+  for (const name of ["compression", "websocket", "autostart", "dock"]) {
+    const button = controls.split('data-action="toggle-' + name + '"')[1].split("</button>")[0];
+    assert.ok(button.includes('aria-labelledby="' + name + '-label"'));
+    assert.ok(button.includes('aria-describedby="' + name + '-description"'));
+    assert.match(button, /class="b-switch"/);
+    assert.doesNotMatch(button, /<strong|<small|data-state|data-image-settings-open/);
+  }
+  assert.doesNotMatch(css, /\.b-(image-toggle|control__toggle)::before/);
+  assert.match(html, /data-managed-agents/);
 });

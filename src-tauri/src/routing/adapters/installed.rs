@@ -12,6 +12,74 @@ pub(in crate::routing) enum Route {
     Turbo,
 }
 
+#[derive(PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Reasoning {
+    reasoning_levels: Vec<String>,
+    reasoning: Option<String>,
+}
+
+impl Reasoning {
+    fn read(app: Agent, model: &Value) -> Option<Self> {
+        // Native documents can contain secrets. Return only known effort names,
+        // never map values, descriptions, or the original configuration.
+        let mut levels = Vec::new();
+        let mut push = |name: &str| {
+            if matches!(
+                name,
+                "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+            ) && !levels.iter().any(|e| e == name)
+            {
+                levels.push(name.to_owned());
+            }
+        };
+        let declared = [
+            "supported_reasoning_levels",
+            "supportedReasoningLevels",
+            "reasoningLevels",
+            "reasoningEfforts",
+        ]
+        .iter()
+        .find_map(|key| model.get(*key));
+        match declared {
+            Some(Value::Array(rows)) => {
+                for row in rows {
+                    if let Some(level) = row.as_str().or_else(|| row.get("effort")?.as_str()) {
+                        push(level);
+                    }
+                }
+            }
+            Some(Value::Object(map)) => {
+                for (level, value) in map {
+                    if value.is_string() {
+                        push(level);
+                    }
+                }
+            }
+            None if app == Agent::Pi => levels = super::pi::reasoning_levels(model),
+            _ => return None,
+        }
+        if levels.is_empty() {
+            return None;
+        }
+        let reasoning = text(
+            model,
+            &[
+                "/default_reasoning_level",
+                "/defaultReasoningLevel",
+                "/defaultReasoningEffort",
+                "/reasoning",
+            ],
+        )
+        .filter(|default| levels.iter().any(|e| e == default))
+        .map(str::to_owned);
+        Some(Self {
+            reasoning_levels: levels,
+            reasoning,
+        })
+    }
+}
+
 #[derive(Serialize)]
 pub(crate) struct ProviderSummary {
     name: String,
@@ -22,10 +90,28 @@ pub(crate) struct ProviderSummary {
     pub(in crate::routing) route: Option<Route>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(in crate::routing) formats: BTreeMap<String, ApiFormat>,
+    #[serde(
+        rename = "reasoningByModel",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    reasoning_by_model: BTreeMap<String, Reasoning>,
     #[serde(skip)]
     id: String,
     #[serde(skip)]
     locations: Vec<(PathBuf, Vec<String>)>,
+}
+
+impl ProviderSummary {
+    pub(in crate::routing) fn candidate(&self, name: &str, source: &str) -> super::Candidate {
+        let mut item =
+            super::Candidate::from_entry(crate::routing::PRESET, name, &Value::Null, source);
+        item.api_format = self.formats.get(name).copied();
+        if let Some(efforts) = self.reasoning_by_model.get(name) {
+            item.reasoning_levels.clone_from(&efforts.reasoning_levels);
+            item.reasoning.clone_from(&efforts.reasoning);
+        }
+        item
+    }
 }
 
 #[derive(Default, Serialize)]
@@ -289,6 +375,7 @@ impl Reader<'_> {
         }
         let mut models = vec![];
         let mut formats = BTreeMap::new();
+        let mut reasoning_by_model = BTreeMap::new();
         for (name, model) in entries {
             if !safe_label(name) || models.iter().any(|m| m == name) {
                 continue;
@@ -346,6 +433,9 @@ impl Reader<'_> {
             {
                 formats.insert(name.to_owned(), api);
             }
+            if let Some(reasoning) = Reasoning::read(self.app, model) {
+                reasoning_by_model.insert(name.to_owned(), reasoning);
+            }
             models.push(name.to_owned());
         }
         self.merge(
@@ -361,6 +451,7 @@ impl Reader<'_> {
                 origin,
                 models,
                 formats,
+                reasoning_by_model,
                 route,
                 profiles: vec![],
                 locations: vec![(file.to_path_buf(), path(prefix, ""))],
@@ -383,6 +474,7 @@ impl Reader<'_> {
                 && r.origin == row.origin
                 && r.models == row.models
                 && r.formats == row.formats
+                && r.reasoning_by_model == row.reasoning_by_model
                 && r.route == row.route
         }) {
             existing.profiles.extend(row.profiles);
@@ -543,7 +635,12 @@ impl Reader<'_> {
                 .filter(|r| r.get("visibility").is_none_or(|v| v != "hide"))
             {
                 if let Some(slug) = text(row, &["/slug"]) {
-                    models.push((slug, row));
+                    // Replace model and role placeholders with their catalog metadata.
+                    if let Some((_, entry)) = models.iter_mut().find(|(name, _)| *name == slug) {
+                        *entry = row;
+                    } else {
+                        models.push((slug, row));
+                    }
                 }
             }
         }

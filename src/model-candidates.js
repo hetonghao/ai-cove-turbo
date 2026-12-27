@@ -39,6 +39,17 @@
       "tools",
     ].some((key) => JSON.stringify(a[key]) !== JSON.stringify(b[key]));
   }
+  function recoverEfforts(row, usageIndex) {
+    if (row.source !== "client" || row.reasoning || row.reasoningLevels?.length) return row;
+    const sources = (usageIndex.get(row.rawModelId) || []).map(({ model }) => model)
+      .filter((model) => same(model, row) && model.apiFormat === row.apiFormat && model.reasoningLevels?.length);
+    if (!sources.length) return row;
+    const levels = sources[0].reasoningLevels.filter((level) => sources.every((m) => m.reasoningLevels.includes(level)));
+    if (!levels.length) return row;
+    const preferred = sources[0].reasoning;
+    const reasoning = levels.includes(preferred) && sources.every((m) => m.reasoning === preferred) ? preferred : null;
+    return { ...row, reasoningLevels: levels, reasoning };
+  }
   function usage(groups) {
     const index = new Map();
     for (const { app, configured } of groups) {
@@ -58,7 +69,7 @@
       return [row.rawModelId, row.displayName].join(" ").toLowerCase().includes(term);
     });
   }
-  const api = { formats, add, edit, remove, move, same, differs, usage, filter };
+  const api = { formats, add, edit, remove, move, same, differs, recoverEfforts, usage, filter };
   if (typeof module !== "undefined") module.exports = api;
   else window.TurboCandidates = api;
 })();

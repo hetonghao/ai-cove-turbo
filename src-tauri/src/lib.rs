@@ -130,6 +130,7 @@ pub fn run() -> tauri::Result<()> {
             routing::commands::save_visible_agents,
             routing::commands::set_cove_key,
             routing::commands::use_agent_key_as_global,
+            routing::commands::setup_and_discover,
             routing::commands::set_agent_mode,
             routing::commands::finish_setup,
             routing::commands::discover_models,
@@ -355,11 +356,6 @@ fn initialize_desktop_preferences(app: &AppHandle, runtime: &Arc<AppRuntime>) {
         autolaunch.enable().is_ok()
     };
     runtime.set_autostart_state(enabled, true);
-
-    #[cfg(target_os = "macos")]
-    if !runtime.dock_initialized() {
-        runtime.set_dock_state(true);
-    }
 }
 
 #[cfg(target_os = "macos")]

@@ -15,6 +15,13 @@ use std::collections::BTreeSet;
 pub(super) const DESKTOP_PROFILE: &str = "0a1c0fee-8fe2-43f6-a0fc-000000044175";
 
 impl Agent {
+    pub(in crate::routing) const fn available_in_release(self) -> bool {
+        !matches!(
+            self,
+            Self::ClaudeDesktop | Self::Gemini | Self::Copilot | Self::Codebuddy | Self::Qoder
+        )
+    }
+
     pub(super) const fn allows_default(self) -> bool {
         matches!(
             self,

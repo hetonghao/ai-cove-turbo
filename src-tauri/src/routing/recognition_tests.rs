@@ -14,6 +14,124 @@ fn agent<'a>(state: &'a Value, id: &str) -> Result<&'a Value> {
 }
 
 #[test]
+fn client_efforts_keep_declared_levels_defaults_and_endpoints_without_private_data() -> Result<()> {
+    let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let home = temp.path();
+    let catalog = ".codex/model-catalogs/ai_cove_turbo.json";
+    let codex = format!(
+        "model_provider='cove'\nmodel='main'\nmodel_catalog_json='{}'\n[model_providers.cove]\nbase_url='https://api.ai-cove.com/v1'\n",
+        home.join(catalog).display()
+    );
+    let files = [
+        (".codex/config.toml", codex.as_str()),
+        (
+            catalog,
+            r#"{"models":[{"slug":"main","supported_reasoning_levels":[{"effort":"high","description":"private-description"},"low","high","sk-private"],"default_reasoning_level":"low"}]}"#,
+        ),
+        (
+            ".pi/agent/models.json",
+            r#"{"providers":{"cove":{"baseUrl":"https://api.ai-cove.com/v1","api":"openai-completions","models":[
+            {"id":"kimi-k3.2-flash","reasoning":true},
+            {"id":"limited","api":"openai-responses","reasoning":true,"thinkingLevelMap":{"minimal":null,"medium":null,"xhigh":"high","max":"max","unknown":"sk-private"}},
+            {"id":"plain","reasoning":false},
+            {"id":"foreign","baseUrl":"https://example.org/v1","reasoning":true}
+        ]}}}"#,
+        ),
+        (
+            ".minimax/config.yaml",
+            "custom_provider:\n  mine:\n    api: openai-completions\n    options: {baseURL: 'https://api.ai-cove.com/v1', apiKey: sk-private}\n    models: {chat: {reasoningLevels: [low, high], defaultReasoningLevel: max}, unknown: {reasoning: true}}\n",
+        ),
+        (
+            ".dsh/profiles/desktop/cordis.patch.yml",
+            "- id: llm-pi-ai\n  config:\n    providers:\n      cove:\n        baseURL: https://api.ai-cove.com/v1\n        api: openai-completions\n        models: [{id: deep, reasoningEfforts: {low: low, high: high, max: null, sk-private: high}, defaultReasoningEffort: high}]\n",
+        ),
+    ];
+    for (file, contents) in files {
+        write(home, file, contents)?;
+    }
+    let mut app = Manager::new(home.into(), &home.join("data"));
+    app.listen("http://127.0.0.1:44175/v1");
+    let state = json!(app.refresh());
+    let efforts = |id| -> Result<&Value> {
+        field(agent(&state, id)?, "/native/providers/0/reasoningByModel")
+    };
+    assert_eq!(
+        efforts("codex")?,
+        &json!({"main":{"reasoningLevels":["high","low"],"reasoning":"low"}})
+    );
+    assert_eq!(
+        efforts("pi")?,
+        &json!({
+            "kimi-k3.2-flash":{"reasoningLevels":["minimal","low","medium","high"],"reasoning":null},
+            "limited":{"reasoningLevels":["low","high","xhigh","max"],"reasoning":null}
+        })
+    );
+    assert_eq!(
+        field(
+            agent(&state, "pi")?,
+            "/native/providers/0/formats/kimi-k3.2-flash"
+        )?,
+        "openai_chat"
+    );
+    assert_eq!(
+        field(agent(&state, "pi")?, "/native/providers/0/formats/limited")?,
+        "openai_responses"
+    );
+    assert_eq!(
+        efforts("mcode")?,
+        &json!({"chat":{"reasoningLevels":["low","high"],"reasoning":null}})
+    );
+    assert_eq!(
+        efforts("dsh")?,
+        &json!({"deep":{"reasoningLevels":["low","high"],"reasoning":"high"}})
+    );
+    for secret in ["sk-private", "private-description", "foreign"] {
+        assert!(!state.to_string().contains(secret));
+    }
+    for (file, contents) in files {
+        assert_eq!(
+            fs::read_to_string(home.join(file)).map_err(|e| e.to_string())?,
+            contents
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn pi_projects_only_selected_efforts_and_recognizes_them_on_reimport() -> Result<()> {
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let mut app = prepared(tmp.path())?;
+    let mut book = app.state().catalog;
+    let writer = book.models.first_mut().ok_or("writer")?;
+    writer.reasoning_levels = vec!["low".into(), "high".into(), "max".into()];
+    app.save_candidates(book.revision, book.models)?;
+    let request = choose(&app, Agent::Pi)?;
+    let files = app.export(&request)?;
+    let models = files
+        .iter()
+        .find(|f| {
+            f["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("models.json"))
+        })
+        .ok_or("Pi models")?;
+    write(
+        tmp.path(),
+        ".pi/agent/models.json",
+        models["content"].as_str().ok_or("Pi config")?,
+    )?;
+    let state = json!(app.refresh());
+    assert_eq!(
+        field(
+            agent(&state, "pi")?,
+            "/native/providers/0/reasoningByModel/writer/reasoningLevels"
+        )?,
+        &json!(["low", "high", "max"])
+    );
+    Ok(())
+}
+
+#[test]
 fn recognizes_selected_model_catalog_and_mixed_routes_without_writing_clients() -> Result<()> {
     let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
     let home = temp.path();
@@ -104,7 +222,8 @@ fn codex_addition_keeps_selected_legacy_models_and_default_in_candidate_order() 
     );
     let original = json!({"models":[
         {"slug":"unlisted", "visibility":"list", "display_name":"Existing", "extension":true},
-        {"slug":"reviewer", "visibility":"list", "context_window":123_456, "display_name":"My default"},
+        {"slug":"reviewer", "visibility":"list", "context_window":123_456, "display_name":"My default",
+            "supported_reasoning_levels":[{"effort":"low", "description":"Fast"}, {"effort":"high", "description":"Deep"}], "default_reasoning_level":"high"},
         {"slug":"writer", "visibility":"hide"},
         {"slug":"hidden", "visibility":"hide"}
     ]});
@@ -137,6 +256,11 @@ fn codex_addition_keeps_selected_legacy_models_and_default_in_candidate_order() 
         field(&preview, "/selection/defaultId")?,
         field(&preview, "/selection/models/1/candidateId")?
     );
+    assert_eq!(
+        field(&preview, "/selection/models/1/reasoningLevels")?,
+        &json!(["low", "high"])
+    );
+    assert_eq!(field(&preview, "/selection/models/1/reasoning")?, "high");
     assert_eq!(field(&preview, "/changes/added")?, &json!(["writer"]));
     assert_eq!(
         field(&preview, "/changes/retained")?,
@@ -162,6 +286,14 @@ fn codex_addition_keeps_selected_legacy_models_and_default_in_candidate_order() 
     };
     assert_eq!(field(model("reviewer")?, "/display_name")?, "My default");
     assert_eq!(field(model("reviewer")?, "/context_window")?, 123_456);
+    assert_eq!(
+        field(model("reviewer")?, "/supported_reasoning_levels")?,
+        field(&original, "/models/1/supported_reasoning_levels")?
+    );
+    assert_eq!(
+        field(model("reviewer")?, "/default_reasoning_level")?,
+        "high"
+    );
     assert_eq!(field(model("reviewer")?, "/priority")?, 1);
     assert_eq!(field(model("unlisted")?, "/extension")?, true);
     assert_eq!(field(model("unlisted")?, "/priority")?, 2);
@@ -491,6 +623,51 @@ async fn global_and_agent_keys_are_isolated_across_previews_bindings_and_revocat
         "Bearer sk-new-global"
     );
     app.shutdown()
+}
+
+#[test]
+fn setup_reuses_one_vault_read_and_keeps_saved_key_after_discovery_failure() -> Result<()> {
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let home = tmp.path();
+    let mut app = Manager::new(home.into(), &home.join("data"));
+    app.listen("http://127.0.0.1:44175/v1");
+    app.set_key(Some(Agent::Codex), Some("sk-selected-fixture"))?;
+    assert!(app.setup_discovery(Some(Agent::Pi), None).is_err());
+    assert!(app.setup_discovery(None, None).is_err());
+    assert!(
+        app.setup_discovery(Some(Agent::Codex), Some("unexpected".into()))
+            .is_err()
+    );
+    assert_eq!(app.vault_reads(), 0);
+    let (source, headers, seq) = app.setup_discovery(Some(Agent::Codex), None)?;
+    assert_eq!(source.owner, None);
+    let auth = headers.get("authorization").ok_or("header")?;
+    assert!(auth.is_sensitive());
+    assert_eq!(auth, "Bearer sk-selected-fixture");
+    assert_eq!(app.vault_reads(), 1);
+    assert!(
+        app.finish_discovery(&source, &seq, Err("offline".into()))
+            .is_err()
+    );
+    let state = json!(app.refresh());
+    assert_eq!(field(&state, "/setupRequired")?, false);
+    assert_eq!(field(&state, "/globalKey")?, true);
+    assert!(!state.to_string().contains("sk-selected-fixture"));
+    assert_eq!(app.vault_reads(), 1);
+    let (retry, retry_headers, _) = app.discover_for(None)?;
+    assert_eq!(retry, source);
+    assert_eq!(retry_headers, headers);
+    assert_eq!(app.vault_reads(), 2);
+    let (_, manual, _) = app.setup_discovery(None, Some(" sk-manual-fixture ".into()))?;
+    assert_eq!(
+        manual.get("authorization").ok_or("header")?,
+        "Bearer sk-manual-fixture"
+    );
+    assert_eq!(app.vault_reads(), 2);
+    let saved =
+        fs::read_to_string(home.join("data/routing/upstreams.json")).map_err(|e| e.to_string())?;
+    assert!(!saved.contains("fixture"));
+    Ok(())
 }
 
 #[test]

@@ -84,6 +84,17 @@ pub(super) async fn upstream_request(
         .get(header::UPGRADE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
+    let agent = request
+        .headers()
+        .get("x-ai-cove-agent")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    fixture
+        .state
+        .agent_headers
+        .lock()
+        .await
+        .push((upgrade, agent));
     if upgrade {
         return upgrade_response(&fixture, &mut request, private).await;
     }

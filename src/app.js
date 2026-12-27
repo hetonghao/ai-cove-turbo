@@ -20,7 +20,7 @@
   const HTTP_DEGRADATION_MIN_REQUESTS = 5;
   const MODEL_CONTEXT_MIN = 125_000;
   const MODEL_CONTEXT_DEFAULT = 275_000;
-  const MODEL_REASONING_OPTIONS = ["low", "medium", "high", "xhigh", "max", "ultra"];
+  const MODEL_REASONING_OPTIONS = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
   const MODEL_INPUT_LABELS = new Map([["text", "文本"], ["image", "图片"], ["audio", "音频"]]);
   const DEFAULT_MODEL_CAPABILITIES = Object.freeze({
     inputModalities: ["text", "image"],
@@ -115,7 +115,7 @@
     hybridCapabilityHttp: 0,
     directHttp: 0,
     autostartEnabled: true,
-    dockVisible: true,
+    dockVisible: false,
     dockControlAvailable: true,
     codexState: "checking",
     restartRequired: false,
@@ -578,25 +578,49 @@
     return capability?.allowed === false || capability?.reasonCode === "model_not_allowed";
   }
 
+  function hasCompletedHttpRequest(model) {
+    return model.bindingVersion && state.recentRequests?.some((request) =>
+      request.origin?.version === model.bindingVersion && request.origin.apiFormat === model.apiFormat
+      && request.model === model.rawModelId && request.transport === "HTTP"
+      && request.status >= 200 && request.status < 300 && ["success", "fallback"].includes(request.result)
+      && routing.matchedOperation(request, model));
+  }
+
   function noUpstreamWebsocketModels() {
     const { catalog, transportCapabilities } = state;
-    if (!state.websocketEnabled || !state.serviceHealthy || !configReady() || catalog?.state !== "owned") return false;
-    const candidates = catalog.models.map(({ slug }) => transportCapabilities?.[slug])
-      .filter((capability) => !modelCapabilityUnavailable(capability));
-    return candidates.length > 0 && candidates.every((capability) =>
-      capability?.allowed === true && capability.transport === "http"
-      && (capability.reasonCode === "no_responses_websocket_channel"
-        || capability.reasonCode === "responses_websocket_unavailable"));
+    if (!state.websocketEnabled || !state.serviceHealthy || (!configReady() && !standalone())) return false;
+    const managed = routing?.managedModels?.() ?? [];
+    const legacy = catalog?.state === "owned" && configReady() ? catalog.models : [];
+    const models = managed.length ? managed : legacy;
+    let available = false;
+    for (const model of models) {
+      const { rawModelId, slug, apiFormat, bindingVersion } = model;
+      const capabilities = bindingVersion ? state.transportCapabilitiesByVersion?.[bindingVersion] : transportCapabilities;
+      const capability = capabilities?.[rawModelId ?? slug];
+      if (modelCapabilityUnavailable(capability)) continue;
+      const httpRoute = model.httpOnlyRoute || ["openai_chat", "anthropic", "gemini_native"].includes(apiFormat);
+      if (!capability && httpRoute) {
+        if (!available && hasCompletedHttpRequest(model)) available = true;
+        continue;
+      }
+      const httpOnly = capability?.transport === "http"
+        && ["no_responses_websocket_channel", "responses_websocket_unavailable"].includes(capability.reasonCode);
+      const confirmed = capability?.allowed === true && capability.http !== false
+        && (httpOnly || (httpRoute && capability.http === true && capability.reasonCode === "ok"));
+      if (!confirmed && !httpRoute) return false;
+      if (confirmed) available = true;
+    }
+    return available;
   }
 
   function activationSummary(noWebsocketModels) {
-    if (standalone()) return "请在智能体中查看各自的接入状态";
+    if (standalone() && !noWebsocketModels) return "请在智能体中查看各自的接入状态";
     if (String(state.configState).toLowerCase() === "needs_https") return "请先将上游改为 HTTPS";
     if (!state.serviceHealthy) return "本地通道尚未就绪";
-    if (!configReady()) return "等待 Turbo 完成配置";
+    if (!configReady() && !noWebsocketModels) return "等待 Turbo 完成配置";
     const httpReady = !state.compressionEnabled || state.compressionVerified;
-    if (httpReady && noWebsocketModels) return "HTTP 已生效";
-    const websocketReady = !state.websocketEnabled || (state.websocketVerified && state.websocketZstdVerified);
+    if (noWebsocketModels || !state.websocketEnabled) return httpReady ? "HTTP 已生效" : "HTTP 可用，等待压缩验证";
+    const websocketReady = state.websocketVerified && state.websocketZstdVerified;
     if (httpReady && websocketReady) return "HTTP / WebSocket 均已生效";
     return "通道可用，等待真实请求验证";
   }
@@ -868,6 +892,7 @@
 
   function formatState(key, noWebsocketModels) {
     if (key === "activation-summary") return activationSummary(noWebsocketModels);
+    if (noWebsocketModels && ["websocket-runtime", "websocket-zstd-runtime"].includes(key)) return "无需验证";
     const configState = String(state.configState ?? "unknown").toUpperCase();
     const starting = configState === "STARTING";
     const needsHttps = configState === "NEEDS_HTTPS";
@@ -964,7 +989,8 @@
     setConditionalVisibility(marker, visible);
   }
 
-  function statusFor(key) {
+  function statusFor(key, noWebsocketModels) {
+    if (noWebsocketModels && key.startsWith("websocket")) return "disabled";
     if (key.startsWith("service")) {
       const configState = String(state.configState).toLowerCase();
       return state.serviceHealthy ? "verified" : configState === "starting" ? "waiting" : configState === "needs_https" ? "required" : "blocked";
@@ -981,17 +1007,17 @@
     return "";
   }
 
-  function activationVerifiedCount() {
+  function activationVerifiedCount(noWebsocketModels) {
     return [
       statusFor("service-prerequisite") === "verified",
       statusFor("config-prerequisite") === "verified",
       statusFor("http-status") === "verified" && statusFor("http-zstd-status") === "verified",
-      statusFor("websocket-handshake-status") === "verified",
-      statusFor("websocket-zstd-status") === "verified",
+      !noWebsocketModels && statusFor("websocket-handshake-status") === "verified",
+      !noWebsocketModels && statusFor("websocket-zstd-status") === "verified",
     ].filter(Boolean).length;
   }
 
-  function liveRecovery() {
+  function liveRecovery(noWebsocketModels) {
     const configState = String(state.configState).toLowerCase();
     if (configState === "starting" && !state.technicalDetail) return null;
     if (configState === "needs_https") {
@@ -1030,7 +1056,7 @@
         detail: state.technicalDetail,
       };
     }
-    if (state.websocketEnabled && String(state.websocketState).toLowerCase() === "failed") {
+    if (!noWebsocketModels && state.websocketEnabled && String(state.websocketState).toLowerCase() === "failed") {
       return {
         title: "WebSocket 连接失败",
         message: "请求已自动回退到 HTTP，可在配置页检查 WebSocket 设置。",
@@ -1046,7 +1072,7 @@
     if (state.codexState === "restart_failed") {
       return state.configMessage || "Codex 未能重新启动，请手动打开或重试。";
     }
-    if (state.websocketEnabled && state.codexState === "active") {
+    if (state.websocketEnabled && state.codexState === "active" && !noUpstreamWebsocketModels()) {
       const cutoff = Date.now() - HTTP_DEGRADATION_WINDOW_MS;
       const responses = (Array.isArray(state.recentRequests) ? state.recentRequests : [])
         .filter((request) => requestAgent(request) === "codex" && request.path === "/v1/responses" && Number(request.timestampMs) >= cutoff);
@@ -1085,10 +1111,13 @@
     const status = $("[data-codex-status]");
     if (status) {
       const labels = { active: "已生效", assigned: "已配置 · 待验证", waiting_request: "等待请求" };
-      const attention = { waiting_start: "等待启动", restart_failed: "重启失败" };
-      status.textContent = pending ? "正在重启"
-        : required ? attention[codex] || "待重启" : labels[codex] || status.dataset.fallback || "";
-      status.classList.toggle("warning", required);
+      const waiting = codex === "waiting_start" && !pending;
+      const fallback = status.dataset.fallback || "";
+      if (pending) status.textContent = "正在重启";
+      else if (waiting) status.textContent = control.dataset.managed === "true" ? "已接管" : fallback;
+      else if (required) status.textContent = codex === "restart_failed" ? "重启失败" : "待重启";
+      else status.textContent = labels[codex] || fallback;
+      status.classList.toggle("warning", required && !waiting);
       status.hidden = !status.textContent;
     }
     const hint = $("[data-codex-advice]");
@@ -1119,10 +1148,10 @@
     if (visible && wasHidden) playMotion(target, [{ opacity: 0 }, { opacity: 1 }], motion.revealMs);
   }
 
-  function renderLiveRecovery() {
+  function renderLiveRecovery(noWebsocketModels) {
     const container = $("[data-live-recovery]");
     if (!container) return;
-    const recovery = liveRecovery();
+    const recovery = liveRecovery(noWebsocketModels);
     setConditionalVisibility(container, Boolean(recovery));
     if (!recovery) return;
     const title = $("[data-live-recovery-title]");
@@ -2453,7 +2482,7 @@
     all("[data-state]").forEach((target) => {
       const key = target.dataset.state;
       target.textContent = formatState(key, noWebsocketModels);
-      const status = statusFor(key);
+      const status = statusFor(key, noWebsocketModels);
       if (status) target.dataset.status = status;
     });
     all("[data-copy-route]").forEach((button) => {
@@ -2470,17 +2499,17 @@
     all('[role="progressbar"]').forEach((target) => {
       target.setAttribute("aria-valuenow", String(updateProgress));
     });
-    const count = activationVerifiedCount();
+    const count = activationVerifiedCount(noWebsocketModels);
     all("[data-strands]").forEach((strands) => {
       strands.dataset.count = String(count);
-      strands.setAttribute("aria-label", `${count}/5 项已验证`);
+      strands.setAttribute("aria-label", `${count}/${noWebsocketModels ? 3 : 5} 项已验证`);
     });
     window.TurboStrands?.setCount(count);
     renderVisibility(noWebsocketModels);
     const websocketHint = $("#websocket-no-models-tooltip");
     const websocketHintText = state.compressionEnabled ? "请求会自动走压缩 HTTP 模式" : "请求会自动走 HTTP 模式";
     if (websocketHint && websocketHint.textContent !== websocketHintText) websocketHint.textContent = websocketHintText;
-    renderLiveRecovery();
+    renderLiveRecovery(noWebsocketModels);
     renderControls();
     renderUpdateBubble();
     renderConfigView();
@@ -4458,9 +4487,8 @@
     });
     routing = window.TurboAgents?.bind({ invoke, candidateRow, openModelEditor, renderCodexAction, onAgentsReady() {
       // The traffic snapshot and app inventory arrive independently at startup.
-      if (!liveStreamHydrated) return;
       liveStreamHydrated = false;
-      if (state.tab === "live") renderLiveStream({ animateNew: false });
+      renderState({ animateNew: false });
     }, navigate(view) {
       selectTab("config");
       selectConfigView(view, { focus:true });

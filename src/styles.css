@@ -344,16 +344,27 @@ h2 {
   color: var(--b-ink);
   text-align: left;
   background: transparent;
-  transition: border-color var(--speed-fast) ease, background var(--speed-fast) ease, transform var(--speed-fast) ease;
 }
 
-.b-control:hover {
-  border-color: var(--b-line);
-  background: rgba(255, 255, 255, 0.035);
+.b-control__toggle {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border-radius: 8px;
+  background: transparent;
 }
 
-.b-control:active {
-  transform: scale(0.985);
+.b-control__toggle:hover .b-switch,
+.b-control__toggle:focus-visible .b-switch {
+  outline: 1px solid var(--b-accent);
+  outline-offset: 2px;
+}
+
+.b-image-settings + .b-control__state {
+  margin-left: 0;
 }
 
 .b-control__icon {
@@ -496,8 +507,10 @@ h2 {
   border-radius: 8px;
 }
 
+.b-config-status,
 .b-capability__states {
   display: flex;
+  align-items: center;
   flex-wrap: wrap;
   gap: 4px;
   margin: 0;
@@ -3892,9 +3905,10 @@ body[data-active-tab="statistics"] {
 
 .c-filters {
   display: grid;
-  grid-template-columns: repeat(3, minmax(132px, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
-  width: min(100%, 540px);
+  width: min(100%, 560px);
+  margin-inline-start: auto;
 }
 
 .c-filters label {
@@ -4447,7 +4461,7 @@ body[data-active-tab="statistics"] {
   }
 
   .c-filters {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
@@ -5378,11 +5392,7 @@ body[data-active-tab="config"][data-config-view="catalog"] #panel-config .b-mode
   opacity: 0.5;
 }
 
-.b-image-control { position: relative; }
-.b-image-toggle { display: flex; align-items: center; gap: inherit; align-self: stretch; padding: 0; background: transparent; }
-/* 保留整行切换的点击范围，齿轮在它上方独立接收点击。 */
-.b-image-toggle::before { content: ""; position: absolute; inset: 0; border-radius: inherit; }
-.b-image-settings { position: relative; z-index: 1; display: grid; place-items: center; width: 34px; height: 36px; flex: none; margin-inline-start: auto; color: var(--b-muted); background: transparent; border: 1px solid var(--b-line); border-radius: 8px; cursor: pointer; }
+.b-image-settings { display: grid; place-items: center; width: 34px; height: 36px; flex: none; margin-inline-start: auto; color: var(--b-muted); background: transparent; border: 1px solid var(--b-line); border-radius: 8px; cursor: pointer; }
 .b-image-settings svg { width: 16px; height: 16px; }
 .b-image-settings:hover, .b-image-settings:focus-visible { color: var(--b-ink); border-color: currentColor; }
 
@@ -5730,7 +5740,7 @@ body[data-active-tab="config"][data-config-view="catalog"] #panel-config .b-mode
 
 .b-model-editor__efforts {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 8px;
 }
 

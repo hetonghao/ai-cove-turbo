@@ -63,6 +63,7 @@ impl Fixture {
                 async move {
                     if uri.path() != "/gateway/v1/responses"
                         || headers.get("authorization").is_none_or(|v| v != key)
+                        || headers.contains_key("x-ai-cove-agent")
                     {
                         return StatusCode::FORBIDDEN.into_response();
                     }
@@ -139,6 +140,7 @@ impl Fixture {
     ) -> TestResult<StatusCode> {
         let mut request = reqwest::Client::new()
             .post(format!("{}/{}", self.routes[route].0, path))
+            .header("x-ai-cove-agent", "0")
             .body(body.to_string());
         if let Some((_, token)) = self.routes.get(auth) {
             request = request.bearer_auth(token);
@@ -230,6 +232,141 @@ async fn wire_matrix_rejects_cross_protocol_and_replay() -> TestResult {
     f.finish([1, 0]).await
 }
 
+async fn start_response_routes(
+    home: &std::path::Path,
+    addr: SocketAddr,
+) -> TestResult<(Manager, proxy::ProxyHandle)> {
+    let mut app = prepared(home)?;
+    app.point_to_fixture(addr, true)?;
+    let proxy = proxy::start_proxy_with_routes(
+        ProxyOptions {
+            upstream: format!("http://{addr}/v1").parse()?,
+            compression_enabled: Arc::new(AtomicBool::new(false)),
+            websocket_enabled: Arc::new(AtomicBool::new(true)),
+            ai_cove_private_websocket_zstd: true,
+            metrics: Arc::new(Metrics::default()),
+            listen_port: 0,
+        },
+        ModelPolicyStore::automatic(home.join("policy")),
+        None,
+        app.registry.clone(),
+    )
+    .await?;
+    app.listen(proxy.endpoint());
+    crate::routing::save_json(
+        &home.join(".pi/agent/models.json"),
+        &json!({"providers":{"mine":{"api":"openai-responses","baseUrl":"https://api.ai-cove.com/v1","apiKey":"pi-fixture","models":[{"id":"same"},{"id":"never-requested"}]}}}),
+    )?;
+    fs::create_dir_all(home.join(".codex"))?;
+    fs::write(
+        home.join(".codex/config.toml"),
+        "model_provider='mine'\nmodel='same'\n[model_providers.mine]\nbase_url='https://api.ai-cove.com/v1'\nwire_api='responses'\n",
+    )?;
+    app.auto_connect(false, false);
+    Ok((app, proxy))
+}
+
+#[tokio::test]
+async fn response_capabilities_follow_active_versions_without_reopening_the_vault() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (tx, mut probes) = tokio::sync::mpsc::unbounded_channel();
+    let generations = Arc::new(AtomicUsize::new(0));
+    let counter = generations.clone();
+    let router = Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
+        let response = if uri.path() == "/v1/transport/capabilities" {
+            let auth = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            let ws = auth == "Bearer codex-fixture";
+            let _ = tx.send((auth.to_owned(), uri.query().unwrap_or_default().to_owned()));
+            json!({"success":true, "version":1, "object":"transport_capabilities", "data":[
+                {"model":"same","allowed":true,"http":true,"responses_websocket":ws,
+                 "reason_code":if ws {"ok"} else {"no_responses_websocket_channel"}}
+            ]})
+        } else {
+            counter.fetch_add(1, Ordering::Relaxed);
+            json!({"id":"response", "status":"completed"})
+        };
+        async move { axum::Json(response) }
+    });
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let (mut app, proxy) = start_response_routes(temp.path(), addr).await?;
+    let registry = app.registry.clone();
+    let statuses = || proxy.binding_capabilities(&registry.active_cove_bindings());
+    let pi = registry.find(&Agent::Pi.native_id()).ok_or("Pi")?;
+    let codex = registry.find(&Agent::Codex.native_id()).ok_or("Codex")?;
+    proxy.set_capability_for_test("same", proxy::CapabilityTransport::WebSocket);
+    assert!(statuses().is_empty());
+    let reads = app.vault_reads();
+    let send = |id: &str, key: &str| {
+        reqwest::Client::new()
+            .post(format!(
+                "{}/t/{id}/v1/responses",
+                proxy.endpoint().trim_end_matches("/v1")
+            ))
+            .bearer_auth(key)
+            .body(r#"{"model":"same"}"#)
+            .send()
+    };
+    for (binding, key) in [(&pi, "pi-fixture"), (&codex, "codex-fixture")] {
+        assert!(send(&binding.target_id, key).await?.status().is_success());
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), probes.recv()).await?,
+            Some((format!("Bearer {key}"), "models=same".into()))
+        );
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while statuses().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    let visible = json!(statuses());
+    let transport = |version: &str| visible.get(version)?.pointer("/same/transport")?.as_str();
+    assert_eq!(transport(&pi.version), Some("http"));
+    assert_eq!(transport(&codex.version), Some("websocket"));
+    assert!(!visible.to_string().contains("fixture"));
+    assert!(
+        json!(app.state())
+            .get("agents")
+            .and_then(Value::as_array)
+            .ok_or("agents")?
+            .iter()
+            .any(|a| a.get("id").and_then(Value::as_str) == Some("pi")
+                && a.get("nativeVersion").and_then(Value::as_str) == Some(pi.version.as_str()))
+    );
+    assert!(
+        send(&pi.target_id, "pi-fixture")
+            .await?
+            .status()
+            .is_success()
+    );
+    assert!(
+        send(&pi.target_id, "other-fixture")
+            .await?
+            .status()
+            .is_success()
+    );
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(3), probes.recv()).await?,
+        Some(("Bearer other-fixture".into(), "models=same".into()))
+    );
+    assert!(!statuses().contains_key(&pi.version));
+    assert_eq!(app.vault_reads(), reads);
+    app.disconnect(Agent::Codex)?;
+    assert!(statuses().is_empty());
+    assert_eq!(generations.load(Ordering::Relaxed), 4);
+    app.shutdown()?;
+    proxy.stop().await;
+    server.abort();
+    Ok(())
+}
+
 #[tokio::test]
 async fn native_pi_uses_the_actual_endpoint_and_records_http_compression() -> TestResult {
     let temp = tempfile::tempdir()?;
@@ -237,7 +374,9 @@ async fn native_pi_uses_the_actual_endpoint_and_records_http_compression() -> Te
     let addr = listener.local_addr()?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let router = Router::new().fallback(move |uri: Uri, headers: HeaderMap, body: Bytes| {
-        let _ = tx.send((headers.get("content-encoding").cloned(), body));
+        if uri.path() != "/v1/transport/capabilities" {
+            let _ = tx.send((headers, body));
+        }
         async move {
             axum::Json(match uri.path() {
                 "/v1/responses" => json!({"id":"resp_ok", "status":"completed"}),
@@ -295,13 +434,19 @@ async fn native_pi_uses_the_actual_endpoint_and_records_http_compression() -> Te
             .post(format!("{base}/t/pi-native{endpoint}"))
             .header("content-type", "application/json; charset=utf-8")
             .header("user-agent", "codex_cli_rs/1.0")
+            .header("x-ai-cove-agent", "0")
+            .header("x-ai-cove-agent", "18")
+            .header("connection", "x-ai-cove-agent")
             .bearer_auth("sk-pi-fixture")
             .body(input.clone())
             .send()
             .await?;
         assert_eq!(response.status(), StatusCode::OK);
         response.bytes().await?;
-        let (encoding, bytes) = rx.recv().await.ok_or("missing upload")?;
+        let (headers, bytes) = rx.recv().await.ok_or("missing upload")?;
+        assert_eq!(headers.get_all("x-ai-cove-agent").iter().count(), 1);
+        assert_eq!(headers.get("x-ai-cove-agent").ok_or("agent")?, "2");
+        let encoding = headers.get("content-encoding").cloned();
         if compress {
             assert_eq!(
                 encoding.as_ref().and_then(|v| v.to_str().ok()),

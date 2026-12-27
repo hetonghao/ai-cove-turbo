@@ -1003,10 +1003,19 @@ fn visible_apps_follows_cc_switch_until_the_user_saves_a_turbo_selection() -> Re
     };
     visible.insert("pi".into(), json!(false));
     assert!(manager.save_visible_agents(&prefs(&visible)?).is_err());
+    visible.insert("gemini".into(), json!(true));
+    assert!(manager.save_visible_agents(&prefs(&visible)?).is_err());
     visible.insert("dsh".into(), json!(true));
     manager.save_visible_agents(&prefs(&visible)?)?;
     let reopened = Manager::new(home.into(), &data);
-    assert_eq!(ids(&reopened)?, ["dsh"]);
+    assert_eq!(ids(&reopened)?, ["gemini", "dsh"]);
+    assert_eq!(
+        Agent::ALL
+            .iter()
+            .filter(|a| a.available_in_release())
+            .count(),
+        14
+    );
     assert_eq!(super::read_json::<Value>(&settings)?, Some(cc));
     assert!(!home.join(".dsh").exists());
     Ok(())

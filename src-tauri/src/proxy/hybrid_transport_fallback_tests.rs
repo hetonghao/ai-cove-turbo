@@ -1,6 +1,61 @@
 use super::*;
 
 #[tokio::test]
+async fn first_codex_frame_labels_private_handshake_and_http_fallback() -> io::Result<()> {
+    check_first_frame_label(true).await
+}
+
+#[tokio::test]
+async fn private_protocol_alone_does_not_label_a_non_cove_upstream() -> io::Result<()> {
+    check_first_frame_label(false).await
+}
+
+async fn check_first_frame_label(cove: bool) -> io::Result<()> {
+    let mut server = FixtureServer::start(FixtureConfig {
+        private: PrivateBehavior::ActiveTransportFallback,
+        delay_http: false,
+    })
+    .await?;
+    if !cove {
+        // Only the numeric loopback host represents the AI Cove fixture.
+        server
+            .fixture
+            .upstream
+            .set_host(Some("localhost"))
+            .map_err(io::Error::other)?;
+    }
+    let (proxy, _) = start_test_proxy(&server).await?;
+    let (mut client, _) = connect_local(&proxy).await?;
+    client
+        .send(Message::Text(
+            serde_json::json!({
+                "type":"response.create", "model":"test", "input":"test",
+                "client_metadata":{"x-codex-turn-metadata":"{}"}
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .map_err(io::Error::other)?;
+    assert_eq!(next_event_type(&mut client).await?, "response.completed");
+    send_create(&mut client).await?;
+    assert_eq!(next_event_type(&mut client).await?, "response.completed");
+    let headers = server.fixture.state.agent_headers.lock().await.clone();
+    assert!(headers.iter().any(|(upgrade, _)| *upgrade));
+    assert!(headers.iter().any(|(upgrade, _)| !*upgrade));
+    assert!(
+        headers
+            .iter()
+            .all(|(_, id)| id.as_deref() == cove.then_some("0")),
+        "{headers:?}"
+    );
+    drop(client);
+    proxy.stop().await;
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn capability_shutdown_stops_pending_handshake_retries() -> io::Result<()> {
     let server = FixtureServer::start(FixtureConfig {
         private: PrivateBehavior::Fail,

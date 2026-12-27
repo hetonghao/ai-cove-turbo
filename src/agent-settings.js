@@ -60,6 +60,8 @@
           targets.some((t) => t.selection.agent === app.id && (t.active || t.attached))),
     );
   }
+  const deferredAgents = new Set(["claude-desktop", "gemini", "copilot", "codebuddy", "qoder"]);
+  const released = (app) => !deferredAgents.has(app.id);
   function nativeModels(app) {
     const models = new Map();
     const existing = (rawModelId, apiFormat) => ({
@@ -72,9 +74,19 @@
     for (const provider of app.native?.providers || []) {
       for (const id of provider.models) {
         const api = Object.hasOwn(provider.formats || {}, id) ? provider.formats[id] : null;
-        const saved = models.get(id);
-        if (saved && saved.apiFormat !== api) saved.apiFormat = null;
-        else if (!saved) models.set(id, existing(id, api));
+        const saved = models.get(id) || existing(id, api);
+        if (saved.apiFormat !== api) saved.apiFormat = null;
+        const effort = Object.hasOwn(provider.reasoningByModel || {}, id) && provider.reasoningByModel[id];
+        if (effort?.reasoningLevels?.length) {
+          // Duplicate models only advertise levels shared by their sources.
+          saved.reasoningLevels = saved.reasoningLevels
+            ? saved.reasoningLevels.filter((level) => effort.reasoningLevels.includes(level))
+            : effort.reasoningLevels;
+          const preferred = saved.reasoning === undefined || saved.reasoning === effort.reasoning
+            ? effort.reasoning : null;
+          saved.reasoning = saved.reasoningLevels.includes(preferred) ? preferred : null;
+        }
+        models.set(id, saved);
       }
     }
     // Some clients store the selected model separately from the provider's model list.
@@ -102,7 +114,12 @@
       for (const model of selection.models) {
         const previous = configured.get(model.rawModelId);
         const apiFormat = previous && previous.apiFormat !== model.apiFormat ? null : model.apiFormat;
-        configured.set(model.rawModelId, { ...model, apiFormat });
+        const row = { ...model, apiFormat };
+        if (!model.reasoningLevels?.length && previous?.reasoningLevels?.length) {
+          row.reasoningLevels = previous.reasoningLevels;
+          row.reasoning = previous.reasoning;
+        }
+        configured.set(model.rawModelId, row);
         if (selection.defaultId && selection.defaultId === model.candidateId && !selection.project)
           defaultModel = model.rawModelId;
       }
@@ -117,8 +134,31 @@
       available: catalog.filter((row) => !configured.has(row.rawModelId)),
     };
   }
+  function managedModels(state) {
+    if (!state) return [];
+    const models = new Map();
+    const collect = (rows, bindingVersion, httpOnlyRoute) => {
+      for (const row of rows) {
+        const key = JSON.stringify([row.rawModelId, row.apiFormat, bindingVersion, httpOnlyRoute]);
+        const model = { ...row };
+        if (bindingVersion) model.bindingVersion = bindingVersion;
+        if (httpOnlyRoute) model.httpOnlyRoute = true;
+        models.set(key, model);
+      }
+    };
+    for (const target of state.targets) {
+      if (target.active) collect(target.selection.models, target.version, target.selection.websockets === false);
+    }
+    for (const app of state.agents) {
+      const providers = app.native?.providers?.filter((p) => p.route === "turbo");
+      if (providers?.length) {
+        collect(nativeModels({ native: { ...app.native, providers } }), app.nativeVersion, Boolean(app.id && app.id !== "codex"));
+      }
+    }
+    return [...models.values()];
+  }
   if (typeof module !== "undefined") {
-    module.exports = { requestsFor, verification, isManaged, nativeModels, modelGroups, detectionOnly };
+    module.exports = { requestsFor, verification, isManaged, nativeModels, modelGroups, detectionOnly, managedModels, matchedOperation, released };
     return;
   }
   const list = window.TurboCandidates;
@@ -152,7 +192,8 @@
     if (!catalog) return;
     const agents = document.querySelector("[data-routing-agents]");
     const setup = document.querySelector("[data-cove-setup]");
-    const dialog = document.querySelector("#routing-dialog");
+    let dialog = document.querySelector("#routing-dialog");
+    const parents = [];
     const notice = document.querySelector("[data-routing-notice]");
     const noticeMessage = notice.querySelector("[data-notice-message]");
     let noticeTimer;
@@ -174,8 +215,9 @@
     const editable = (app) => !detectionOnly(app, state.targets);
     const groupsFor = (app) => modelGroups(app, state.targets, state.catalog.models);
     const detected = (app) => app.installed || app.detected;
+    const availableAgents = () => state.agents.filter(released);
     const visibleAgents = () =>
-      state.agents
+      availableAgents()
         .filter((app) => app.visible !== false)
         .sort(
           (a, b) =>
@@ -231,37 +273,59 @@
       else node.textContent = message || "";
       if (host === notice) scheduleDismissal();
     }
-    function close() {
+    function dismiss() {
       ++requestVersion;
       dialog.close();
       dialog.replaceChildren();
-      onSubmit = undefined;
+      const parent = parents.pop();
+      if (!parent) {
+        onSubmit = undefined;
+        return;
+      }
+      dialog.remove();
+      dialog = parent.dialog;
+      onSubmit = parent.submit;
+      dialog.inert = false;
+      dialog.removeAttribute("aria-hidden");
+      parent.focus?.focus({ preventScroll: true });
     }
-    function show(heading, note, body, actions, save, app) {
+    function close() {
+      while (dialog.open) dismiss();
+    }
+    function bindDialog(node) {
+      node.oncancel = (event) => {
+        event.preventDefault();
+        if (!busy) dismiss();
+      };
+      node.onsubmit = (event) => {
+        event.preventDefault();
+        if (onSubmit) void run(() => onSubmit(event.target));
+      };
+    }
+    bindDialog(dialog);
+    function show(heading, note, body, actions, save, app, backLabel = "返回") {
       dismissNotice();
       ++requestVersion;
-      const previous = ui("[data-manager]")?.closest("form");
-      const previousSubmit = onSubmit;
-      const previousFocus = document.activeElement;
-      const pane = previous?.querySelector('[role="tabpanel"]:not([inert])');
-      const previousTop = pane?.scrollTop;
-      const canReturn = previous && !app;
-      const cancel = canReturn ? button("return", "返回") : button("close", app ? "完成" : "取消");
-      dialog.innerHTML = `<form><header>${app ? icon(app) : ""}<div><h2 id="rt-form-heading" tabindex="-1">${esc(heading)}</h2>${note ? `<p>${esc(note)}</p>` : ""}</div><button class="rt-close" type="button" data-rt="close" aria-label="关闭"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button></header>
+      if (app) {
+        while (parents.length) dismiss();
+      } else if (dialog.open) {
+        parents.push({ dialog, submit: onSubmit, focus: document.activeElement });
+        dialog.inert = true;
+        dialog = document.createElement("dialog");
+        dialog.className = "rt-dialog rt-secondary";
+        document.body.append(dialog);
+        bindDialog(dialog);
+      }
+      const headingId = "rt-form-heading" + (parents.length || "");
+      dialog.setAttribute("aria-labelledby", headingId);
+      const cancel = button("dismiss", parents.length ? backLabel : app ? "完成" : "取消");
+      dialog.innerHTML = `<form><header>${app ? icon(app) : ""}<div><h2 id="${headingId}" tabindex="-1">${esc(heading)}</h2>${note ? `<p>${esc(note)}</p>` : ""}</div><button class="rt-close" type="button" data-rt="dismiss" aria-label="关闭"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button></header>
         <div class="rt-body">${body}</div><div role="alert" data-form-feedback hidden></div>
         <footer>${cancel}${actions}</footer></form>`;
       onSubmit = save;
       if (!dialog.open) dialog.showModal();
+      parents.at(-1)?.dialog.setAttribute("aria-hidden", "true");
       (ui("[autofocus]") || ui("h2")).focus({ preventScroll: true });
-      if (canReturn)
-        ui('[data-rt="return"]').onclick = (event) => {
-          event.stopPropagation();
-          if (busy) return;
-          dialog.replaceChildren(previous);
-          onSubmit = previousSubmit;
-          if (pane) pane.scrollTop = previousTop;
-          previousFocus?.focus({ preventScroll: true });
-        };
     }
     function confirmAction(heading, note, label, action) {
       show(heading, note, "", submit(label, "danger"), action);
@@ -282,10 +346,9 @@
     }
     async function reload(message, rescan = false) {
       const data = await call("get_routing_state", { rescan });
-      const firstLoad = !state;
       state = data;
-      for (const agent of state.agents) names[agent.id] = agent.name;
-      if (firstLoad) onAgentsReady?.();
+      for (const agent of availableAgents()) names[agent.id] = agent.name;
+      onAgentsReady?.();
       for (const filter of fields('[data-live-agent], [data-filter="agent"]', document)) {
         const before = filter.value;
         filter.innerHTML =
@@ -294,6 +357,7 @@
             .map((app) => option(app.id, app.name, before))
             .join("") +
           option("manual", "手工与旧版", before);
+        agentFilter(filter);
         if (filter.value !== before) filter.dispatchEvent(new Event("change", { bubbles: true }));
       }
       document.querySelector("[data-candidate-count]").textContent = data.catalog.models.length;
@@ -313,6 +377,110 @@
         .map(([, value]) => value);
       tell(message || alerts.join(" · "), !message && alerts.length > 0);
     }
+    const menu = document.createElement("div");
+    menu.id = "rt-agent-options";
+    menu.hidden = true;
+    menu.setAttribute("role", "listbox");
+    document.body.append(menu);
+    let opener, positionMenu;
+    function hideOptions() {
+      if (!opener) return;
+      opener.setAttribute("aria-expanded", "false");
+      opener.removeAttribute("aria-activedescendant");
+      menu.hidden = true;
+      menu.replaceChildren();
+      opener = positionMenu = null;
+    }
+    window.addEventListener("resize", hideOptions);
+    document.addEventListener("scroll", (event) => {
+      if (event.target !== menu) positionMenu?.();
+    }, true);
+    function agentFilter(select) {
+      hideOptions();
+      const label = select.getAttribute("aria-label") || "筛选统计应用";
+      const trigger = select.nextElementSibling?.classList.contains("rt-agent-filter")
+        ? select.nextElementSibling : document.createElement("button");
+      trigger.type = "button";
+      trigger.className = "rt-agent-filter";
+      trigger.setAttribute("role", "combobox");
+      trigger.setAttribute("aria-label", label);
+      trigger.setAttribute("aria-controls", menu.id);
+      trigger.setAttribute("aria-expanded", "false");
+      select.hidden = true;
+      select.after(trigger);
+      const optionContent = (entry) => {
+        const app = client(entry.value);
+        return (app ? icon(app) : "") + "<span>" + esc(entry.text) + "</span>";
+      };
+      const sync = () => {
+        trigger.innerHTML = optionContent(select.selectedOptions[0]) +
+          '<svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>';
+        trigger.dataset.selected = String(select.selectedIndex > 0);
+      };
+      select.onchange = sync;
+      sync();
+      let current;
+      const highlight = (index) => {
+        current = Math.min(select.length - 1, Math.max(0, index));
+        menu.querySelector("[data-current]")?.removeAttribute("data-current");
+        const active = menu.children[current];
+        active.dataset.current = "";
+        trigger.setAttribute("aria-activedescendant", active.id);
+        if (active.offsetTop < menu.scrollTop) menu.scrollTop = active.offsetTop;
+        else if (active.offsetTop + active.offsetHeight > menu.scrollTop + menu.clientHeight)
+          menu.scrollTop = active.offsetTop + active.offsetHeight - menu.clientHeight;
+      };
+      const choose = (index) => {
+        hideOptions();
+        select.selectedIndex = index;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+        trigger.focus({ preventScroll: true });
+      };
+      const open = () => {
+        trigger.focus({ preventScroll: true });
+        opener = trigger;
+        trigger.setAttribute("aria-expanded", "true");
+        menu.setAttribute("aria-label", label);
+        menu.innerHTML = Array.from(select.options, (entry, index) =>
+          `<div role="option" id="rt-agent-option-${index}" data-index="${index}" aria-selected="${entry.selected}">${optionContent(entry)}</div>`,
+        ).join("");
+        menu.hidden = false;
+        positionMenu = () => {
+          const rect = trigger.getBoundingClientRect();
+          if (rect.bottom < 0 || rect.top > innerHeight) return hideOptions();
+          const above = rect.top > innerHeight - rect.bottom && innerHeight - rect.bottom < 320;
+          menu.style.maxHeight = Math.min(320, (above ? rect.top : innerHeight - rect.bottom) - 12) + "px";
+          menu.style.left = Math.max(8, Math.min(rect.left, innerWidth - menu.offsetWidth - 8)) + "px";
+          menu.style.top = (above ? rect.top - menu.offsetHeight - 4 : rect.bottom + 4) + "px";
+        };
+        positionMenu();
+        menu.onmousedown = (event) => event.preventDefault();
+        menu.onclick = (event) => {
+          const entry = event.target.closest("[data-index]");
+          if (entry) choose(Number(entry.dataset.index));
+        };
+        highlight(select.selectedIndex);
+      };
+      trigger.onblur = hideOptions;
+      trigger.onclick = () => opener === trigger ? hideOptions() : open();
+      trigger.onkeydown = (event) => {
+        const key = event.key;
+        if (!["ArrowDown", "ArrowUp", "Home", "End", "Enter", " ", "Escape"].includes(key)) return;
+        if (key === "Escape" && !opener) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (key === "Escape") return hideOptions();
+        if (!opener) return open();
+        if (key === "Enter" || key === " ") return choose(current);
+        highlight({ ArrowDown: current + 1, ArrowUp: current - 1, Home: 0, End: select.length - 1 }[key]);
+      };
+    }
+    function agentIcons(apps, labels, tooltip) {
+      const images = apps.slice(0, 4).map((app) => icon(app, app.name)).join("");
+      const extra = (max) => apps.length > max ? `<span class="rt-more-${max}">+${apps.length - max}</span>` : "";
+      return `<span class="rt-used-by c-transport__detail" tabindex="0" role="img" aria-label="${tooltip === "rt-managed" ? "已接管的智能体" : "已配置的智能体"}" aria-describedby="${tooltip}">${images}${extra(4)}${extra(2)}
+        <span class="c-transport__tooltip rt-usage-tooltip" role="tooltip" id="${tooltip}">${esc(labels.join("、"))}</span></span>`;
+    }
     function usageIcons(item) {
       const used = usageIndex.get(item.rawModelId) || [];
       if (!used.length) return '<span class="rt-used-by"><span class="sr-only">未应用</span></span>';
@@ -322,11 +490,7 @@
           : model.apiFormat && model.apiFormat !== item.apiFormat;
         return app.name + (changed ? " · 与候选有差异" : "");
       });
-      const tooltip = "rt-used-" + esc(item.candidateId);
-      const images = used.slice(0, 4).map(({ app }) => icon(app, app.name)).join("");
-      const extra = (max) => used.length > max ? `<span class="rt-more-${max}">+${used.length - max}</span>` : "";
-      return `<span class="rt-used-by c-transport__detail" tabindex="0" role="img" aria-label="已配置的智能体" aria-describedby="${tooltip}">${images}${extra(4)}${extra(2)}
-        <span class="c-transport__tooltip rt-usage-tooltip" role="tooltip" id="${tooltip}">${esc(labels.join("、"))}</span></span>`;
+      return agentIcons(used.map(({ app }) => app), labels, "rt-used-" + esc(item.candidateId));
     }
     function modelRows() {
       const rows = state.catalog.models;
@@ -388,6 +552,7 @@
           </div>
         </div>
         <div class="b-model-catalog__list" data-rows aria-live="polite"></div>`;
+      agentFilter(ui('[data-candidate-filter="agent"]', catalog));
       modelRows();
       ui("[data-rows]", catalog).scrollTop = scroll;
     }
@@ -398,7 +563,7 @@
     }
     function editor(item, copy = false) {
       dismissNotice();
-      const row = item || {};
+      const row = item ? list.recoverEfforts(item, usageIndex) : {};
       const id = copy ? null : row.candidateId;
       const model = {
         slug: copy ? "" : row.rawModelId || "",
@@ -436,9 +601,9 @@
     }
 
     function savedKeys() {
-      return state.agents.filter((app) => editable(app) && app.keySource === "agent");
+      return availableAgents().filter((app) => editable(app) && app.keySource === "agent");
     }
-    function discovery() {
+    function discovery(initial) {
       let results = [];
       const keys = savedKeys().filter((app) => app.visible !== false);
       if (!state.globalKey && !keys.length) {
@@ -487,14 +652,15 @@
           label.hidden = !label.textContent.toLowerCase().includes(term);
       }
       search.oninput = filterResults;
-      async function loadModels() {
+      async function loadModels(result) {
         const version = ++requestVersion;
         fetch.disabled = true;
         results = [];
         found.replaceChildren();
         tell("正在读取模型列表…");
         try {
-          const data = await call("discover_models", { agent: select.value || null });
+          if (result?.error) throw new Error("全局密钥已保存。获取列表失败，请重试。" + result.error);
+          const data = result ? result.discovery : await call("discover_models", { agent: select.value || null });
           if (version !== requestVersion) return;
           results = data.models;
           found.innerHTML = results
@@ -517,7 +683,7 @@
         event.stopPropagation();
         void loadModels();
       };
-      if (state.globalKey) void loadModels();
+      if (state.globalKey) void loadModels(initial);
     }
     function keyFields(agent, saved, setupForm = false) {
       const keys = agent ? [] : savedKeys();
@@ -559,18 +725,18 @@
       navigate("settings");
       firstField.focus();
     }
-    async function saveSecret(form, agent) {
+    async function saveSecret(form, agent, discoverAfter = false) {
       const field = form.elements.apiKey;
       const source = form.elements.keySource?.value;
-      if (!agent && source) {
+      if (!discoverAfter && !agent && source) {
         field.value = "";
         await call("use_agent_key_as_global", { agent: source });
         return;
       }
-      const input = { agent, apiKey: field.value.trim() };
+      const input = { agent: source || agent, apiKey: source ? null : field.value.trim() };
       field.value = "";
       try {
-        await call("set_cove_key", input);
+        return await call(discoverAfter ? "setup_and_discover" : "set_cove_key", input);
       } finally {
         input.apiKey = "";
       }
@@ -582,15 +748,15 @@
       form.setAttribute("aria-busy", "true");
       for (const button of fields("button", form)) button.disabled = true;
       try {
-        if (useKey) await saveSecret(form, null);
-        else {
+        const initial = useKey && await saveSecret(form, null, true);
+        if (!useKey) {
           form.elements.apiKey.value = "";
           await call("finish_setup");
         }
         setup.hidden = true;
         navigate(useKey ? "catalog" : "settings");
         await reload(useKey ? "全局密钥已保存。选择模型后，可应用到智能体。" : "已保留现有连接方式。");
-        if (useKey) discovery();
+        if (useKey) discovery(initial);
       } catch (e) {
         if (setup.hidden) throw e;
         error.innerHTML = problem(e);
@@ -638,10 +804,10 @@
         (canReset ? button("clear-key", reset, "plain", agent) : "") +
           submit(discoverAfter ? "保存并选择模型" : "保存密钥"),
         async (form) => {
-          await saveSecret(form, agent);
+          const initial = await saveSecret(form, agent, discoverAfter);
           close();
           await reload("密钥已保存。" + keyEffect(agent));
-          if (discoverAfter) discovery();
+          if (discoverAfter) discovery(initial);
         },
       );
       bindKeySource(ui("form")).focus();
@@ -792,7 +958,7 @@
       );
     }
     function manageAgents() {
-      const apps = state.agents;
+      const apps = availableAgents();
       const body = apps
         .map(
           (app) =>
@@ -809,7 +975,8 @@
         <div class="rt-app-grid">${body}</div>`,
         submit("保存选择"),
         async () => {
-          const visible = Object.fromEntries(boxes.map((box) => [box.dataset.visibleAgent, box.checked]));
+          const visible = Object.fromEntries(state.agents.map((app) => [app.id, app.visible !== false]));
+          for (const box of boxes) visible[box.dataset.visibleAgent] = box.checked;
           await call("save_visible_agents", { visible });
           close();
           await reload("已保存智能体选择。");
@@ -886,10 +1053,14 @@
     }
     function renderAgents() {
       const visible = visibleAgents();
-      const hiddenActive = state.agents.filter((app) => app.visible === false && connected(app.id));
+      const group = document.querySelector("[data-managed-agents]");
+      const managed = visible.filter((app) => connected(app.id));
+      group.hidden = !managed.length;
+      group.innerHTML = managed.length ? agentIcons(managed, managed.map((app) => app.name), "rt-managed") : "";
+      const hiddenActive = availableAgents().filter((app) => app.visible === false && connected(app.id));
       const heading = title(
         "智能体",
-        `已选 ${visible.length} / ${state.agents.length}，本机已检测到 ${state.agents.filter(detected).length} 个。`,
+        `已选 ${visible.length} / ${availableAgents().length}，本机已检测到 ${availableAgents().filter(detected).length} 个。`,
         button("reload", "重新检测", "plain") + button("manage-agents", "管理智能体"),
       );
       const rows = visible
@@ -912,8 +1083,8 @@
           const tone = issue ? "warning" : connected(app.id) ? "managed" : "";
           const desktop = app.id === "codex" && !issue;
           const actionStatus = desktop
-            ? `<span data-codex-status class="rt-status ${tone}" data-fallback="${esc(status)}"></span>
-              <button type="button" class="rt-button plain rt-restart" data-action="restart-codex" data-managed="${connected(app.id)}" hidden>重启</button>`
+            ? `<button type="button" class="rt-button plain rt-restart" data-action="restart-codex" data-managed="${connected(app.id)}" hidden>重启</button>
+              <span data-codex-status class="rt-status ${tone}" data-fallback="${esc(status)}"></span>`
             : status ? `<span class="rt-status ${tone}">${status}</span>` : "";
           const controls = editable(app)
             ? `<div class="rt-actions">
@@ -931,8 +1102,7 @@
         rows +
         (hiddenActive.length
           ? `<p class="rt-note">${esc(hiddenActive.map((app) => app.name).join("、"))} 的接入仍保留。重新勾选后可以调整。</p>`
-          : "") +
-        `<footer class="rt-note"><span>手动接入　<code>${esc(state.endpoint || "本机通道未启动")}</code></span><span>检测结果仅反映本机配置。</span></footer>`;
+          : "");
       const restart = ui('[data-action="restart-codex"]', agents);
       if (restart) renderCodexAction(restart);
     }
@@ -948,7 +1118,39 @@
         <small>${esc(list.formats[model.apiFormat] || "待确认端点")}</small>${status}
         <button type="button" class="rt-button plain rt-remove-model" data-rt="remove-configured" data-id="${id}" aria-label="从 ${esc(app.name)} 移除 ${id}" aria-haspopup="dialog">移除</button></li>`;
     }
-    function removeConfigured(modelId) {
+    function anchorRemoval(bubble, anchor) {
+      bubble.classList.add("rt-removal-bubble");
+      const position = () => {
+        const rect = anchor.getBoundingClientRect();
+        const gap = 10;
+        const above = rect.top > innerHeight - rect.bottom;
+        const room = (above ? rect.top : innerHeight - rect.bottom) - 2 * gap;
+        const left = Math.max(gap, Math.min(rect.right + 8 - bubble.offsetWidth, innerWidth - bubble.offsetWidth - gap));
+        bubble.dataset.placement = above ? "above" : "below";
+        bubble.style.setProperty("--rt-tip", rect.left + rect.width / 2 - left + "px");
+        bubble.style.setProperty("--rt-room", room + "px");
+        bubble.style.left = left + "px";
+        bubble.style.top = (above ? rect.top - bubble.offsetHeight - gap : rect.bottom + gap) + "px";
+      };
+      bubble.onclick = (event) => {
+        if (event.target !== bubble || busy) return;
+        const rect = bubble.getBoundingClientRect();
+        if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom)
+          dismiss();
+      };
+      const observer = new ResizeObserver(position);
+      observer.observe(bubble);
+      window.addEventListener("resize", position);
+      window.addEventListener("scroll", position, true);
+      bubble.onclose = () => {
+        observer.disconnect();
+        window.removeEventListener("resize", position);
+        window.removeEventListener("scroll", position, true);
+      };
+      position();
+    }
+    function removeConfigured(anchor) {
+      const modelId = anchor.dataset.id;
       const agent = ui("[data-manager]").dataset.manager;
       const app = client(agent);
       const { assignments } = groupsFor(app);
@@ -957,20 +1159,20 @@
           t.selection.models.some((m) => m.rawModelId === modelId))
         .map((t) => ({ id: t.id, label: t.selection.project ? "项目 · " + t.selection.project : "Turbo 手动分配" }));
       if (nativeModels(app).some((m) => m.rawModelId === modelId))
-        sources.push({ id: null, label: "客户端原有的 AI Cove 配置" });
+        sources.push({ id: null, label: "客户端原有配置" });
       if (!sources.length) throw new Error("配置已变化，请重新检测后再试。");
       const selected = new Set(fields('[name="chosen"]:checked').map((box) => box.value));
       const top = ui("#rt-configured").scrollTop;
       const multiple = sources.length > 1;
       const scope = multiple
-        ? `<label>选择要移除的配置<select name="scope">${sources.map((s, i) => option(String(i), s.label, "0")).join("")}</select></label>
-          <small>这个模型有多处配置。移除一处后，其他配置仍会显示。</small>`
-        : `<p>${esc(sources[0].label)}</p>`;
+        ? `<label>来源<select name="scope" aria-label="选择要移除的配置">${sources.map((s, i) => option(String(i), s.label, "0")).join("")}</select></label>`
+        : "";
       let preview;
+      anchor.focus({ preventScroll: true });
       show(
-        "从 " + app.name + " 移除模型",
-        "只修改选定的配置。保留模型候选和其他智能体的设置。",
-        `<div class="rt-fields rt-removal">${scope}<strong>${esc(modelId)}</strong><div data-removal-preview role="status"></div></div>`,
+        `从 ${app.name} 移除 ${modelId}？`,
+        "",
+        `<div class="rt-removal">${scope}<div data-removal-preview role="status"></div></div>`,
         submit("确认移除", "danger"),
         async () => {
           if (!preview) return;
@@ -989,7 +1191,10 @@
           tell(`已从 ${app.name} 的所选配置移除 ${modelId}。请重新加载客户端。`);
           ui('[role="tab"][aria-selected="true"]').focus({ preventScroll: true });
         },
+        null,
+        "取消",
       );
+      anchorRemoval(dialog, anchor);
       const picker = ui('[name="scope"]');
       const confirm = ui('[type="submit"]');
       const feedback = ui("[data-removal-preview]");
@@ -1004,11 +1209,14 @@
           const data = await call("preview_model_removal", { agent, modelId, targetId: source.id });
           if (version !== requestVersion) return;
           const note = data.release
-            ? "这是本次分配的最后一个模型。移除后将解除这项分配，恢复之前的配置。"
+            ? "这是最后一个模型。移除后将解除分配，恢复原配置。"
             : !source.id && agent === "codex"
-              ? "从 Codex 可选列表移除，保留目录中的模型定义。"
-              : data.entries > 1 ? `将一并移除 ${data.entries} 处同名的 AI Cove 模型。` : "";
-          feedback.innerHTML = `${note ? `<p>${esc(note)}</p>` : ""}<b>将修改的文件</b>${data.files.map((path) => `<code>${esc(path)}</code>`).join("")}`;
+              ? "只从可选列表移除，保留目录中的模型定义。"
+              : data.entries > 1
+                ? `将移除 ${data.entries} 处同名配置，保留模型候选。`
+                : multiple ? "只移除所选来源，其他配置仍保留。" : `只修改「${source.label}」，保留模型候选。`;
+          const files = data.files.map((path) => `<code>${esc(path)}</code>`).join("");
+          feedback.innerHTML = `<p>${esc(note)}</p><div class="rt-removal-files">将修改<div>${files}</div></div>`;
           preview = data;
           confirm.disabled = false;
         } catch (error) {
@@ -1112,7 +1320,7 @@
       );
       const controls = fields("[data-model-pane]");
       const next = ui('[type="submit"]');
-      const finish = ui('footer [data-rt="close"]');
+      const finish = ui('footer [data-rt="dismiss"]');
       const sync = () => {
         const count = fields('[name="chosen"]:checked').length;
         next.disabled = !count;
@@ -1358,20 +1566,14 @@
           );
           return;
         }
-        const original = ui("form");
-        const save = onSubmit;
-        showPreview(results, () => {
-          dialog.replaceChildren(original);
-          onSubmit = save;
-          ui("[data-choose-agent]:checked")?.focus();
-        });
+        showPreview(results);
       }
       ui('[data-rt="export"]').onclick = (event) => {
         event.stopPropagation();
         void run(() => preview(true));
       };
     }
-    function showPreview(results, back) {
+    function showPreview(results) {
       const content = results
         .map(({ request, value, error }, index) => {
           const target = appTitle(client(request.agent));
@@ -1409,7 +1611,7 @@
         "确认配置变更",
         "勾选要由 Turbo 接管的智能体。确认后请重新加载对应客户端。",
         content,
-        button("back", "返回调整") + (results.some((r) => r.value) ? submit("确认应用") : ""),
+        results.some((r) => r.value) ? submit("确认应用") : "",
         async (form) => {
           const chosen = new FormData(form).getAll("apply");
           if (!chosen.length) throw new Error("没有选中可以应用的目标。");
@@ -1435,7 +1637,8 @@
                 run(async () => {
                   const request = { ...row.request, revision: state.catalog.revision };
                   const value = await call("preview_application", { request });
-                  showPreview([{ request, value }], back);
+                  dismiss();
+                  showPreview([{ request, value }]);
                 });
               section.append(retry);
             }
@@ -1450,11 +1653,9 @@
             `已应用 ${count} 个目标。${count === chosen.length ? "请重载对应客户端。" : "未成功的目标可单独重试。"}`,
           );
         },
+        null,
+        "返回调整",
       );
-      ui('[data-rt="back"]').onclick = (event) => {
-        event.stopPropagation();
-        back();
-      };
     }
     async function act(control) {
       const { rt: action, id } = control.dataset;
@@ -1462,6 +1663,9 @@
       const item = find(id);
       const target = state.targets.find((t) => t.id === id);
       switch (action) {
+        case "dismiss":
+          dismiss();
+          break;
         case "close":
           close();
           break;
@@ -1469,7 +1673,7 @@
           manageAgent(id);
           break;
         case "remove-configured":
-          removeConfigured(id);
+          removeConfigured(control);
           break;
         case "add-configured":
         case "add-all-configured":
@@ -1598,14 +1802,6 @@
           break;
       }
     }
-    dialog.addEventListener("cancel", (e) => {
-      e.preventDefault();
-      if (!busy) close();
-    });
-    dialog.addEventListener("submit", (event) => {
-      event.preventDefault();
-      if (onSubmit) void run(() => onSubmit(event.target));
-    });
     document.addEventListener("click", (event) => {
       const action = event.target.closest("[data-rt]");
       if (action) void run(() => act(action));
@@ -1649,9 +1845,11 @@
     return {
       reorder,
       sourceName,
+      managedModels: () => managedModels(state),
+      matchedOperation,
       requestIcon(id) {
         const app = state && client(id);
-        return app ? icon(app, app.name) : "";
+        return app && released(app) ? icon(app, app.name) : "";
       },
       refreshTransport() {
         if (state && activeView === "catalog" && !state.problems?.catalog) modelRows();

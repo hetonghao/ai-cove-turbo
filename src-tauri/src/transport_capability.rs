@@ -23,6 +23,7 @@ pub(super) const CAPABILITY_SNAPSHOT_FILE: &str = "transport-capabilities.json";
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CapabilityModelStatus {
     pub(crate) allowed: bool,
+    pub(crate) http: bool,
     pub(crate) transport: CapabilityTransport,
     pub(crate) reason_code: String,
     #[serde(default)]
@@ -203,6 +204,7 @@ impl CapabilityCache {
                 item.model.clone(),
                 CapabilityModelStatus {
                     allowed: item.allowed,
+                    http: item.http || transport == CapabilityTransport::WebSocket,
                     transport,
                     reason_code: item.reason_code.clone(),
                     image_processing: item.image_processing.clone(),
@@ -280,6 +282,7 @@ impl CapabilityCache {
             .entry(model.to_owned())
             .or_insert(CapabilityModelStatus {
                 allowed: true,
+                http: false,
                 transport: CapabilityTransport::HttpOnly,
                 reason_code: String::new(),
                 image_processing: None,
@@ -374,11 +377,10 @@ impl CapabilityCache {
             .map(|(model, status)| {
                 let allowed = status.allowed;
                 let responses_websocket = status.transport == CapabilityTransport::WebSocket;
-                let http = status.transport == CapabilityTransport::HttpOnly || responses_websocket;
                 CapabilityItem {
                     model: model.clone(),
                     allowed,
-                    http,
+                    http: status.http,
                     responses_websocket,
                     reason_code: status.reason_code.clone(),
                     image_processing: status.image_processing.clone(),
@@ -438,6 +440,7 @@ impl CapabilityCache {
             model.to_owned(),
             CapabilityModelStatus {
                 allowed: true,
+                http: true,
                 transport,
                 reason_code: "test".to_owned(),
                 image_processing: Some("v1/webp".into()),
@@ -643,6 +646,17 @@ mod tests {
         .expect("valid capability response");
         cache.apply(&response, Duration::from_secs(30));
         assert!(!cache.needs_refresh(&["gpt-http".to_owned()]));
+        assert_eq!(
+            cache
+                .statuses()
+                .get("gpt-http")
+                .map(|s| (s.allowed, s.http, s.transport.as_str())),
+            Some((true, true, "http"))
+        );
+        assert_eq!(
+            cache.snapshot_response().data.first().map(|s| s.http),
+            Some(true)
+        );
     }
 
     #[test]
@@ -770,6 +784,14 @@ mod tests {
         )
         .expect("valid capability response");
         cache.apply(&response, Duration::from_secs(30));
+        assert_eq!(
+            cache.statuses().get("unavailable").map(|s| s.http),
+            Some(false)
+        );
+        assert_eq!(
+            cache.snapshot_response().data.first().map(|s| s.http),
+            Some(false)
+        );
         assert_eq!(
             cache
                 .statuses()

@@ -316,7 +316,10 @@ impl Manager {
         agent.providers(&self.home)
     }
     pub(crate) fn save_visible_agents(&self, visible: &VisibleApps) -> Result<()> {
-        if !Agent::ALL.iter().any(|&app| visible.is_visible(app)) {
+        if !Agent::ALL
+            .iter()
+            .any(|&app| app.available_in_release() && visible.is_visible(app))
+        {
             return Err("请至少保留一个智能体".into());
         }
         save_json(&self.root.join("visible-apps.json"), visible)
@@ -345,6 +348,9 @@ impl Manager {
                 .get(&native_id)
                 .is_some_and(|r| !r.selection.native);
             if !assigned {
+                if let Some(binding) = self.registry.find(&native_id) {
+                    row["nativeVersion"] = json!(binding.version);
+                }
                 row["modeProblem"] = json!(self.problems.get(&native_id));
             }
             row["keyNotice"] = json!(self.key_notes.get(&agent));
@@ -415,14 +421,34 @@ impl Manager {
     pub(crate) fn finish_setup(&self) -> Result<()> {
         save_json(&self.root.join("setup-complete.json"), &true)
     }
-    pub(crate) fn use_agent_key_as_global(&mut self, agent: Agent) -> Result<()> {
+    fn agent_key(&self, agent: Agent) -> Result<String> {
         let source = self.sources.effective(PRESET, Some(agent))?;
         // A removed agent key must never silently resolve to the current global key.
         if source.owner != Some(agent) {
             return Err("这把专属密钥已移除，请重新选择或手动填写。".into());
         }
-        let key = source.secret(&self.vault)?;
+        source.secret(&self.vault)
+    }
+    pub(crate) fn use_agent_key_as_global(&mut self, agent: Agent) -> Result<()> {
+        let key = self.agent_key(agent)?;
         self.set_key(None, Some(&key))
+    }
+    pub(crate) fn setup_discovery(
+        &mut self,
+        agent: Option<Agent>,
+        api_key: Option<String>,
+    ) -> Result<(Upstream, HeaderMap, String)> {
+        let key = match (agent, api_key) {
+            (Some(app), None) => self.agent_key(app)?,
+            (None, Some(key)) => key.trim().to_owned(),
+            _ => return Err("请选择一把专属密钥或手动填写全局密钥。".into()),
+        };
+        let seq = random_id()?;
+        self.set_key(None, Some(&key))?;
+        let source = self.sources.effective(PRESET, None)?;
+        let headers = source.headers_for_key(key)?;
+        self.discovering.insert(source.scope(), seq.clone());
+        Ok((source, headers, seq))
     }
     pub(crate) fn set_key(&mut self, agent: Option<Agent>, key: Option<&str>) -> Result<()> {
         self.sources.set_key(
@@ -920,6 +946,9 @@ pub(crate) use removal::RemovalPreview;
 
 #[cfg(test)]
 impl Manager {
+    pub(super) fn vault_reads(&self) -> usize {
+        self.vault.reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
     pub(super) fn set_store_locked(&self, locked: bool) {
         self.vault
             .locked

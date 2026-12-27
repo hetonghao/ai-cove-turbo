@@ -8,8 +8,9 @@ import { install, exercise } from "../tests/e2e/routing-ui.mjs";
 
 const mode = process.argv[2] ?? "assignment";
 assert.ok(
-  ["shell", "shell-conflict", "assignment", "conflict", "setup", "modes", "states", "traffic", "actions"].includes(mode),
+  ["shell", "shell-conflict", "assignment", "conflict", "setup", "modes", "states", "traffic", "actions", "transport", "efforts"].includes(mode),
 );
+const transport = mode === "transport" && await import("../tests/e2e/transport-settings.mjs");
 const root = await realpath(fileURLToPath(new URL("../src/", import.meta.url)));
 const evidence = path.resolve(process.env.E || ".omo/evidence/agent-routing", mode);
 await mkdir(evidence, { recursive: true });
@@ -56,12 +57,12 @@ try {
     const widths =
       mode === "states"
         ? [1180, 360]
-        : mode === "traffic"
+        : ["traffic", "transport", "efforts"].includes(mode)
           ? [1180, 360, 768, 1280]
-          : [1440, 390, 375, 768, 1280];
+          : mode === "actions" ? [1440, 390, 375, 360, 768, 1280] : [1440, 390, 375, 768, 1280];
     for (const width of widths) {
       const context = await browser.newContext({
-        viewport: { width, height: ["states", "traffic"].includes(mode) ? 800 : width <= 390 ? 844 : 940 },
+        viewport: { width, height: ["states", "traffic", "transport", "efforts"].includes(mode) ? 800 : width <= 390 ? 844 : 940 },
         colorScheme: width <= 390 ? "light" : "dark",
         reducedMotion: width <= 390 ? "reduce" : "no-preference",
       });
@@ -78,6 +79,7 @@ try {
           : route.abort(),
       );
       await page.addInitScript(install, mode);
+      if (transport) await transport.installTransportFixture(page);
       const snap = async (name) => {
         if (name !== "failure") {
           await page
@@ -88,7 +90,7 @@ try {
       };
       try {
         await page.goto(origin + (mode === "traffic" ? "/?tab=live" : "/?tab=config&view=catalog"));
-        await exercise(page, mode, snap);
+        await (transport ? transport.exercise : exercise)(page, mode, snap);
         assert.deepEqual(errors, []);
         console.log(mode, width, "通过");
       } catch (error) {

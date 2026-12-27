@@ -615,6 +615,14 @@ fn auto_recognition_and_upgrade_round_trip_all_native_protocols() -> Result<()> 
                     return Err("model/protocol not recognized".into());
                 }
                 app.auto_connect(false, false);
+                if !agent.available_in_release() {
+                    if app.native_active(agent) || read()? != original {
+                        return Err("hidden client was automatically connected".into());
+                    }
+                    // Keep exercising all adapters using a pre-existing explicit route.
+                    app.connect_existing(agent, false)?;
+                    app.rescan();
+                }
                 if !app.native_active(agent) {
                     return Err(format!(
                         "auto failed {}",

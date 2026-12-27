@@ -232,3 +232,71 @@ test("原生模式的 Antigravity 只显示检测结果，检测到应用、网�
   assert.equal(detectionOnly(app, [{ active: true, selection: { agent: "agy" } }]), false);
   assert.equal(detectionOnly({ id: "mcode", detected: true }, []), false);
 });
+
+test("四种客户端导入模型时保留逐模型端点、思考强度和默认值，不推断缺失的能力", () => {
+  for (const id of ["pi", "codex", "mcode", "dsh"]) {
+    const levels = ["minimal", "low", "medium", "high"];
+    const provider = {
+      models: ["a", "b"], formats: { a: "openai_chat", b: "openai_responses" },
+      reasoningByModel: { a: { reasoningLevels: levels, reasoning: "medium" } },
+    };
+    const app = { id, native: { providers: [provider], defaultModel: "a" } };
+    const [a, b] = modelGroups(app, [], []).additions;
+    assert.deepEqual(a.reasoningLevels, levels);
+    assert.equal(a.reasoning, "medium");
+    assert.equal(a.apiFormat, "openai_chat");
+    assert.equal(b.reasoningLevels, undefined);
+    assert.equal(b.apiFormat, "openai_responses");
+    const model = { ...a, reasoningLevels: [], reasoning: null, contextWindow: 256000 };
+    const active = { active: true, selection: { agent: id, upstreamId: "ai-cove", models: [model] } };
+    assert.deepEqual(modelGroups(app, [active], []).additions[0], { ...a, contextWindow: 256000 });
+    app.native.providers.push({ ...provider, reasoningByModel: { a: { reasoningLevels: ["low"], reasoning: "low" } } });
+    assert.deepEqual(nativeModels(app)[0].reasoningLevels, ["low"]);
+    assert.equal(nativeModels(app)[0].reasoning, null);
+  }
+});
+
+test("统计仅采纳已接管供应商和生效分配，保留隐藏客户端已有路由", () => {
+  const { managedModels, released } = require("../src/agent-settings.js");
+  const agents = [{ id: "pi", native: { providers: [
+    { route: "direct", models: ["excluded"] }, { route: "turbo", models: ["active"] },
+  ] } }];
+  const selection = { agent: "gemini", models: [{ rawModelId: "retained" }] };
+  const targets = [{ active: true, selection }, { active: false, selection: { models: [{ rawModelId: "off" }] } }];
+  assert.deepEqual(managedModels({ agents, targets }).map((row) => row.rawModelId), ["retained", "active"]);
+  assert.deepEqual(managedModels(undefined), []);
+  for (const id of ["claude-desktop", "gemini", "copilot", "codebuddy", "qoder"]) assert.equal(released({ id }), false);
+  assert.ok(agents.every(released));
+});
+
+test("同名模型按生效分配和客户端版本分别核对传输能力", () => {
+  const { managedModels } = require("../src/agent-settings.js");
+  const models = [{ rawModelId: "same", apiFormat: "openai_responses" }];
+  const targets = ["one", "two", "one"].map((version) => ({ selection: { models }, active: true, version }));
+  const providers = [{ route: "turbo", models: ["same"], formats: { same: "openai_responses" } }];
+  const agents = [{ nativeVersion: "three", native: { providers } }];
+  assert.deepEqual(managedModels({ targets, agents }).map((m) => m.bindingVersion), ["one", "two", "three"]);
+  assert.equal(models[0].bindingVersion, undefined);
+});
+
+test("只有明确禁用 WebSocket 的分配和非 Codex 原生接管使用纯 HTTP 路由", () => {
+  const { managedModels, matchedOperation } = require("../src/agent-settings.js");
+  const model = { rawModelId: "same", apiFormat: "openai_responses" };
+  const targets = [false, true, undefined].map((websockets, index) => ({
+    active: true,
+    version: "manual-" + index,
+    selection: { agent: "pi", models: [model], websockets },
+  }));
+  const providers = [{ route: "turbo", models: ["same"], formats: { same: "openai_responses" } }];
+  const agents = ["pi", "dsh", "codex"].map((id) => ({ id, nativeVersion: id, native: { providers } }));
+  const rows = managedModels({ targets, agents });
+  assert.deepEqual(rows.map((row) => [row.bindingVersion, row.httpOnlyRoute]), [
+    ["manual-0", true], ["manual-1", undefined], ["manual-2", undefined],
+    ["pi", true], ["dsh", true], ["codex", undefined],
+  ]);
+  assert.equal(model.httpOnlyRoute, undefined);
+  const legacy = agents.map(({ id, native }) => ({ id, native }));
+  assert.deepEqual(managedModels({ targets: [], agents: legacy }).map((row) => row.httpOnlyRoute), [true, undefined]);
+  assert.equal(matchedOperation({ path: "/v1/responses" }, model), true);
+  assert.equal(matchedOperation({ path: "/v1/responses/compact" }, model), false);
+});

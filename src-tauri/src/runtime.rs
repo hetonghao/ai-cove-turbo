@@ -120,7 +120,6 @@ struct Preferences {
     websocket_enabled: bool,
     autostart_initialized: bool,
     dock_visible: bool,
-    dock_initialized: bool,
     confirmed_non_ai_cove_upstream: Option<String>,
     upstream_override: Option<String>,
 }
@@ -166,8 +165,7 @@ impl Default for Preferences {
             compression_enabled: true,
             websocket_enabled: true,
             autostart_initialized: false,
-            dock_visible: true,
-            dock_initialized: false,
+            dock_visible: false,
             confirmed_non_ai_cove_upstream: None,
             upstream_override: None,
         }
@@ -203,6 +201,8 @@ pub(crate) struct AppStatus {
     pub(crate) model_policy: ModelPolicyStatus,
     // pub(crate) fast_models: BTreeSet<String>,
     pub(crate) transport_capabilities: std::collections::HashMap<String, CapabilityModelStatus>,
+    pub(crate) transport_capabilities_by_version:
+        std::collections::HashMap<String, std::collections::HashMap<String, CapabilityModelStatus>>,
     pub(crate) transport_capability_reason: Option<String>,
     pub(crate) websocket_handshakes: u64,
     pub(crate) websocket_raw_bytes: u64,
@@ -280,6 +280,7 @@ impl AppStatus {
             },
             // fast_models: BTreeSet::new(),
             transport_capabilities: std::collections::HashMap::new(),
+            transport_capabilities_by_version: std::collections::HashMap::new(),
             transport_capability_reason: None,
             websocket_handshakes: 0,
             websocket_raw_bytes: 0,
@@ -896,10 +897,12 @@ impl AppRuntime {
             .iter()
             .map(|model| model.slug.clone())
             .collect::<Vec<_>>();
+        let bindings = lock_mutex(&self.routing).registry.active_cove_bindings();
         let values = {
             let proxy = self.proxy.lock().await;
             proxy.as_ref().map(|proxy| {
                 proxy.refresh_capabilities(&capability_models);
+                status.transport_capabilities_by_version = proxy.binding_capabilities(&bindings);
                 (
                     proxy.prewarm_state(),
                     proxy.model_policy_status(),
@@ -1084,7 +1087,6 @@ impl AppRuntime {
         let preferences = {
             let mut preferences = lock_mutex(&self.preferences);
             preferences.dock_visible = visible;
-            preferences.dock_initialized = true;
             preferences.clone()
         };
         let _ = save_preferences(&self.paths.preferences_path(), &preferences);
@@ -1093,10 +1095,6 @@ impl AppRuntime {
 
     pub(crate) fn should_show_dock(&self, has_open_windows: bool) -> bool {
         has_open_windows || lock_mutex(&self.preferences).dock_visible
-    }
-
-    pub(crate) fn dock_initialized(&self) -> bool {
-        lock_mutex(&self.preferences).dock_initialized
     }
 
     pub(crate) fn mark_desktop_restarting(&self) {
@@ -2764,10 +2762,15 @@ mod tests {
     }
 
     #[test]
-    fn dock_default_migrates_once_then_preserves_the_saved_choice() -> Result<(), Box<dyn Error>> {
+    fn dock_defaults_to_hidden_without_windows_and_preserves_explicit_choices()
+    -> Result<(), Box<dyn Error>> {
         let root = tempdir()?;
         let path = root.path().join("preferences.json");
 
+        assert!(!load_preferences(&path).dock_visible);
+        fs::write(&path, br#"{"autostartInitialized":true}"#)?;
+        assert!(!load_preferences(&path).dock_visible);
+        fs::write(&path, br#"{"dockVisible":true,"dockInitialized":true}"#)?;
         assert!(load_preferences(&path).dock_visible);
         fs::write(&path, br#"{"dockVisible":false}"#)?;
         let runtime = AppRuntime::new(RuntimePaths {
@@ -2775,21 +2778,19 @@ mod tests {
             data_dir: root.path().to_path_buf(),
         });
         assert!(!runtime.should_show_dock(false));
-        assert!(!runtime.dock_initialized());
+        assert!(runtime.should_show_dock(true));
 
         runtime.set_dock_state(true);
         assert!(runtime.should_show_dock(false));
         assert!(runtime.should_show_dock(true));
-        assert!(runtime.dock_initialized());
+        assert!(AppRuntime::new(runtime.paths.clone()).should_show_dock(false));
 
         runtime.set_dock_state(false);
         assert!(runtime.should_show_dock(true));
         assert!(!runtime.should_show_dock(false));
         let saved = load_preferences(&path);
         assert!(!saved.dock_visible);
-        assert!(saved.dock_initialized);
         let restarted = AppRuntime::new(runtime.paths.clone());
-        assert!(restarted.dock_initialized());
         assert!(!restarted.should_show_dock(false));
         assert!(restarted.should_show_dock(true));
         Ok(())
@@ -3015,6 +3016,7 @@ base_url = "https://api.ai-cove.com/v1"
             "gpt-5.6-sol".to_owned(),
             CapabilityModelStatus {
                 allowed: true,
+                http: true,
                 transport: CapabilityTransport::WebSocket,
                 reason_code: "ok".to_owned(),
                 image_processing: None,

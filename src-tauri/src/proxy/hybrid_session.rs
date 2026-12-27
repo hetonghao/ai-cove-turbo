@@ -102,6 +102,30 @@ impl Session {
         }
     }
 
+    // Some legacy clients identify Codex only in the first response.create.
+    // Move the unused session before checkout so warm sockets keep one label.
+    pub(super) async fn bind_first_agent(&mut self, metadata: &RequestMetadata) {
+        let Some(agent) = metadata.agent else { return };
+        if !self.state.is_cove()
+            || self.state.binding.is_some()
+            || self.request_metadata.is_some()
+            || self.client_headers.contains_key(super::super::AGENT_HEADER)
+        {
+            return;
+        }
+        self.client_headers.insert(
+            super::super::AGENT_HEADER,
+            axum::http::HeaderValue::from_static(agent.turbo_agent_id()),
+        );
+        let scope = HybridScope::new(&self.target, &self.client_headers);
+        self.handle.close().await;
+        self.handle = self
+            .state
+            .hybrid_pool
+            .open_session(&scope, self.target.clone(), self.client_headers.clone())
+            .await;
+    }
+
     pub(super) async fn bind_thread_id(&mut self, thread_id: Option<String>) -> bool {
         match (&self.thread_id, thread_id) {
             (Some(current), Some(next)) => return current == &next,

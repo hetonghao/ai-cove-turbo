@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import test from "node:test";
 import vm from "node:vm";
+
+const { matchedOperation } = createRequire(import.meta.url)("../src/agent-settings.js");
 
 function element(dataset = {}) {
   const attributes = new Map();
@@ -435,6 +438,7 @@ async function catalogHarness({ context, failSave = false, failDiscovery = false
     },
     editorActionDisabled(name) { return editorActions.get(name)?.disabled; },
     editorField(name) { return editorFields.get(name); },
+    effortOption(name) { return editorEffortOptions.find((option) => option.dataset.modelEffort === name); },
     inputEditor(name, value) {
       const field = editorFields.get(name);
       if (value !== undefined) field.value = String(value);
@@ -1203,6 +1207,26 @@ test("异常模型上下文窗口在编辑器中应先钳制到最大值并可�
   assert.equal(model.autoCompactTokenLimit, 855000);
 });
 
+test("编辑导入模型时可切换 minimal 并保留自定义强度和默认值", async () => {
+  const custom = { effort: "custom", description: "上游专用档位" };
+  const harness = await catalogHarness({ models: [{
+    slug: "pi-model", displayName: "Pi", visibility: "list", contextWindow: 128000, maxContextWindow: 128000,
+    supportedReasoningLevels: [{ effort: "minimal", description: "" }, custom], defaultReasoningLevel: "custom",
+  }] });
+  for (const checked of [false, true]) {
+    harness.editModel("pi-model");
+    const minimal = harness.effortOption("minimal");
+    assert.equal(minimal.checked, !checked);
+    minimal.checked = checked;
+    await harness.saveEditor();
+    const model = harness.calls.filter((call) => call.command === "save_model_settings").at(-1)?.args.models[0];
+    assert.ok(model, harness.editorError());
+    assert.equal(model.defaultReasoningLevel, "custom");
+    assert.deepEqual(Array.from(model.supportedReasoningLevels, (level) => ({ ...level })),
+      checked ? [{ effort: "minimal", description: "" }, custom] : [custom]);
+  }
+});
+
 test("模型保存成功后再次编辑仍可提交新的修改", async () => {
   const harness = await catalogHarness();
   harness.editModel("alpha");
@@ -1701,7 +1725,7 @@ async function liveTailHarness(overrides = {}) {
   };
 }
 
-async function liveRecoveryHarness(status) {
+async function liveRecoveryHarness(status, managedModels) {
   const states = ["service-title", "activation-summary", "config-state"].map(state => element({state}));
   const source = await readFile(new URL("../src/app.js", import.meta.url), "utf8");
   const recovery = motionElement({}, true);
@@ -1711,6 +1735,10 @@ async function liveRecoveryHarness(status) {
   const codex = element({ fallback: "" });
   const hint = element();
   const restart = element({ action: "restart-codex", managed: "true" });
+  const httpOnly = element({ visible: "websocket-no-models" });
+  const verify = element({ visible: "websocket-verification" });
+  const strands = element();
+  let agentsReady;
   const selectors = new Map([
     ["[data-codex-status]", codex],
     ["[data-codex-advice]", hint],
@@ -1724,9 +1752,17 @@ async function liveRecoveryHarness(status) {
     body: element(),
     addEventListener() {},
     querySelector(selector) { return selectors.get(selector) ?? null; },
-    querySelectorAll(selector) { return selector === "[data-state]" ? states : selector === "[data-action]" ? [restart] : []; },
+    querySelectorAll(selector) {
+      if (selector === "[data-strands]") return [strands];
+      if (selector === "[data-visible]") return [httpOnly, verify];
+      return selector === "[data-state]" ? states : selector === "[data-action]" ? [restart] : [];
+    },
   };
   const window = {
+    TurboAgents: managedModels && { bind({ onAgentsReady }) {
+      agentsReady = onAgentsReady;
+      return { managedModels: () => managedModels, matchedOperation, activate() {}, observe() {} };
+    } },
     __TAURI__: { core: { invoke: async () => status } },
     location: { href: "tauri://localhost/?tab=live" },
     history: { replaceState() {} },
@@ -1736,8 +1772,149 @@ async function liveRecoveryHarness(status) {
 
   await runApp(source, { document, window, URL, Intl });
   await new Promise((resolve) => setImmediate(resolve));
-  return { action, message, recovery, title, states, codex, hint, restart };
+  return { action, message, recovery, title, states, codex, hint, restart, httpOnly, verify, strands, agentsReady };
 }
+
+test("已接管模型按实际端点判断 HTTP，仅已知可用的通道免于 WS 验证", async () => {
+  const http = { allowed: true, http: true, transport: "http", reasonCode: "no_responses_websocket_channel" };
+  const ws = { allowed: true, http: true, transport: "websocket", reasonCode: "ok" };
+  const cases = [
+    ["仅 HTTP", http, "openai_responses", true],
+    ["允许 HTTP 但缺少通道", { ...http, http: false }, "openai_responses", false],
+    ["已过期", { ...http, reasonCode: "capability_expired" }, "openai_chat", false],
+    ["未知能力", undefined, "openai_chat", false],
+    ["密钥不可用", { ...http, allowed: false }, "openai_chat", false],
+    ["模型支持 WS，当前使用 Chat", ws, "openai_chat", true],
+    ["模型支持 WS，当前使用 Responses", ws, "openai_responses", false],
+  ];
+  for (const [name, capability, apiFormat, onlyHttp] of cases) {
+    const managed = [{ rawModelId: "pi-model", apiFormat }];
+    const view = await liveRecoveryHarness({
+      serviceHealthy: true, configState: "blocked", codexState: "unavailable", compressionVerified: true,
+      websocketState: "failed", transportCapabilities: { "pi-model": capability, unused: ws },
+    }, managed);
+    assert.equal(view.httpOnly.hidden, !onlyHttp, name);
+    assert.equal(view.verify.hidden, onlyHttp, name);
+    assert.equal(view.states[1].textContent === "HTTP 已生效", onlyHttp, name);
+    if (onlyHttp) assert.equal(view.recovery.hidden, true, name);
+    managed.push({ rawModelId: "unused", apiFormat: "openai_responses" });
+    view.agentsReady();
+    assert.equal(view.httpOnly.hidden, true, name);
+    assert.equal(view.verify.hidden, false, name);
+  }
+});
+
+test("Pi 的 Responses 绑定禁用 WS，缺少快照时不阻止已确认的 Codex HTTP 状态", async () => {
+  const managed = [
+    { rawModelId: "codex-model", apiFormat: "openai_responses" },
+    { rawModelId: "pi-model", apiFormat: "openai_responses", bindingVersion: "pi-v1", httpOnlyRoute: true },
+  ];
+  const view = await liveRecoveryHarness({
+    serviceHealthy: true, configState: "managed", compressionVerified: true,
+    websocketVerified: true, websocketZstdVerified: true,
+    transportCapabilities: {
+      "codex-model": { allowed: true, http: true, transport: "http", reasonCode: "no_responses_websocket_channel" },
+    },
+  }, managed);
+  assert.equal(view.httpOnly.hidden, false);
+  assert.equal(view.verify.hidden, true);
+  assert.equal(view.states[1].textContent, "HTTP 已生效");
+  assert.equal(view.strands.getAttribute("aria-label"), "3/3 项已验证");
+});
+
+test("仅 HTTP 绑定缺少快照时，只接受当前版本和模型的真实 HTTP 推理成功记录", async () => {
+  const model = { rawModelId: "writer", apiFormat: "openai_responses", bindingVersion: "pi-v1", httpOnlyRoute: true };
+  const origin = { agent: "pi", version: model.bindingVersion, apiFormat: model.apiFormat };
+  const request = { id: 1, origin, model: "writer", path: "/v1/responses", transport: "HTTP", result: "success", status: 200 };
+  for (const [name, event, capability, expected] of [
+    ["已成功", request, undefined, true],
+    ["回退后完成", { ...request, result: "fallback" }, undefined, true],
+    ["未发送请求", null, undefined, false],
+    ["未归属的同名请求", { ...request, origin: undefined }, undefined, false],
+    ["旧版本", { ...request, origin: { ...origin, version: "pi-v0" } }, undefined, false],
+    ["不同模型", { ...request, model: "other" }, undefined, false],
+    ["不同端点", { ...request, origin: { ...origin, apiFormat: "openai_chat" } }, undefined, false],
+    ["读取目录", { ...request, path: "/v1/models" }, undefined, false],
+    ["非 HTTP", { ...request, transport: "WS" }, undefined, false],
+    ["失败", { ...request, result: "error" }, undefined, false],
+    ["结果未知", { ...request, status: 499 }, undefined, false],
+    ["当前密钥不可用", request, { allowed: false, reasonCode: "model_not_allowed" }, false],
+    ["无 HTTP 通道", request, { allowed: true, http: false, reasonCode: "no_http_channel" }, false],
+  ]) {
+    const view = await liveRecoveryHarness({
+      serviceHealthy: true, configState: "managed", compressionVerified: true,
+      recentRequests: event ? [event] : [], transportCapabilitiesByVersion: { "pi-v1": { writer: capability } },
+    }, [model]);
+    assert.equal(view.httpOnly.hidden, !expected, name);
+    assert.equal(view.verify.hidden, expected, name);
+  }
+  const view = await liveRecoveryHarness({
+    serviceHealthy: true, configState: "managed", compressionVerified: true, recentRequests: [request],
+  }, [{ ...model, httpOnlyRoute: false }]);
+  assert.equal(view.httpOnly.hidden, true, "普通 Responses 的 HTTP 流量不能证明 WS 不可用");
+});
+
+test("同名模型按接管版本隔离，缺少当前版本时不能借用其他密钥或启动时的能力", async () => {
+  const http = { allowed: true, http: true, transport: "http", reasonCode: "no_responses_websocket_channel" };
+  const websocket = { allowed: true, http: true, transport: "websocket", reasonCode: "ok" };
+  const model = { rawModelId: "same", apiFormat: "openai_responses" };
+  const managed = [{ ...model, bindingVersion: "pi-v1" }];
+  const view = await liveRecoveryHarness({
+    serviceHealthy: true, configState: "managed", compressionVerified: true,
+    transportCapabilities: { same: http },
+    transportCapabilitiesByVersion: { "pi-v1": { same: http }, "codex-v1": { same: websocket } },
+  }, managed);
+  assert.equal(view.httpOnly.hidden, false);
+  for (const bindingVersion of ["codex-v1", "pi-v2"]) {
+    managed.push({ ...model, bindingVersion });
+    view.agentsReady();
+    assert.equal(view.httpOnly.hidden, true, bindingVersion);
+    assert.equal(view.verify.hidden, false, bindingVersion);
+    managed.pop();
+  }
+});
+
+test("部分能力缓存中，缺失的 Chat、Messages 和 Gemini 不影响已确认的 HTTP 端点", async () => {
+  const http = { allowed: true, http: true, transport: "http", reasonCode: "no_responses_websocket_channel" };
+  const managed = [
+    { rawModelId: "confirmed", apiFormat: "openai_responses" },
+    { rawModelId: "denied", apiFormat: "openai_responses" },
+    ...Array.from({ length: 8 }, (_, i) => ({ rawModelId: "chat-" + i, apiFormat: "openai_chat" })),
+    ...Array.from({ length: 3 }, (_, i) => ({ rawModelId: "messages-" + i, apiFormat: "anthropic" })),
+    { rawModelId: "gemini", apiFormat: "gemini_native" },
+  ];
+  const view = await liveRecoveryHarness({
+    serviceHealthy: true, configState: "managed", codexState: "waiting_start", compressionVerified: true,
+    transportCapabilities: {
+      confirmed: http, denied: { ...http, allowed: false, reasonCode: "model_not_allowed" },
+      expired: { ...http, reasonCode: "capability_expired" },
+    },
+  }, managed);
+  assert.equal(view.verify.hidden, true);
+  assert.equal(view.states[1].textContent, "HTTP 已生效");
+  for (const rawModelId of ["missing", "expired"]) {
+    managed.push({ rawModelId, apiFormat: "openai_responses" });
+    view.agentsReady();
+    assert.equal(view.verify.hidden, false, rawModelId);
+    managed.pop();
+  }
+  managed.shift();
+  view.agentsReady();
+  assert.equal(view.httpOnly.hidden, true);
+});
+
+test("启用中的模型优先于旧 Codex 目录，HTTP 链路只统计三项验证", async () => {
+  const view = await liveRecoveryHarness({
+    serviceHealthy: true, configState: "managed", codexState: "active", compressionVerified: true,
+    catalog: { state: "owned", models: [{ slug: "legacy" }] },
+    transportCapabilities: {
+      active: { allowed: true, http: true, transport: "http", reasonCode: "responses_websocket_unavailable" },
+      legacy: { allowed: true, http: true, transport: "websocket", reasonCode: "ok" },
+    },
+  }, [{ rawModelId: "active", apiFormat: "openai_responses" }]);
+  assert.equal(view.httpOnly.hidden, false);
+  assert.equal(view.strands.getAttribute("aria-label"), "3/3 项已验证");
+});
 
 test("未配置 Codex 时本地服务可独立运行", async () => {
   const { recovery, states } = await liveRecoveryHarness({
@@ -1786,7 +1963,7 @@ test("Tauri 首帧在真实状态返回前保持未验证", async () => {
 
 test("Codex 行按桌面状态显示启动、重启和验证，运行偏好不受影响", async () => {
   for (const [codexState, label, action] of [
-    ["restart_required", "待重启", "重启"], ["waiting_start", "等待启动", "启动"],
+    ["restart_required", "待重启", "重启"], ["waiting_start", "已接管", "启动"],
     ["restarting", "正在重启", "重启中…"], ["waiting_request", "等待请求", "重启"],
     ["active", "已生效", "重启"], ["assigned", "已配置 · 待验证", "重启"],
   ]) {
@@ -1794,6 +1971,7 @@ test("Codex 行按桌面状态显示启动、重启和验证，运行偏好不�
       serviceHealthy: true, configState: "managed", codexState, websocketHandshakes: 1,
     });
     assert.equal(codex.textContent, label);
+    if (codexState === "waiting_start") assert.equal(codex.classList.contains("warning"), false);
     assert.equal(restart.textContent, action);
     assert.equal(restart.disabled, codexState === "restarting");
     assert.equal(recovery.hidden, true);

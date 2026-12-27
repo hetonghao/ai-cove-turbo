@@ -1,6 +1,25 @@
 //! Adapted from CC Switch `pi_config/mod.rs`:83–168,248–258,473–493, MIT © 2025 Jason Young.
 use super::{Document, Result, Selection, Value, api_base, ensure_free, json};
 
+// Pi 1.10 getSupportedThinkingLevels: off disables reasoning, null hides a
+// level, and xhigh/max require an explicit mapping.
+const LEVELS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+
+pub(super) fn reasoning_levels(model: &Value) -> Vec<String> {
+    if model.get("reasoning").and_then(Value::as_bool) != Some(true) {
+        return vec![];
+    }
+    let map = model.get("thinkingLevelMap");
+    LEVELS
+        .into_iter()
+        .filter(|&level| {
+            map.and_then(|m| m.get(level))
+                .map_or(!matches!(level, "xhigh" | "max"), Value::is_string)
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
 pub(super) fn project(s: &Selection, docs: &mut [Document], base: &str, token: &str) -> Result<()> {
     let [models, settings] = docs else {
         return Err("找不到 Pi 配置文件".into());
@@ -23,8 +42,24 @@ pub(super) fn project(s: &Selection, docs: &mut [Document], base: &str, token: &
         if !inputs.is_empty() {
             object.insert("input".into(), json!(inputs));
         }
-        if !item.reasoning_levels.is_empty() {
+        let supports = |level: &str| item.reasoning_levels.iter().any(|e| e == level);
+        if LEVELS.into_iter().any(supports) {
             object.insert("reasoning".into(), json!(true));
+            let mut map = serde_json::Map::new();
+            for level in LEVELS {
+                match (level, supports(level)) {
+                    ("xhigh" | "max", true) => {
+                        map.insert(level.into(), json!(level));
+                    }
+                    ("xhigh" | "max", false) | (_, true) => (),
+                    (_, false) => {
+                        map.insert(level.into(), Value::Null);
+                    }
+                }
+            }
+            if !map.is_empty() {
+                object.insert("thinkingLevelMap".into(), Value::Object(map));
+            }
         }
         entries.push(model);
     }

@@ -153,6 +153,18 @@ impl Registry {
             .filter(|item| item.active.load(Ordering::Acquire))
             .cloned()
     }
+    pub(crate) fn active_cove_bindings(&self) -> Vec<Arc<Binding>> {
+        self.0
+            .read()
+            .map(|entries| {
+                entries
+                    .values()
+                    .filter(|b| b.active.load(Ordering::Acquire) && b.source.is_preset())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
     pub(super) fn locked(&self, id: &str) -> bool {
         self.0.read().is_ok_and(|map| {
             map.get(id)

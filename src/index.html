@@ -204,7 +204,7 @@
                     <div class="c-metric"><span>发送大小</span><strong data-stat="sent-bytes">0 B</strong><small>压缩后</small></div>
                     <div class="c-metric"><span>已节省</span><strong data-stat="saved-bytes">0 B</strong><small>流量节省率 <span data-stat="savings-rate">—</span></small></div>
                   </div>
-                  <aside class="c-estimate-note" aria-label="基准模型估算"><span>基准模型估算</span><strong data-stat="speed-gain">— / —</strong><small>首字 / 总耗时 · 基于阶段性基准与当前传输构成推算，非当前请求实测</small></aside>
+                  <aside class="c-estimate-note" aria-label="基准模型估算"><span>基准模型估算</span><strong data-stat="speed-gain">— / —</strong><small>首字 / 总耗时 · 按成功请求、10 Mbps 上行与阶段性基准估算，非当前请求实测</small></aside>
                   <div class="c-graph" role="group" aria-label="筛选时间范围内的原始量、发送量和节省量">
                     <div class="c-graph__head"><span>时间轴 · <b data-stat-granularity>每 1 小时</b></span><span><i class="c-legend c-legend--sent" aria-hidden="true"></i>发送 <i class="c-legend c-legend--saved" aria-hidden="true"></i>节省 · 合计 <b data-stat="saved-bytes">0 B</b></span></div>
                     <div class="c-bars" data-stat-bars role="group" aria-label="时间序列图，使用左右方向键浏览各时间段"></div>
@@ -273,7 +273,7 @@
                     </header>
                     <ol class="b-prerequisites" aria-label="共同前置条件">
                       <li class="b-prerequisite"><span>服务</span><strong class="state-indicator" data-state="service-prerequisite" data-status="waiting">检查中</strong></li>
-                      <li class="b-prerequisite"><span>配置</span><strong class="state-indicator" data-state="config-prerequisite" data-status="waiting">检查中</strong></li>
+                      <li class="b-prerequisite"><span>配置</span><div class="b-config-status"><strong class="state-indicator" data-state="config-prerequisite" data-status="waiting">检查中</strong><span data-managed-agents hidden></span></div></li>
                     </ol>
                     <dl class="b-capabilities">
                       <div class="b-capability"><dt>HTTP</dt><dd class="b-capability__states"><span class="state-indicator" data-state="http-status" data-status="waiting">检查中</span><span class="state-indicator" data-state="http-zstd-status" data-status="waiting">待验证</span></dd></div>
@@ -282,7 +282,7 @@
                         <dd class="b-capability__states">
                           <span class="state-indicator" data-state="websocket-handshake-status" data-status="waiting" data-visible="websocket-verification">待验证</span>
                           <span class="state-indicator" data-state="websocket-zstd-status" data-status="waiting" data-visible="websocket-verification">待验证</span>
-                          <span class="state-indicator c-transport__detail" data-status="verified" data-visible="websocket-no-models" tabindex="0" aria-describedby="websocket-no-models-tooltip" hidden>平台暂无支持 WS 的模型</span>
+                          <span class="state-indicator c-transport__detail" data-status="verified" data-visible="websocket-no-models" tabindex="0" aria-describedby="websocket-no-models-tooltip" hidden>当前模型仅用 HTTP</span>
                           <span class="c-transport__tooltip b-websocket-capability__tooltip" id="websocket-no-models-tooltip" role="tooltip">请求会自动走压缩 HTTP 模式</span>
                         </dd>
                       </div>
@@ -372,15 +372,15 @@
                   </dialog>
                   <section class="b-controls" aria-labelledby="b-controls-title">
                     <h2 id="b-controls-title" class="sr-only">快速控制</h2>
-                    <div class="b-control b-image-control">
+                    <div class="b-control">
                       <span class="b-control__icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 8h16M4 16h16M12 3v5m-3-3 3 3 3-3M12 21v-5m-3 3 3-3 3 3" /></svg></span>
                       <span><strong id="compression-label">压缩模式</strong><small id="compression-description">压缩附图与上行请求</small></span>
                       <button class="b-image-settings" type="button" data-image-settings-open aria-label="图片压缩设置" title="图片压缩设置" aria-haspopup="dialog" aria-controls="image-settings-dialog"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9.2 3 .5-1h4.6l.5 1 .5 1.5 1.3.8 1.6-.3 1.1.1 2.3 4-1 1.2-1.1 1.1v1.6l1.1 1.1 1 1.2-2.3 4-1.1.1-1.6-.3-1.3.8-.5 1.5-.5 1H9.7l-.5-1-.5-1.5-1.3-.8-1.6.3-1.1-.1-2.3-4 1-1.2 1.1-1.1v-1.6l-1.1-1.1-1-1.2 2.3-4 1.1-.1 1.6.3 1.3-.8z"/><circle cx="12" cy="12" r="3.1"/></svg></button>
-                      <button class="b-image-toggle" type="button" data-action="toggle-compression" aria-pressed="true" aria-labelledby="compression-label" aria-describedby="compression-description"><span class="b-control__state" data-state="compression">开</span><span class="b-switch" aria-hidden="true"><i></i></span></button>
+                      <span class="b-control__state" data-state="compression">开</span><button class="b-control__toggle" type="button" data-action="toggle-compression" aria-pressed="true" aria-labelledby="compression-label" aria-describedby="compression-description"><span class="b-switch" aria-hidden="true"><i></i></span></button>
                     </div>
-                    <button class="b-control" type="button" data-action="toggle-websocket" aria-pressed="true"><span class="b-control__icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M17 2l4 4-4 4M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4m14-1v2a3 3 0 0 1-3 3H3" /></svg></span><span><strong>WebSocket</strong><small>连接复用 · 自动协商 zstd</small></span><span class="b-control__state" data-state="websocket">开</span><span class="b-switch" aria-hidden="true"><i></i></span></button>
-                    <button class="b-control" type="button" data-action="toggle-autostart" aria-pressed="true"><span class="b-control__icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 2v10M18.4 6.6a8 8 0 1 1-12.8 0" /></svg></span><span><strong>开机自启动</strong><small>登录系统后在后台启动 Turbo</small></span><span class="b-control__state" data-state="autostart">开</span><span class="b-switch" aria-hidden="true"><i></i></span></button>
-                    <button class="b-control is-conditional" type="button" data-action="toggle-dock" data-visible="dock" aria-pressed="false" hidden><span class="b-control__icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2" /><path d="M3 15h18M9 18h.01M12 18h.01M15 18h.01" /></svg></span><span><strong>隐藏 Dock 图标</strong><small>关闭所有窗口后隐藏，重新打开时显示</small></span><span class="b-control__state" data-state="dock">关</span><span class="b-switch" aria-hidden="true"><i></i></span></button>
+                    <div class="b-control"><span class="b-control__icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M17 2l4 4-4 4M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4m14-1v2a3 3 0 0 1-3 3H3" /></svg></span><span><strong id="websocket-label">WebSocket</strong><small id="websocket-description">连接复用 · 自动协商 zstd</small></span><span class="b-control__state" data-state="websocket">开</span><button class="b-control__toggle" type="button" data-action="toggle-websocket" aria-pressed="true" aria-labelledby="websocket-label" aria-describedby="websocket-description"><span class="b-switch" aria-hidden="true"><i></i></span></button></div>
+                    <div class="b-control"><span class="b-control__icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 2v10M18.4 6.6a8 8 0 1 1-12.8 0" /></svg></span><span><strong id="autostart-label">开机自启动</strong><small id="autostart-description">登录系统后在后台启动 Turbo</small></span><span class="b-control__state" data-state="autostart">开</span><button class="b-control__toggle" type="button" data-action="toggle-autostart" aria-pressed="true" aria-labelledby="autostart-label" aria-describedby="autostart-description"><span class="b-switch" aria-hidden="true"><i></i></span></button></div>
+                    <div class="b-control is-conditional" data-visible="dock" hidden><span class="b-control__icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2" /><path d="M3 15h18M9 18h.01M12 18h.01M15 18h.01" /></svg></span><span><strong id="dock-label">隐藏 Dock 图标</strong><small id="dock-description">关闭所有窗口后隐藏，重新打开时显示</small></span><span class="b-control__state" data-state="dock">开</span><button class="b-control__toggle" type="button" data-action="toggle-dock" aria-pressed="true" aria-labelledby="dock-label" aria-describedby="dock-description"><span class="b-switch" aria-hidden="true"><i></i></span></button></div>
                   </section>
                 </div>
               </div>

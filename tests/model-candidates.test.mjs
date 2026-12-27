@@ -60,3 +60,17 @@ test("候选按模型 ID 关联已配置的智能体，端点、智能体与搜�
   assert.deepEqual(filter("unused", "unset"), [pending]);
   assert.deepEqual(filter("", ""), rows);
 });
+
+test("仅还原同来源、同端点的旧客户端候选，保留用户编辑和已有强度", () => {
+  const old = { ...base, source: "client", reasoningLevels: [], reasoning: null, contextWindow: 128000 };
+  const source = { ...base, reasoningLevels: ["low", "high"], reasoning: "high" };
+  const recover = (row, ...models) => candidates.recoverEfforts(row, candidates.usage([{ app: {}, configured: models }]));
+  assert.deepEqual(recover(old, source), { ...old, reasoningLevels: ["low", "high"], reasoning: "high" });
+  assert.deepEqual(old.reasoningLevels, []);
+  for (const row of [{ ...old, source: "manual" }, { ...old, reasoningLevels: ["low"] },
+    { ...old, upstreamId: "other" }, { ...old, apiFormat: "openai_chat" }]) {
+    assert.equal(recover(row, source), row);
+  }
+  assert.equal(recover(old, source, { ...source, reasoningLevels: ["medium"] }), old);
+  assert.deepEqual(recover(old, source, { ...source, reasoning: "low" }), { ...old, reasoningLevels: ["low", "high"] });
+});

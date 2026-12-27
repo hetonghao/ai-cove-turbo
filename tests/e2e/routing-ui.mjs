@@ -93,7 +93,7 @@ export function install(mode) {
       route,
     });
     if (app.id === "agy") app.native = { officialLogin: true, providers: [] };
-    if (!["shell", "modes", "states", "traffic", "actions"].includes(mode)) continue;
+    if (!["shell", "modes", "states", "traffic", "actions", "transport", "efforts"].includes(mode)) continue;
     if (app.id === "codex")
       app.native = {
         defaultModel: "gpt-6.3-astra",
@@ -152,6 +152,16 @@ export function install(mode) {
         ],
       };
   }
+  if (mode === "efforts") {
+    const id = "kimi-k3.2-flash";
+    const pi = agents.find((app) => app.id === "pi").native.providers[0];
+    pi.models.push(id);
+    pi.formats[id] = "openai_chat";
+    pi.reasoningByModel = { [id]: { reasoningLevels: ["minimal", "low", "medium", "high"], reasoning: null } };
+    catalog.models.push({ ...row(id, "openai_chat"), source: "client", reasoningLevels: [], reasoning: null });
+    const mcode = agents.find((app) => app.id === "mcode").native.providers[0];
+    mcode.reasoningByModel = { "hy4-flash": { reasoningLevels: ["low", "high"], reasoning: "high" } };
+  }
   if (mode === "states") {
     catalog.models[0].inputModalities = ["video", "text", "audio"];
     const mcode = agents.find((app) => app.id === "mcode").native.providers[0];
@@ -166,7 +176,7 @@ export function install(mode) {
   const calls = [];
   window.agentTest = { calls, routing };
   if (mode === "setup" && location.search.includes("saved=1")) {
-    for (const id of ["pi", "codex", "agy"]) {
+    for (const id of ["pi", "codex", "agy", "gemini"]) {
       const client = agents.find((app) => app.id === id);
       client.keySource = "agent";
       client.keyImported = id === "pi";
@@ -296,6 +306,16 @@ export function install(mode) {
           routing.setupRequired = false;
           return;
         }
+        if (command === "setup_and_discover") {
+          if (window.agentTest.locked) throw Error("系统凭据库不可用，请解锁后重试");
+          if (args.agent ? args.apiKey !== null : args.apiKey !== "mock-setup-only") throw Error("密钥来源错误");
+          window.agentTest.setupAgent = args.agent;
+          routing.globalKey = true;
+          routing.setupRequired = false;
+          return window.agentTest.discoveryFails
+            ? { discovery: null, error: "上游暂时不可用" }
+            : { discovery: { models: [row("editor", "openai_chat")], truncated: false }, error: null };
+        }
         if (command === "use_agent_key_as_global") {
           window.agentTest.copied = args;
           if (window.agentTest.locked) throw Error("系统凭据库不可用，请解锁后重试");
@@ -424,6 +444,57 @@ export async function exercise(page, mode, snap) {
     );
     assert.deepEqual(overflow, []);
   };
+  if (mode === "efforts") {
+    const id = "kimi-k3.2-flash";
+    const levels = ["minimal", "low", "medium", "high"];
+    const checkEditor = async (name, expected, preferred) => {
+      await button("编辑 " + name).click();
+      const inputs = dialog.locator("[data-model-effort]:checked");
+      assert.deepEqual(await inputs.evaluateAll((rows) => rows.map((el) => el.dataset.modelEffort)), expected);
+      assert.equal(await dialog.locator('[data-model-field="reasoning-effort"]').inputValue(), preferred);
+      assert.equal(await dialog.locator("[name=apiFormat]").inputValue(), "openai_chat");
+      await noOverflow();
+    };
+    await checkEditor(id, levels, "");
+    await snap("existing-pi");
+    await button("取消").click();
+    assert.equal(await page.evaluate(() => window.agentTest.calls.includes("save_candidates")), false);
+    await page.evaluate(() => { window.agentTest.routing.catalog.models.pop(); });
+    await page.locator('[data-config-view="agents"][role=tab]').click();
+    await manage("pi");
+    await button("将 " + id + " 加入候选").click();
+    await dialog.locator('[data-configured-model="kimi-k3.2-flash"] .rt-added').waitFor();
+    await button("完成").click();
+    await manage("mcode");
+    await button("加入 2 个新候选").click();
+    await dialog.locator(".rt-added").first().waitFor();
+    await button("完成").click();
+    await page.locator('[data-config-view="catalog"][role=tab]').click();
+    await checkEditor(id, levels, "");
+    await snap("new-pi");
+    await button("保存候选").click();
+    await checkEditor(id, levels, "");
+    await button("取消").click();
+    await checkEditor("hy4-flash", ["low", "high"], "high");
+    await snap("bulk-minimax");
+    await button("保存候选").click();
+    await checkEditor("hy4-flash", ["low", "high"], "high");
+    return;
+  }
+  const selectAgent = async (select, value) => {
+    await page.mouse.move(0, 0);
+    const trigger = select.locator("+ .rt-agent-filter");
+    await trigger.click();
+    const options = page.locator("#rt-agent-options");
+    const text = await select.locator('option[value="' + value + '"]').textContent();
+    await options.getByRole("option", { name: text, exact: true }).click();
+    assert.equal(await select.inputValue(), value);
+    assert.equal(await trigger.innerText(), text);
+    assert.equal(await trigger.getAttribute("aria-expanded"), "false");
+    if (value && !["manual", "all", "unused"].includes(value)) {
+      assert.equal(await trigger.locator("img").getAttribute("data-brand"), value);
+    }
+  };
   if (mode === "traffic") {
     const requests = page.locator("[data-request-stream] tr");
     const filter = page.locator("[data-live-agent]");
@@ -443,18 +514,43 @@ export async function exercise(page, mode, snap) {
     ]);
     await noOverflow();
     await snap("live");
+    const liveFilter = role("combobox", "筛选实时应用");
+    await liveFilter.press("ArrowDown");
+    const menu = page.locator("#rt-agent-options");
+    await menu.waitFor();
+    assert.equal(await menu.locator("img").count(), 14);
+    assert.ok(await menu.evaluate((node) => {
+      const box = node.getBoundingClientRect();
+      return box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight;
+    }));
+    await snap("live-picker");
+    await liveFilter.press("End");
+    await liveFilter.press("Escape");
+    assert.equal(await filter.inputValue(), "all");
+    await liveFilter.press("Enter");
+    await liveFilter.press("ArrowDown");
+    await liveFilter.press("Enter");
+    assert.equal(await filter.inputValue(), "codex");
+    assert.equal(await requests.count(), 1);
     for (const [agent, count] of [
       ["codex", 1],
       ["pi", 3],
       ["manual", 1],
       ["all", 6],
     ]) {
-      await filter.selectOption(agent);
+      await selectAgent(filter, agent);
       assert.equal(await requests.count(), count);
     }
     await requests.first().locator(".c-request-model").focus();
     await page.locator("#request-detail-1").getByText("Pi", { exact: true }).waitFor();
     await page.keyboard.press("Escape");
+    await page.locator('[data-tab="statistics"]').click();
+    const stats = page.locator('[data-filter="agent"]');
+    await selectAgent(stats, "dsh");
+    await role("combobox", "筛选统计应用").click();
+    await snap("statistics-picker");
+    await page.locator("#panel-statistics h1").click();
+    await menu.waitFor({ state: "hidden" });
     await page.locator('[data-tab="config"]').click();
     await page.locator('[data-config-view="catalog"][role=tab]').click();
     const rowsInCatalog = page.locator("[data-candidate]");
@@ -476,7 +572,11 @@ export async function exercise(page, mode, snap) {
     await usage.waitFor();
     assert.match(await usage.innerText(), /Codex、Pi/);
     await page.keyboard.press("Escape");
-    await agent.selectOption("pi");
+    await role("combobox", "按智能体筛选").click();
+    await menu.waitFor();
+    await snap("catalog-picker");
+    await page.keyboard.press("Escape");
+    await selectAgent(agent, "pi");
     await endpoint.selectOption("openai_responses");
     assert.deepEqual(await ids(), ["gpt-6-luna", "gpt-6.2-sol", "gpt-6.3-astra"]);
     await search.fill("6.2");
@@ -491,13 +591,13 @@ export async function exercise(page, mode, snap) {
     assert.deepEqual(await ids(), []);
     await button("清除筛选").click();
     assert.equal(await rowsInCatalog.count(), 12);
-    await agent.selectOption("unused");
+    await selectAgent(agent, "unused");
     await endpoint.selectOption("unset");
     assert.deepEqual(await ids(), ["no-endpoint"]);
     await endpoint.selectOption("");
-    await agent.selectOption("");
+    await selectAgent(agent, "");
     await page.evaluate(() => {
-      for (const app of window.agentTest.routing.agents.filter((a) => ["opencode", "openclaw", "grokbuild", "qoder"].includes(a.id))) {
+      for (const app of window.agentTest.routing.agents.filter((a) => ["opencode", "openclaw", "grokbuild", "omp", "qoder"].includes(a.id))) {
         app.native = { providers: [{ models: ["gpt-6-luna"], route: "turbo" }] };
       }
     });
@@ -513,6 +613,16 @@ export async function exercise(page, mode, snap) {
     await snap("usage");
     await page.keyboard.press("Escape");
     await page.locator('[data-config-view="agents"][role=tab]').click();
+    assert.equal(await page.locator("[data-client]").count(), 14);
+    assert.equal(await page.locator("[data-routing-agents] footer").count(), 0);
+    const deferred = ["claude-desktop", "gemini", "copilot", "codebuddy", "qoder"];
+    for (const id of deferred) {
+      assert.equal(await page.locator('[data-client="' + id + '"], option[value="' + id + '"]').count(), 0);
+    }
+    await button("管理智能体").click();
+    await button("保存选择").click();
+    assert.equal(await page.evaluate((ids) => window.agentTest.routing.agents
+      .filter((app) => ids.includes(app.id) && app.visible).length, deferred), 5);
     await manage("codex");
     const rows = (selector) => dialog.locator(selector + " code").allTextContents();
     const configured = await rows(".rt-configured");
@@ -617,7 +727,7 @@ export async function exercise(page, mode, snap) {
     await button("下一步").click();
     await dialog.getByText("没有可分配的智能体").waitFor();
     await dialog.getByRole("button", { name: "管理智能体" }).click();
-    assert.equal(await dialog.locator("[data-visible-agent]").count(), 19);
+    assert.equal(await dialog.locator("[data-visible-agent]").count(), 14);
     assert.equal(
       await page.evaluate(() =>
         window.agentTest.calls.some((c) =>
@@ -649,23 +759,67 @@ export async function exercise(page, mode, snap) {
     await page.locator('[data-client="codex"]').getByText("等待请求").waitFor();
     assert.equal(await page.evaluate(() => window.agentTest.calls.filter((c) => c === "restart_codex").length), 2);
     await manage("pi");
-    await button("从 Pi 移除 gpt-6.2-sol").click();
+    const removeDefault = button("从 Pi 移除 gpt-6.2-sol");
+    await removeDefault.click();
+    assert.equal(await page.locator("#routing-dialog[open][inert] [data-manager]").count(), 1);
     await dialog.getByText(/默认模型或角色仍在/).waitFor();
     assert.ok(await button("确认移除").isDisabled());
     await snap("protected");
-    await button("返回").click();
+    await page.keyboard.press("Escape");
+    assert.ok(await removeDefault.evaluate((el) => el === document.activeElement));
     await button("从 Pi 移除 writer").click();
     await dialog.locator("[data-removal-preview] code").waitFor();
     assert.equal(await dialog.locator('[name=scope] option').count(), 2);
     await noOverflow();
     await snap("scope");
-    await button("返回").click();
+    const bubble = page.locator(".rt-removal-bubble");
+    const checkBubble = async (id, placement) => {
+      const layout = await bubble.evaluate((node, model) => {
+        const r = node.getBoundingClientRect();
+        const selector = '[data-rt="remove-configured"][data-id="' + model + '"]';
+        const anchor = document.querySelector(selector).getBoundingClientRect();
+        const tip = getComputedStyle(node, "::before");
+        const above = node.dataset.placement === "above";
+        return {
+          width: r.width, height: r.height, placement: node.dataset.placement,
+          fits: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight,
+          tip: tip.content !== "none" && parseFloat(tip.width) > 0,
+          tipOffset: Math.abs(r.left + parseFloat(tip.left) - anchor.left - anchor.width / 2),
+          gap: above ? anchor.top - r.bottom : r.top - anchor.bottom,
+        };
+      }, id);
+      console.log("popconfirm", id, JSON.stringify(layout));
+      assert.equal(layout.placement, placement);
+      assert.ok(layout.fits && layout.tip && layout.tipOffset < 2 && layout.gap >= 8 && layout.gap <= 11);
+      assert.ok(layout.width <= 300 && layout.height <= 220);
+    };
+    await checkBubble("writer", "below");
+    await button("取消").click();
+    const writer = button("从 Pi 移除 writer");
+    assert.ok(await writer.evaluate((el) => el === document.activeElement));
+    const key = await dialog.locator('[data-rt="key"]').boundingBox();
+    await writer.click();
+    await page.mouse.click(key.x + key.width / 2, key.y + key.height / 2);
+    await bubble.waitFor({ state: "hidden" });
+    assert.ok(await writer.evaluate((el) => el === document.activeElement));
+    assert.equal(await page.locator(".rt-dialog[open]").count(), 1);
+    const bottom = button("从 Pi 移除 claude-sonnet-4-5");
+    await bottom.scrollIntoViewIfNeeded();
+    const scroll = await dialog.locator("#rt-configured").evaluate((node) => node.scrollTop);
+    await bottom.click();
+    await bubble.locator("[data-removal-preview] code").waitFor();
+    await snap("above");
+    await checkBubble("claude-sonnet-4-5", "above");
+    await page.keyboard.press("Escape");
+    assert.equal(await dialog.locator("#rt-configured").evaluate((node) => node.scrollTop), scroll);
+    assert.ok(await bottom.evaluate((el) => el === document.activeElement));
     assert.equal(await page.evaluate(() => window.agentTest.calls.includes("apply_model_removal")), false);
     await button("从 Pi 移除 writer").click();
     await dialog.locator("[name=scope]").selectOption("1");
     await page.evaluate(() => { window.agentTest.stale = true; });
     await button("确认移除").click();
     await dialog.getByText(/预览后配置已变化/).waitFor();
+    await snap("stale");
     assert.ok(await button("确认移除").isDisabled());
     await page.evaluate(() => { window.agentTest.stale = false; });
     await button("重新预览").click();
@@ -673,16 +827,28 @@ export async function exercise(page, mode, snap) {
     await button("从 Pi 移除 writer").waitFor();
     assert.equal(await page.evaluate(() => window.agentTest.routing.targets[0].selection.models.length), 2);
     await button("从 Pi 移除 writer").click();
-    await dialog.getByText("Turbo 手动分配", { exact: true }).waitFor();
+    await dialog.getByText(/Turbo 手动分配/).waitFor();
+    assert.equal(await dialog.locator('[name="scope"]').count(), 0);
+    await snap("single");
+    await checkBubble("writer", "below");
     await button("确认移除").click();
     await button("从 Pi 移除 reviewer").waitFor();
     assert.equal(await button("从 Pi 移除 writer").count(), 0);
+    await dialog.locator("#rt-available-tab").click();
+    await dialog.locator('[name="chosen"][value="writer"]').check();
+    await dialog.locator("#rt-configured-tab").click();
+    await button("从 Pi 移除 reviewer").click();
+    await dialog.getByText(/最后一个模型/).waitFor();
+    await page.keyboard.press("Escape");
+    assert.equal(await dialog.locator('[name="chosen"][value="writer"]').isChecked(), true);
     await button("从 Pi 移除 reviewer").click();
     await dialog.getByText(/最后一个模型/).waitFor();
     await noOverflow();
     await snap("last-assignment");
+    await checkBubble("reviewer", "below");
     await button("确认移除").click();
     await dialog.locator("#rt-available-tab").click();
+    assert.equal(await dialog.locator('[name="chosen"][value="writer"]').isChecked(), true);
     assert.deepEqual(await dialog.locator("#rt-available code").allTextContents(), ["writer", "reviewer"]);
     assert.equal(await page.evaluate(() => window.agentTest.routing.targets.length), 0);
     assert.equal(await page.evaluate(() => window.agentTest.calls.includes("save_candidates")), false);
@@ -710,7 +876,8 @@ export async function exercise(page, mode, snap) {
     assert.equal(await page.evaluate(() => window.agentTest.routing.globalKey), true);
     assert.equal(await page.evaluate(() => window.agentTest.calls.includes("apply_application")), false);
     await dialog.locator("[name=incoming][value=editor]").check();
-    assert.deepEqual(await page.evaluate(() => window.agentTest.discovery), { agent: null });
+    assert.equal(await page.evaluate(() => window.agentTest.setupAgent), null);
+    assert.equal(await page.evaluate(() => window.agentTest.calls.includes("discover_models")), false);
     await button("加入候选").click();
     await page.locator('[data-candidate="editor"]').waitFor();
     await page.goto(new URL("/?tab=config&saved=1", page.url()).href);
@@ -731,14 +898,29 @@ export async function exercise(page, mode, snap) {
     await page.evaluate(() => { window.agentTest.locked = false; });
     await button("保存并选择模型").click();
     await dialog.locator("[name=incoming]").first().waitFor();
-    assert.deepEqual(await page.evaluate(() => window.agentTest.copied), { agent: "pi" });
+    assert.equal(await page.evaluate(() => window.agentTest.setupAgent), "pi");
     assert.equal(await page.evaluate(() => window.agentTest.calls.includes("set_cove_key")), false);
-    assert.deepEqual(await page.evaluate(() => window.agentTest.discovery), { agent: null });
+    assert.equal(await page.evaluate(() => window.agentTest.calls.includes("discover_models")), false);
     await snap("global-discovery");
     await dialog.locator("[name=credential]").selectOption("codex");
     assert.equal(await dialog.locator("[name=incoming]").count(), 0);
     await button("获取列表").click();
     assert.deepEqual(await page.evaluate(() => window.agentTest.discovery), { agent: "codex" });
+    await page.reload();
+    await source.selectOption("codex");
+    await page.evaluate(() => { window.agentTest.discoveryFails = true; });
+    await button("保存并选择模型").click();
+    await dialog.getByText(/全局密钥已保存.*上游暂时不可用/).waitFor();
+    assert.equal(await page.evaluate(() => window.agentTest.setupAgent), "codex");
+    assert.equal(await page.evaluate(() => window.agentTest.routing.globalKey), true);
+    assert.deepEqual(await page.evaluate(() => window.agentTest.calls.filter((name) =>
+      ["setup_and_discover", "use_agent_key_as_global", "set_cove_key", "discover_models"].includes(name))), ["setup_and_discover"]);
+    await snap("discovery-retry");
+    await button("获取列表").click();
+    await dialog.locator("[name=incoming]").first().waitFor();
+    assert.deepEqual(await page.evaluate(() => window.agentTest.discovery), { agent: null });
+    await button("取消").click();
+    assert.equal(await setup.isVisible(), false);
     return;
   }
   if (mode === "modes") {
@@ -804,6 +986,13 @@ export async function exercise(page, mode, snap) {
     await dialog.locator("[data-rt=key]").click();
     await dialog.getByText(/迁入专属密钥/).waitFor();
     await snap("agent-key");
+    await dialog.locator("[name=apiKey]").fill("mock-draft");
+    await button("改用全局密钥").click();
+    assert.equal(await page.locator(".rt-dialog[open]").count(), 3);
+    await snap("clear-key");
+    await page.keyboard.press("Escape");
+    assert.equal(await dialog.locator("[name=apiKey]").inputValue(), "mock-draft");
+    assert.ok(await button("改用全局密钥").evaluate((el) => el === document.activeElement));
     await button("改用全局密钥").click();
     await button("改用全局密钥").click();
     await dialog.waitFor({ state: "hidden" });
@@ -1010,8 +1199,8 @@ export async function exercise(page, mode, snap) {
     await page.keyboard.press("Escape");
     await button("管理智能体").click();
     const apps = dialog.locator("[data-visible-agent]");
-    assert.equal(await apps.count(), 19);
-    assert.equal(await dialog.locator("img").count(), 19);
+    assert.equal(await apps.count(), 14);
+    assert.equal(await dialog.locator("img").count(), 14);
     await dialog.locator("img").evaluateAll((images) => Promise.all(images.map((image) => image.decode())));
     await snap("app-picker");
     for (const id of ["codex", "pi", "mcode", "agy"])
@@ -1025,7 +1214,7 @@ export async function exercise(page, mode, snap) {
     await button("重新检测").click();
     await button("管理智能体").click();
     await button("全选").click();
-    assert.equal(await dialog.locator("[data-visible-agent]:checked").count(), 19);
+    assert.equal(await dialog.locator("[data-visible-agent]:checked").count(), 14);
     await button("只选已检测").click();
     assert.equal(await dialog.locator("[data-visible-agent]:checked").count(), 6);
     await dialog.locator('[data-visible-agent="agy"]').uncheck();
@@ -1052,6 +1241,7 @@ export async function exercise(page, mode, snap) {
     assert.equal(await dialog.locator("[data-agent=dsh] [name=defaultId]").count(), 0);
     await button("预览变更").click();
     await dialog.getByText(/cordis.patch.yml/).waitFor();
+    await page.keyboard.press("Escape");
     await page.keyboard.press("Escape");
     await page.locator('[data-config-view="agents"][role=tab]').click();
     await page.evaluate(() => {
@@ -1094,6 +1284,7 @@ export async function exercise(page, mode, snap) {
   ]);
   assert.match(await dialog.innerText(), /隐藏/);
   await page.keyboard.press("Escape");
+  await page.keyboard.press("Escape");
   await role("checkbox", "选择 editor").uncheck();
   await role("checkbox", "选择 reviewer").check();
   await button("下一步").click();
@@ -1118,6 +1309,7 @@ export async function exercise(page, mode, snap) {
     await dialog.getByText("文件在预览后被修改", { exact: false }).waitFor();
     assert.equal(await page.evaluate(() => window.agentTest.routing.targets.length), 1);
     await snap("conflict");
+    await page.keyboard.press("Escape");
     await page.keyboard.press("Escape");
     await page.locator('[data-config-view="settings"][role=tab]').click();
     await button("设置 AI Cove 全局密钥").click();
@@ -1161,12 +1353,15 @@ export async function exercise(page, mode, snap) {
   await dialog.locator("[data-rt=configure][data-id=opencode]").click();
   assert.equal(await dialog.locator("[data-model-id=writer] select").inputValue(), "saved");
   await page.keyboard.press("Escape");
+  await page.keyboard.press("Escape");
   await manage("pi");
   await dialog.locator("[data-model-pane=available]").click();
   await dialog.locator("[name=chosen][value=editor]").check();
   await dialog.locator("[type=submit]").click();
   await button("预览变更").click();
   assert.match(await dialog.innerText(), /editor/);
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Escape");
   await page.keyboard.press("Escape");
   await manage("pi");
   await dialog.locator("[data-rt=release][data-id=pi]").click();

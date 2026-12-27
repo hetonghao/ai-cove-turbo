@@ -24,6 +24,8 @@ pub(super) struct Vault {
     #[cfg(test)]
     pub(super) locked: std::sync::atomic::AtomicBool,
     #[cfg(test)]
+    pub(super) reads: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
     entries: std::sync::Mutex<BTreeMap<String, String>>,
 }
 
@@ -34,6 +36,8 @@ impl Default for Vault {
             service: "com.aicove.turbo.routing",
             #[cfg(test)]
             locked: Default::default(),
+            #[cfg(test)]
+            reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             entries: Default::default(),
         }
@@ -50,6 +54,8 @@ impl Vault {
         Ok(())
     }
     pub(crate) fn get(&self, id: &str) -> Result<String> {
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if self.locked.load(std::sync::atomic::Ordering::Acquire) {
             return Err(STORE_ERROR.into());
         }
@@ -158,7 +164,9 @@ impl Upstream {
         vault.get(&self.credential_id()?)
     }
     pub(super) fn headers(&self, vault: &Vault) -> Result<HeaderMap> {
-        let key = self.secret(vault)?;
+        self.headers_for_key(self.secret(vault)?)
+    }
+    pub(super) fn headers_for_key(&self, key: String) -> Result<HeaderMap> {
         let (header_name, value) = match self.auth {
             Auth::Bearer => (header::AUTHORIZATION, format!("Bearer {key}")),
             Auth::Anthropic => (header::HeaderName::from_static("x-api-key"), key),
@@ -453,6 +461,17 @@ impl Upstreams {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preset_routes_with_either_trailing_slash_match_the_startup_probe() -> Result<()> {
+        let startup = crate::config::AI_COVE_UPSTREAM;
+        for address in [startup.to_owned(), format!("{startup}/")] {
+            let root = normalize_root(&address)?;
+            assert_eq!(root, "https://api.ai-cove.com");
+            assert_eq!(format!("{root}/v1"), startup);
+        }
+        Ok(())
+    }
+
     #[test]
     fn binding_credentials_are_scoped_and_revocable() -> Result<()> {
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;

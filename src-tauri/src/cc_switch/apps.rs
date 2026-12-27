@@ -261,6 +261,31 @@ impl AppType {
         ordered
     }
 
+    // Wire IDs are stable across UI ordering and release visibility changes.
+    pub(crate) const fn turbo_agent_id(self) -> &'static str {
+        match self {
+            Self::Codex => "0",
+            Self::Claude => "1",
+            Self::Pi => "2",
+            Self::Opencode => "3",
+            Self::Mcode => "4",
+            Self::Dsh => "5",
+            Self::Agy => "6",
+            Self::GrokBuild => "7",
+            Self::OpenClaw => "8",
+            Self::Hermes => "9",
+            Self::Kimi => "10",
+            Self::Omp => "11",
+            Self::WorkBuddy => "12",
+            Self::ZCode => "13",
+            Self::ClaudeDesktop => "14",
+            Self::Gemini => "15",
+            Self::Copilot => "16",
+            Self::Codebuddy => "17",
+            Self::Qoder => "18",
+        }
+    }
+
     pub(crate) const fn id(self) -> &'static str {
         self.spec().id
     }
@@ -423,6 +448,39 @@ impl VisibleApps {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn turbo_agent_ids_are_stable_and_unique_for_all_clients() {
+        let mut clients = AppType::ALL.map(|app| (app.turbo_agent_id(), app.id()));
+        clients.sort_by_key(|(id, _)| (id.len(), *id));
+        assert_eq!(
+            clients.map(|(_, name)| name),
+            [
+                "codex",
+                "claude",
+                "pi",
+                "opencode",
+                "mcode",
+                "dsh",
+                "agy",
+                "grokbuild",
+                "openclaw",
+                "hermes",
+                "kimi",
+                "omp",
+                "workbuddy",
+                "zcode",
+                "claude-desktop",
+                "gemini",
+                "copilot",
+                "codebuddy",
+                "qoder"
+            ]
+        );
+        for (index, (id, _)) in clients.iter().enumerate() {
+            assert_eq!(*id, index.to_string());
+        }
+    }
+
     #[test]
     fn visible_apps_defaults_show_every_app_like_the_frontend() {
         let visible = VisibleApps::default();

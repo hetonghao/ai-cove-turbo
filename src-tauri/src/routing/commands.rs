@@ -65,7 +65,42 @@ pub(crate) async fn discover_models(
     runtime: Runtime<'_>,
     agent: Option<Agent>,
 ) -> Result<Discovery> {
-    let (source, headers, seq) = runtime.with_routing(move |m| m.discover_for(agent)).await?;
+    let request = runtime.with_routing(move |m| m.discover_for(agent)).await?;
+    run_discovery(runtime, request).await
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct SetupResult {
+    discovery: Option<Discovery>,
+    error: Option<String>,
+}
+
+#[tauri::command]
+pub(crate) async fn setup_and_discover(
+    runtime: Runtime<'_>,
+    agent: Option<Agent>,
+    api_key: Option<String>,
+) -> Result<SetupResult> {
+    let request = runtime
+        .with_routing(move |m| m.setup_discovery(agent, api_key))
+        .await?;
+    // The key is already saved. Discovery can be retried separately.
+    Ok(match run_discovery(runtime, request).await {
+        Ok(discovery) => SetupResult {
+            discovery: Some(discovery),
+            error: None,
+        },
+        Err(error) => SetupResult {
+            discovery: None,
+            error: Some(error),
+        },
+    })
+}
+
+async fn run_discovery(
+    runtime: Runtime<'_>,
+    (source, headers, seq): (super::upstreams::Upstream, axum::http::HeaderMap, String),
+) -> Result<Discovery> {
     let result = super::discover(&source, headers).await;
     runtime
         .with_routing(move |m| m.finish_discovery(&source, &seq, result))

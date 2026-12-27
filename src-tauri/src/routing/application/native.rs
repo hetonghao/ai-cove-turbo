@@ -1,8 +1,8 @@
 //! Upgrade existing AI Cove routes in place. A native receipt owns just the
 //! connection fields, never the user's providers, model lists or login accounts.
 use super::{
-    Agent, ApiFormat, Binding, Candidate, CatalogOption, Dialect, Manager, PRESET, Result,
-    Selection, VisibleApps, json, random_id, read_json, save_json,
+    Agent, Binding, CatalogOption, Dialect, Manager, PRESET, Result, Selection, VisibleApps, json,
+    random_id, read_json, save_json,
 };
 use crate::routing::{
     LOCAL_PREFIX,
@@ -58,9 +58,7 @@ impl Manager {
             if choice.models.iter().any(|m| m.raw_model_id == *name) {
                 continue;
             }
-            let mut model =
-                Candidate::from_entry(PRESET, name, &serde_json::Value::Null, "codex-existing");
-            model.api_format = Some(ApiFormat::OpenAiResponses);
+            let model = provider.candidate(name, "codex-existing");
             if choice.default_id.is_none() && info.default_model.as_ref() == Some(name) {
                 choice.default_id = Some(model.candidate_id.clone());
             }
@@ -189,7 +187,8 @@ impl Manager {
             }
             if app.get("detected").and_then(serde_json::Value::as_bool) != Some(true)
                 || (agent == Agent::Codex && skip_codex)
-                || (app.get("visible").and_then(serde_json::Value::as_bool) != Some(true)
+                || ((!agent.available_in_release()
+                    || app.get("visible").and_then(serde_json::Value::as_bool) != Some(true))
                     && !self.targets.contains_key(&id))
                 || (self.problems.contains_key(&id) && self.targets.contains_key(&id))
                 || self
@@ -326,9 +325,7 @@ impl Manager {
         for row in info.providers.iter().filter(|r| r.route.is_some()) {
             for name in &row.models {
                 if seen.insert(name.clone()) {
-                    let mut item = Candidate::from_entry(PRESET, name, &json!({}), "client");
-                    item.api_format = row.formats.get(name).copied();
-                    selection.models.push(item);
+                    selection.models.push(row.candidate(name, "client"));
                 }
             }
         }
@@ -367,10 +364,10 @@ impl Manager {
         selection.native = false;
         let mut seen = std::collections::BTreeMap::new();
         for row in info.providers {
-            for id in row.models {
+            for id in &row.models {
                 let api = row
                     .formats
-                    .get(&id)
+                    .get(id)
                     .copied()
                     .ok_or("部分模型未声明端点，请从模型候选中指定端点后仅导出")?;
                 if let Some(previous) = seen.insert(id.clone(), api) {
@@ -379,9 +376,7 @@ impl Manager {
                     }
                     continue;
                 }
-                let mut model = Candidate::from_entry(PRESET, &id, &json!({}), "client");
-                model.api_format = Some(api);
-                selection.models.push(model);
+                selection.models.push(row.candidate(id, "client"));
             }
         }
         if let Ok(catalog) = self.catalog() {

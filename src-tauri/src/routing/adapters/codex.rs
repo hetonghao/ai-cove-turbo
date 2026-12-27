@@ -164,7 +164,7 @@ fn project_catalog(s: &Selection, catalog: &mut Document) -> Result<()> {
         if !item.input_modalities.is_empty() {
             row["input_modalities"] = json!(item.input_modalities);
         }
-        if !item.reasoning_levels.is_empty() {
+        if !item.reasoning_levels.is_empty() && item.source != "codex-existing" {
             // Keep client-provided descriptions for retained effort levels.
             let previous = row
                 .get("supported_reasoning_levels")

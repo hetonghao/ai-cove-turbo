@@ -83,6 +83,7 @@ use private_websocket::{
     encode_private_message,
 };
 
+const AGENT_HEADER: &str = "x-ai-cove-agent";
 const SESSION_NAME_HINT_LIMIT: usize = 256;
 pub(crate) const MIN_COMPRESSION_INPUT_BYTES: usize = 1024;
 const PRIVATE_TLS_SESSION_CACHE_SIZE: usize = 256;
@@ -884,6 +885,34 @@ impl ProxyHandle {
         self.current_capability_probe().cache.statuses()
     }
 
+    pub(crate) fn binding_capabilities(
+        &self,
+        bindings: &[Arc<crate::routing::Binding>],
+    ) -> HashMap<String, HashMap<String, CapabilityModelStatus>> {
+        let probe = &self.capability_probe;
+        let mut result = HashMap::new();
+        for binding in bindings {
+            let Some((cache, same_scope)) = probe.binding_context(&binding.version) else {
+                continue;
+            };
+            let mut statuses = cache.statuses();
+            if same_scope && probe.headers.contains_key(header::AUTHORIZATION) {
+                for (model, status) in probe.cache.statuses() {
+                    statuses.entry(model).or_insert(status);
+                }
+            }
+            statuses.retain(|model, _| {
+                binding.models.iter().any(|(id, api)| {
+                    id == model && *api == crate::routing::ApiFormat::OpenAiResponses
+                })
+            });
+            if !statuses.is_empty() {
+                result.insert(binding.version.clone(), statuses);
+            }
+        }
+        result
+    }
+
     pub(crate) fn capability_changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.capability_cache.subscribe()
     }
@@ -978,6 +1007,9 @@ struct ProxyState {
 
 type WebSocketClient = Client<HttpsConnector<HttpConnector>, Empty<Bytes>>;
 
+// Keep the public binding version separate from the private credential scope.
+type CapabilityContexts = HashMap<(String, String), Arc<transport_capability::CapabilityCache>>;
+
 #[derive(Clone, Debug)]
 struct CapabilityProbe {
     identity: String,
@@ -990,27 +1022,44 @@ struct CapabilityProbe {
     scope: String,
     snapshot_scope: String,
     persistence_stopped: Arc<Mutex<bool>>,
-    scoped_caches: Arc<Mutex<HashMap<String, Arc<transport_capability::CapabilityCache>>>>,
+    scoped_caches: Arc<Mutex<CapabilityContexts>>,
 }
 
 impl CapabilityProbe {
+    fn binding_context(
+        &self,
+        version: &str,
+    ) -> Option<(Arc<transport_capability::CapabilityCache>, bool)> {
+        let contexts = self
+            .scoped_caches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut matching = contexts.iter().filter(|((id, _), _)| id == version);
+        let ((_, fingerprint), cache) = matching.next()?;
+        // A passthrough route shared by multiple accounts has no unambiguous status.
+        let context = matching
+            .next()
+            .is_none()
+            .then(|| (Arc::clone(cache), fingerprint == &self.snapshot_scope));
+        drop(contexts);
+        context
+    }
+
     fn for_headers(&self, headers: &HeaderMap) -> Self {
         if !self.enabled {
             return self.clone();
         }
-        let scope = format!(
-            "{}{}",
-            self.identity,
-            transport_capability::scope_key(&self.upstream, headers)
-        );
+        let fingerprint = transport_capability::scope_key(&self.upstream, headers);
+        let scope = format!("{}{fingerprint}", self.identity);
+        let key = (self.identity.clone(), fingerprint);
         let mut caches = self
             .scoped_caches
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut probe = self.clone();
-        probe.scope = scope.clone();
+        probe.scope = scope;
         probe.headers = headers.clone();
-        if let Some(cache) = caches.get(&scope) {
+        if let Some(cache) = caches.get(&key) {
             probe.cache = Arc::clone(cache);
         } else {
             // ponytail: retain at most 32 credential contexts; excess contexts stay
@@ -1019,7 +1068,8 @@ impl CapabilityProbe {
                 if let Some(key) = caches
                     .iter()
                     .find(|(key, cache)| {
-                        *key != &self.snapshot_scope && Arc::strong_count(cache) == 1
+                        !(key.0.is_empty() && key.1 == self.snapshot_scope)
+                            && Arc::strong_count(cache) == 1
                     })
                     .map(|(key, _)| key.clone())
                 {
@@ -1028,7 +1078,7 @@ impl CapabilityProbe {
             }
             probe.cache = Arc::new(self.cache.new_context());
             if caches.len() < 32 {
-                caches.insert(scope, Arc::clone(&probe.cache));
+                caches.insert(key, Arc::clone(&probe.cache));
             } else {
                 probe.enabled = false;
             }
@@ -1229,7 +1279,7 @@ pub(crate) async fn start_proxy_with_routes(
         snapshot_scope: capability_scope.clone(),
         persistence_stopped: Arc::new(Mutex::new(false)),
         scoped_caches: Arc::new(Mutex::new(HashMap::from([(
-            capability_scope,
+            (String::new(), capability_scope),
             Arc::clone(&capability_cache),
         )]))),
     };
@@ -1308,6 +1358,15 @@ async fn health() -> impl IntoResponse {
 }
 
 impl ProxyState {
+    fn is_cove(&self) -> bool {
+        #[cfg(test)]
+        if self.ai_cove_private_websocket_zstd && self.upstream.host_str() == Some("127.0.0.1") {
+            return true;
+        }
+        self.upstream.as_str() == crate::config::AI_COVE_UPSTREAM
+            || crate::routing::is_cove_address(self.upstream.as_str())
+    }
+
     fn may_prepare_images(&self, body: &[u8]) -> bool {
         self.ai_cove_private_websocket_zstd
             && self.compression_enabled.load(Ordering::Relaxed)
@@ -1339,6 +1398,8 @@ async fn proxy_request(
     State(mut state): State<ProxyState>,
     mut request: AxumRequest,
 ) -> Response<Body> {
+    // This log label belongs to Turbo. Never trust a client-supplied value.
+    request.headers_mut().remove(AGENT_HEADER);
     if let Err((status, message)) = bindings::resolve(&mut state, &mut request) {
         return json_error(status, message);
     }
@@ -1383,7 +1444,32 @@ async fn proxy_request(
             header::HeaderValue::from_static(turbo_client_version()),
         );
     }
-    if is_websocket_upgrade(request.headers()) {
+    let websocket = is_websocket_upgrade(request.headers());
+    if state.is_cove() {
+        let agent = state
+            .binding
+            .as_ref()
+            .map(|binding| binding.agent)
+            .or_else(|| {
+                if matches!(
+                    request.uri().path(),
+                    "/codex/responses" | "/v1/codex/responses"
+                ) {
+                    Some(crate::routing::Agent::Codex)
+                } else if websocket {
+                    traffic::request_metadata(request.headers(), &[]).agent
+                } else {
+                    None
+                }
+            });
+        if let Some(agent) = agent {
+            request.headers_mut().insert(
+                AGENT_HEADER,
+                header::HeaderValue::from_static(agent.turbo_agent_id()),
+            );
+        }
+    }
+    if websocket {
         return proxy_websocket(state, &mut request).await;
     }
     proxy_http(state, request, HttpTraffic::DIRECT).await
@@ -1487,6 +1573,23 @@ async fn proxy_http_with_control(
     }
     if let Some(binding) = &state.binding {
         metadata.assign(binding, &path);
+        if traffic.route == traffic::TrafficRoute::DirectHttp
+            && state.capability_probe.enabled
+            && binding.source.is_preset()
+            && is_responses_path(&path)
+            && state.capability_probe.upstream == state.upstream
+            && parts
+                .headers
+                .get(header::AUTHORIZATION)
+                .and_then(|h| h.to_str().ok())
+                .is_some_and(|h| h.starts_with("Bearer "))
+            && let Some(model) = metadata.model.as_ref()
+        {
+            state
+                .capability_probe
+                .for_headers(&parts.headers)
+                .refresh_for_request(std::slice::from_ref(model));
+        }
     } else {
         state.metrics.observe_session_name_hint(&metadata);
     }
@@ -1577,6 +1680,12 @@ async fn proxy_http_with_control(
         if !hop_by_hop.contains(name) && *name != header::HOST && *name != header::CONTENT_LENGTH {
             upstream_request = upstream_request.header(name, value);
         }
+    }
+    if !parts.headers.contains_key(AGENT_HEADER)
+        && let Some(agent) = metadata.agent
+        && state.is_cove()
+    {
+        upstream_request = upstream_request.header(AGENT_HEADER, agent.turbo_agent_id());
     }
     if compressed {
         upstream_request = upstream_request.header(header::CONTENT_ENCODING, "zstd");
@@ -1826,7 +1935,10 @@ fn hop_by_hop_headers(headers: &HeaderMap) -> HashSet<HeaderName> {
             .map(str::trim)
             .filter(|name| !name.is_empty())
         {
-            if let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) {
+            // Connection tokens supplied by the client cannot suppress Turbo's own label.
+            if !name.eq_ignore_ascii_case(AGENT_HEADER)
+                && let Ok(header_name) = HeaderName::from_bytes(name.as_bytes())
+            {
                 names.insert(header_name);
             }
         }
@@ -2841,7 +2953,7 @@ data: {"type":"response.completed"}
             upstream: Url::parse(&format!("http://{address}/v1"))?,
             compression_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             websocket_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            ai_cove_private_websocket_zstd: false,
+            ai_cove_private_websocket_zstd: true,
             metrics: Arc::clone(&metrics),
             listen_port: 0,
         })
@@ -2861,6 +2973,7 @@ data: {"type":"response.completed"}
             let response = client
                 .post(local.as_str())
                 .header("authorization", "Bearer alias-test")
+                .header("x-ai-cove-agent", "18")
                 .header("content-type", "application/json")
                 .body(body)
                 .send()
@@ -2881,6 +2994,10 @@ data: {"type":"response.completed"}
                     .get("authorization")
                     .and_then(|value| value.to_str().ok()),
                 Some("Bearer alias-test")
+            );
+            assert_eq!(
+                headers.get("x-ai-cove-agent").and_then(|v| v.to_str().ok()),
+                (path != "/v1/responses").then_some("0")
             );
             assert_eq!(forwarded_body, body.as_bytes());
         }
@@ -3119,7 +3236,7 @@ data: {"type":"response.completed"}
             upstream: Url::parse(&format!("http://{upstream_address}/v1"))?,
             compression_enabled,
             websocket_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            ai_cove_private_websocket_zstd: false,
+            ai_cove_private_websocket_zstd: true,
             metrics: Arc::clone(&metrics),
             listen_port: 0,
         })
@@ -3134,6 +3251,8 @@ data: {"type":"response.completed"}
             .post(format!("{}/responses", proxy.endpoint()))
             .header("content-type", "application/json")
             .header("authorization", "Bearer test-only")
+            .header("user-agent", "codex_cli_rs/1.0")
+            .header("x-ai-cove-agent", "8")
             .body(input.clone())
             .send()
             .await?;
@@ -3167,6 +3286,7 @@ data: {"type":"response.completed"}
                 .and_then(|v| v.to_str().ok()),
             Some(turbo_client_version())
         );
+        assert_eq!(headers.get("x-ai-cove-agent").ok_or("agent")?, "0");
         let decoded = zstd::stream::decode_all(Cursor::new(compressed))?;
         assert_eq!(decoded, input.as_bytes());
 
@@ -3405,6 +3525,8 @@ data: {"type":"response.completed"}
             .header("content-type", "application/json")
             .header("connection", "x-remove")
             .header("x-remove", "secret-hop")
+            .header("x-ai-cove-agent", "3")
+            .header("originator", "codex_desktop")
             .body(input)
             .send()
             .await?;
@@ -3418,6 +3540,7 @@ data: {"type":"response.completed"}
         assert!(!headers.contains_key("content-encoding"));
         assert!(!headers.contains_key("connection"));
         assert!(!headers.contains_key("x-remove"));
+        assert!(!headers.contains_key("x-ai-cove-agent"));
         proxy.stop().await;
         task.abort();
         Ok(())
@@ -3681,8 +3804,15 @@ data: {"type":"response.completed"}
         );
         request.headers_mut().insert(
             header::CONNECTION,
-            header::HeaderValue::from_static("Upgrade, x-hop"),
+            header::HeaderValue::from_static("Upgrade, x-hop, x-ai-cove-agent"),
         );
+        request.headers_mut().insert(
+            "originator",
+            header::HeaderValue::from_static("codex_desktop"),
+        );
+        request
+            .headers_mut()
+            .insert("x-ai-cove-agent", header::HeaderValue::from_static("13"));
         request.headers_mut().insert(
             header::HeaderName::from_static("x-hop"),
             header::HeaderValue::from_static("secret-hop"),
@@ -3725,6 +3855,14 @@ data: {"type":"response.completed"}
         assert_eq!(http_header_value(&private_headers, "keep-alive"), None);
         assert_eq!(http_header_value(&private_headers, "TE"), None);
         let fallback_headers = fallback_headers_rx.await?;
+        assert_eq!(
+            http_header_value(&private_headers, "X-AI-Cove-Agent"),
+            Some("0")
+        );
+        assert_eq!(
+            http_header_value(&fallback_headers, "X-AI-Cove-Agent"),
+            Some("0")
+        );
         assert_eq!(
             http_header_value(&fallback_headers, "Sec-WebSocket-Extensions"),
             Some("permessage-deflate")

@@ -244,7 +244,34 @@ test("速度估算按压缩字节和已就绪 WebSocket 请求加权", async () 
 
   // Then: 错误请求不进入提速分母，WS 请求额外获得连接复用常量。
   assert.equal(estimate.requests, 2);
-  assert.equal(estimate.firstPercent.toFixed(1), "19.7");
-  assert.equal(estimate.completePercent.toFixed(1), "9.0");
-  assert.equal(window.TurboTelemetry.formatSpeedGain(estimate), "19.7% / 9.0%");
+  assert.equal(estimate.firstPercent.toFixed(1), "18.7");
+  assert.equal(estimate.completePercent.toFixed(1), "8.7");
+  assert.equal(window.TurboTelemetry.formatSpeedGain(estimate), "18.7% / 8.7%");
+});
+
+test("2779 次大请求按原始上传和实际上传分别计时，首字与总耗时不会同时封顶", async () => {
+  const window = {};
+  vm.runInNewContext(await readFile(new URL("../src/telemetry.js", import.meta.url), "utf8"), { window });
+  const { estimateSpeed, formatSpeedGain } = window.TurboTelemetry;
+  for (const [transport, expected] of [["HTTP", "55.0% / 49.9%"], ["WS", "63.9% / 54.1%"]]) {
+    const series = [{ transport, result: "success", requests: 2779, rawBytes: 14_520_000_000, sentBytes: 3_340_000_000 }];
+    assert.equal(formatSpeedGain(estimateSpeed([{ series }], "all", "all")), expected);
+  }
+});
+
+test("按筛选范围保留回退、负收益和缺失样本，不给失败请求计算收益", async () => {
+  const window = {};
+  vm.runInNewContext(await readFile(new URL("../src/telemetry.js", import.meta.url), "utf8"), { window });
+  const { estimateSpeed, formatSpeedGain } = window.TurboTelemetry;
+  const series = [
+    { transport: "HTTP", result: "fallback", requests: 1, rawBytes: 1_000_000, sentBytes: 1_500_000 },
+    { transport: "HTTP", result: "success", requests: 1, rawBytes: 1_500_000, sentBytes: 1_000_000 },
+    { transport: "HTTP", result: "error", requests: 400, rawBytes: 8_000_000, sentBytes: 0 },
+    { transport: "WS", result: "success", requests: 5, rawBytes: 8_000_000 },
+  ];
+  const gain = (transport, result) => formatSpeedGain(estimateSpeed([{ series }], transport, result));
+  assert.equal(gain("HTTP", "all"), "0.0% / 0.0%");
+  assert.equal(gain("HTTP", "fallback"), "-16.2% / -13.0%");
+  assert.equal(gain("all", "error"), "— / —");
+  assert.equal(gain("WS", "success"), "— / —");
 });
