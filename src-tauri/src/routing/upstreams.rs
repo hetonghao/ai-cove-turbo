@@ -27,8 +27,12 @@ mod vault;
 pub(super) use vault::Vault;
 #[cfg(any(test, target_os = "macos"))]
 mod sealed;
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(all(not(windows), any(test, target_os = "macos")))]
 pub(super) use sealed::Record as SealedToken;
+#[cfg(windows)]
+mod windows_token;
+#[cfg(windows)]
+pub(super) use windows_token::SealedToken;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

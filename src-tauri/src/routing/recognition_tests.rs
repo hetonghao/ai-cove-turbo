@@ -207,6 +207,33 @@ fn recognizes_selected_model_catalog_and_mixed_routes_without_writing_clients() 
 }
 
 #[test]
+fn codex_catalog_ownership_compares_path_components_and_rejects_other_directories() -> Result<()> {
+    let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let home = temp.path();
+    let mut app = prepared(home)?;
+    let mut request = choose(&app, Agent::Codex)?;
+    request.model_ids.truncate(1);
+    request.default_id = request.model_ids.first().cloned();
+    let config = ".codex/config.toml";
+    let pointer =
+        |relative: &str| format!("model_catalog_json = '{}'\n", home.join(relative).display());
+    let external = pointer(".codex/other/ai_cove_turbo.json");
+    write(home, config, &external)?;
+    assert!(app.preview(&request).is_err_and(|e| e.contains("外部工具")));
+    assert_eq!(
+        fs::read_to_string(home.join(config)).map_err(|e| e.to_string())?,
+        external
+    );
+    write(
+        home,
+        config,
+        &pointer(".codex/./model-catalogs/ai_cove_turbo.json"),
+    )?;
+    app.preview(&request)?;
+    Ok(())
+}
+
+#[test]
 fn codex_addition_keeps_selected_legacy_models_and_default_in_candidate_order() -> Result<()> {
     let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
     let home = temp.path();
@@ -665,6 +692,77 @@ fn codex_ignores_unrelated_custom_credentials_and_foreign_proxy_addresses() -> R
         assert_eq!(custom()?, original);
         app.shutdown()?;
         assert_eq!(custom()?, original);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_upgrade_recognizes_key_only_auth_without_modifying_the_login() -> Result<()> {
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let home = tmp.path();
+    let endpoint = "http://127.0.0.1:34910/v1";
+    let config = "model_provider='custom'\n[model_providers.custom]\nbase_url='http://127.0.0.1:34910/v1'\nwire_api='responses'\nrequires_openai_auth=true\n";
+    let auth = r#"{"OPENAI_API_KEY":"sk-codex-fixture"}"#;
+    write(home, ".codex/config.toml", config)?;
+    write(home, ".codex/auth.json", auth)?;
+    let mut app = Manager::new(home.to_owned(), &home.join("data"));
+    app.listen(endpoint);
+    app.auto_connect(true, false);
+    let binding = app
+        .registry
+        .find(&Agent::Codex.native_id())
+        .ok_or("未接管")?;
+    assert_eq!(binding.source.owner, Some(Agent::Codex));
+    assert_eq!(
+        app.registry.local_headers(Some(Agent::Codex)).await?["authorization"],
+        "Bearer sk-codex-fixture"
+    );
+    assert!(app.registry.local_headers(None).await.is_err());
+    assert!(!json!(app.state()).to_string().contains("sk-codex-fixture"));
+    app.shutdown()?;
+    assert_eq!(
+        fs::read_to_string(home.join(".codex/auth.json")).map_err(|e| e.to_string())?,
+        auth
+    );
+    Ok(())
+}
+
+#[test]
+fn codex_key_only_login_requires_an_unambiguous_cove_provider() -> Result<()> {
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let home = tmp.path();
+    let config = "model_provider='custom'\n[model_providers.custom]\nbase_url='https://api.ai-cove.com/v1'\nrequires_openai_auth=true\n";
+    let key = json!({"OPENAI_API_KEY":"sk-fixture-key"});
+    let inspect = |text: &str, auth: &Value| -> Result<bool> {
+        write(home, ".codex/config.toml", text)?;
+        write(home, ".codex/auth.json", &auth.to_string())?;
+        let info = Agent::Codex.inspection(home, "http://127.0.0.1:34910/v1", true)?;
+        Ok(!info.keys.is_empty())
+    };
+    assert!(inspect(
+        config,
+        &json!({"auth_mode":"apiKey", "OPENAI_API_KEY":"sk-fixture-key"})
+    )?);
+    for extra in [
+        json!({"auth_mode":"chatgpt"}),
+        json!({"auth_mode":null}),
+        json!({"tokens":{"access_token":"oauth-fixture"}}),
+        json!({"OPENAI_BASE_URL":"https://example.org/v1"}),
+    ] {
+        let mut auth = extra;
+        auth["OPENAI_API_KEY"] = key["OPENAI_API_KEY"].clone();
+        assert!(!inspect(config, &auth)?);
+    }
+    for example in [
+        config.replace("true", "false"),
+        config.replace("api.ai-cove.com", "example.org"),
+        format!("{config}auth={{command='external'}}\n"),
+        format!("cli_auth_credentials_store='keyring'\n{config}"),
+        format!(
+            "{config}[model_providers.other]\nbase_url='https://example.org/v1'\nrequires_openai_auth=true\n"
+        ),
+    ] {
+        assert!(!inspect(&example, &key)?);
     }
     Ok(())
 }

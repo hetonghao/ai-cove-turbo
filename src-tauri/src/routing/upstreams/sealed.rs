@@ -257,6 +257,7 @@ impl Store {
 
     // Keep the encrypted token with the receipt so a rollback or release also
     // rolls back or releases the token. Never prompt when restoring a client.
+    #[cfg(not(windows))]
     pub(super) fn codex_token(
         &self,
         vault: &Vault,

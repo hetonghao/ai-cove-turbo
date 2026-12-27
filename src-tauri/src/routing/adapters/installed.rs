@@ -762,6 +762,47 @@ impl Reader<'_> {
     }
 }
 
+// Codex and CC Switch also write a file containing only OPENAI_API_KEY.
+// Import that form only when the detected provider is its sole consumer.
+fn codex_file_login(config: &Document, link: &Link) -> Option<Value> {
+    let [section, name, field] = link.field.as_slice() else {
+        return None;
+    };
+    if section != "model_providers" || field != "base_url" || link.auth.is_some() {
+        return None;
+    }
+    let providers = config.value.get("model_providers")?.as_object()?;
+    let provider = providers.get(name)?;
+    if provider.get("requires_openai_auth") != Some(&Value::Bool(true))
+        || provider.get("auth").is_some()
+    {
+        return None;
+    }
+    let auth: Value =
+        crate::routing::read_json(&config.path.with_file_name("auth.json")).ok()??;
+    if let Some(mode) = auth.get("auth_mode") {
+        return mode
+            .as_str()?
+            .eq_ignore_ascii_case("apikey")
+            .then_some(auth);
+    }
+    if auth.as_object()?.len() != 1
+        || config
+            .value
+            .get("cli_auth_credentials_store")
+            .is_some_and(|v| v != "file")
+        || providers
+            .iter()
+            .any(|(id, other)| id != name && other["requires_openai_auth"] == true)
+        || ["http_headers", "env_http_headers"]
+            .iter()
+            .any(|k| provider.get(k).is_some())
+    {
+        return None;
+    }
+    Some(auth)
+}
+
 impl Agent {
     pub(in crate::routing) fn inspect_documents(
         self,
@@ -813,15 +854,9 @@ impl Agent {
         }
         if self == Self::Codex
             && read_keys
-            && !reader.output.links.is_empty()
-            && reader.output.links.iter().all(|l| l.auth.is_none())
+            && let [link] = reader.output.links.as_slice()
             && let Some(config) = docs.first()
-            && let Some(provider) = text(&config.value, &["/model_provider"])
-                .and_then(|name| config.value.get("model_providers")?.get(name))
-            && provider.get("requires_openai_auth") == Some(&Value::Bool(true))
-            && let Ok(Some(auth)) =
-                crate::routing::read_json::<Value>(&config.path.with_file_name("auth.json"))
-            && text(&auth, &["/auth_mode"]).is_some_and(|mode| mode.eq_ignore_ascii_case("apikey"))
+            && let Some(auth) = codex_file_login(config, link)
             && let Some(key) = text(&auth, &["/OPENAI_API_KEY"])
         {
             reader.note_key("/OPENAI_API_KEY", key);

@@ -118,12 +118,15 @@ impl Vault {
         self.store.prepare(self, ids, interactive)
     }
 
-    #[cfg(any(test, target_os = "macos"))]
+    #[cfg(any(test, target_os = "macos", windows))]
     pub(in crate::routing) fn codex_token(
         &self,
         context: &str,
         previous: Option<&super::SealedToken>,
     ) -> Result<(String, super::SealedToken)> {
+        #[cfg(windows)]
+        return super::windows_token::codex_token(context, previous);
+        #[cfg(not(windows))]
         self.store.codex_token(self, context, previous)
     }
 

@@ -57,6 +57,7 @@ dependencies = [
  "toml_edit 0.22.27",
  "url",
  "webpx",
+ "windows-sys 0.61.2",
  "winreg 0.55.0",
  "yaml_serde",
  "zeroize",

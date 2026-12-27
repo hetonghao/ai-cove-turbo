@@ -61,7 +61,8 @@ fn pi_repair_does_not_delete_a_namesake_on_a_second_cove_provider() -> TestResul
         None,
         &[(key.into(), "reviewer".into())].into(),
     )?;
-    assert_eq!(json!(preview)["files"], json!([home.join(file)]));
+    let files: [std::path::PathBuf; 1] = serde_json::from_value(json!(preview)["files"].take())?;
+    assert_eq!(files, [home.join(file)]);
     app.apply_model_removal(&preview.ticket)?;
     assert_eq!(read(home, file)?["defaultModel"], "reviewer");
     assert_eq!(fs::read(home.join(models))?, before);
@@ -112,10 +113,9 @@ fn stale_pi_default_is_repairable_without_recreating_a_model() -> TestResult {
     }
     let preview = app.preview_replacing_candidates(catalog.revision, ids(), &pick("reviewer"))?;
     assert_eq!(json!(preview)["agents"]["pi"]["models"], json!(["writer"]));
-    assert_eq!(
-        json!(preview)["agents"]["pi"]["files"],
-        json!([home.join(file)])
-    );
+    let files: [std::path::PathBuf; 1] =
+        serde_json::from_value(json!(preview)["agents"]["pi"]["files"].take())?;
+    assert_eq!(files, [home.join(file)]);
     let version = app
         .registry
         .find("pi-native")

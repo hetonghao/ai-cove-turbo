@@ -97,7 +97,7 @@ pub(super) fn project(s: &Selection, docs: &mut [Document], base: &str, token: &
         .value
         .get("model_catalog_json")
         .and_then(Value::as_str)
-        .is_some_and(|p| p != path)
+        .is_some_and(|p| std::path::Path::new(p) != catalog.path)
     {
         return Err("当前模型目录由外部工具管理，请先核对归属".into());
     }

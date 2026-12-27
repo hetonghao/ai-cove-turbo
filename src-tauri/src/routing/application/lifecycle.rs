@@ -27,7 +27,7 @@ pub(super) fn written_revisions(plans: &[Plan]) -> FileRevisions {
 #[derive(Default)]
 pub(super) struct LocalToken {
     pub(super) value: String,
-    #[cfg(any(test, target_os = "macos"))]
+    #[cfg(any(test, target_os = "macos", windows))]
     sealed: Option<crate::routing::upstreams::SealedToken>,
 }
 
@@ -38,12 +38,12 @@ impl Manager {
         credential_version: &str,
         docs: &[Document],
     ) -> Result<LocalToken> {
-        #[cfg(not(any(test, target_os = "macos")))]
+        #[cfg(not(any(test, target_os = "macos", windows)))]
         let _ = (selection, docs);
         if credential_version.is_empty() {
             return Ok(LocalToken::default());
         }
-        #[cfg(any(test, target_os = "macos"))]
+        #[cfg(any(test, target_os = "macos", windows))]
         if selection.agent == super::Agent::Codex {
             let id = selection.id();
             // Only a detached, resumable receipt can carry authorization across
@@ -77,7 +77,7 @@ impl Manager {
         }
         Ok(LocalToken {
             value: format!("{LOCAL_PREFIX}{}", random_id()?),
-            #[cfg(any(test, target_os = "macos"))]
+            #[cfg(any(test, target_os = "macos", windows))]
             sealed: None,
         })
     }
@@ -247,7 +247,7 @@ impl Manager {
         credential_version: String,
         binding: Binding,
     ) -> Result<FileRevisions> {
-        #[cfg(not(any(test, target_os = "macos")))]
+        #[cfg(not(any(test, target_os = "macos", windows)))]
         drop(token);
         let id = selection.id();
         let mut plans = vec![];
@@ -287,7 +287,7 @@ impl Manager {
         let revisions = self.write_target(
             Receipt {
                 schema_version: 1,
-                #[cfg(any(test, target_os = "macos"))]
+                #[cfg(any(test, target_os = "macos", windows))]
                 codex_token: token.sealed,
                 credential_version,
                 selection,
@@ -327,7 +327,7 @@ impl Manager {
                     && !file.matches_document(doc)
                 {
                     file.skip_returned_codex_fields(doc, &self.vault)?;
-                    #[cfg(any(test, target_os = "macos"))]
+                    #[cfg(any(test, target_os = "macos", windows))]
                     {
                         saved.codex_token = None;
                     }
@@ -365,7 +365,7 @@ impl Manager {
             files: vec![],
             restored,
             resume: keep && !conflict,
-            #[cfg(any(test, target_os = "macos"))]
+            #[cfg(any(test, target_os = "macos", windows))]
             codex_token: saved.codex_token.filter(|_| keep && !conflict),
             version: random_id()?,
             ..saved

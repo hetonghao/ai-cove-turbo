@@ -59,7 +59,7 @@ impl Default for Request {
 #[serde(rename_all = "camelCase")]
 struct Receipt {
     schema_version: u32,
-    #[cfg(any(test, target_os = "macos"))]
+    #[cfg(any(test, target_os = "macos", windows))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     codex_token: Option<super::upstreams::SealedToken>,
     credential_version: String,
