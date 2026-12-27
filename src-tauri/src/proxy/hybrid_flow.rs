@@ -203,7 +203,7 @@ async fn start_response(
     metadata.thread_id = session.thread_id.clone().or(metadata.thread_id);
     metadata.temporary_name = prepared.temporary_name.clone();
     if let Some(binding) = &session.state.binding {
-        metadata.assign(binding);
+        metadata.assign(binding, &session.path);
     } else {
         session.state.metrics.observe_session_name_hint(&metadata);
     }

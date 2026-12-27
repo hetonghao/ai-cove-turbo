@@ -78,6 +78,7 @@ async fn native_client_matrix() -> Result<()> {
     app.save_candidates(1, models.clone())?;
     // Only initialize Headless in this temporary home. The client owns the default model.
     let cases: Vec<(Agent, &[Candidate])> = match suite.as_str() {
+        "pi-stream" => vec![(Agent::Pi, &models[..])],
         "clients" => {
             let profile = home.join(".dsh/profiles/headless");
             fs::create_dir_all(&profile).map_err(|e| e.to_string())?;
@@ -201,6 +202,18 @@ async fn native_client_matrix() -> Result<()> {
     app.shutdown()?;
     proxy.stop().await;
     assert!(result.success(), "client checks incomplete");
+    if suite == "pi-stream" {
+        assert_eq!(
+            events.len(),
+            6,
+            "four endpoints plus a two-request tool turn"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|e| e["status"] == 200 && e["result"] == "success")
+        );
+    }
     for (agent, expected) in cases {
         for model in expected {
             let api = model.api_format.ok_or("missing API")?;

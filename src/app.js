@@ -7,10 +7,7 @@
     hybridWs: "Hybrid WS",
     hybridColdStartHttp: "首轮 HTTP",
     hybridRecoveryHttp: "回退 HTTP",
-    hybridPolicyHttp: "压缩 HTTP",
-    hybridCapabilityHttp: "压缩 HTTP",
     hybridLargeRequestHttp: "大请求 HTTP",
-    directHttp: "压缩 HTTP",
   };
   const ROLLING_WINDOWS = [1, 10, 60, 1440];
   const RECENT_CLOSED_LIMIT = 8;
@@ -643,8 +640,14 @@
     );
   }
 
+  function unconfirmedLegacyResponse(request) {
+    return request.status === 499 && request.origin && request.route === "directHttp"
+      && !request.failureStage && request.compressed == null;
+  }
+
   function requestFailureLabel(request) {
     if (isLocalBodyReadFailure(request)) return request.status === 499 ? "本地接收中断" : "本地读取失败";
+    if (unconfirmedLegacyResponse(request)) return "结果未确认";
     if (isLocalCompressionFailure(request)) return "本地压缩失败";
     if (isNetworkIssue(request)) return "网络异常";
     return REQUEST_FAILURE_LABELS[Number(request?.status)] ?? "请求失败";
@@ -669,6 +672,8 @@
     }
     if (request?.result !== "error") return "";
     const status = Number(request?.status);
+    if (unconfirmedLegacyResponse(request)) return "旧版 Turbo 将客户端提前结束读取记为 499。这条记录无法确认请求是否已完成。";
+    if (status === 499 && request.failureStage === "clientClosed") return "客户端在响应完成前停止了读取。";
     const statusText = Number.isFinite(status) && status > 0
       ? `上游返回状态码 ${status}。`
       : "请求未成功完成。";
@@ -710,6 +715,24 @@
 
   function requestModel(request) {
     return request.model || request.modelSlug || "—";
+  }
+
+  function requestAgent(request) {
+    return request.origin?.agent || request.agent || "manual";
+  }
+
+  function requestAgentIcon(request) {
+    const id = requestAgent(request);
+    const label = window.TurboAgents?.names[id] || "来源未识别";
+    const icon = routing?.requestIcon(id) || '<svg viewBox="0 0 24 24" role="img" aria-label="来源未识别"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg>';
+    return `<span class="c-request-agent" title="${escapeHtml(label)}">${icon}</span>`;
+  }
+
+  function httpTransferLabel(request) {
+    // Older records have byte counts only. Exclude savings from processing images.
+    const body = request.bodyBytes ?? (request.imageCompression ? 0 : request.rawBytes);
+    const compressed = request.compressed ?? (request.sentBytes > 0 && request.sentBytes < body);
+    return compressed ? "压缩 HTTP" : "HTTP";
   }
 
   function compressionSummary(request) {
@@ -787,9 +810,9 @@
     const isSubagent = Boolean(info?.isSubagent || request?.isSubagent || request?.is_subagent || request?.parentName || request?.parent_name);
     const parentName = info?.parentName || request?.parentName || request?.parent_name || "-";
     const routeName = request?.route === "hybridCapabilityHttp"
-      ? "自动 → 压缩 HTTP"
+      ? `自动 → ${httpTransferLabel(request)}`
       : request?.route === "hybridPolicyHttp"
-        ? "策略 → 压缩 HTTP"
+        ? `策略 → ${httpTransferLabel(request)}`
         : null;
     const identity = (isSubagent ? detailField("所属父会话", parentName, "c-detail-parent") : "")
       + detailField("会话名称", sessionName, "c-detail-name");
@@ -797,7 +820,7 @@
     const meta = [
       detailField("模型", requestModel(request)),
       detailField("思考强度", request.reasoningEffort || "—"),
-      request.origin ? detailField("智能体", window.TurboAgents?.names[request.origin.agent] || "—") : "",
+      detailField("智能体", window.TurboAgents?.names[requestAgent(request)] || "来源未识别"),
       request.origin ? detailField("上游", routing?.sourceName(request.origin.upstreamId) || "—") : "",
       detailField("请求端点", request.path || "—"),
       detailField("首帧/耗时", `${telemetry.formatDuration(request?.firstFrameMs ?? request?.first_frame_ms)} / ${telemetry.formatDuration(request?.durationMs ?? request?.duration_ms)}`),
@@ -1309,18 +1332,20 @@
     return catalogDraft;
   }
 
-  function capabilityBadge(slug, prefix = "model") {
-    const capability = state.transportCapabilities?.[slug];
+  function capabilityBadge(slug, prefix = "model", responses = true) {
+    const capability = responses ? state.transportCapabilities?.[slug] : null;
     const wsTooltip = "此模型支持 Hybrid WebSocket 加速。";
     const httpLabel = state.compressionEnabled ? "压缩 HTTP" : "HTTP";
-    const httpTooltip = `Turbo 自动使用${httpLabel}，无需 WebSocket 预热。`;
+    const httpTooltip = state.compressionEnabled
+      ? "Turbo 会尝试压缩至少 1,024 字节的 JSON 请求体，体积变小时才使用压缩。"
+      : "压缩模式已关闭，可在运行偏好中开启。";
     const unavailableTooltip = "来自于 AI Cove 的提示：当前密钥或分组下此模型暂不可用";
     const unavailable = modelCapabilityUnavailable(capability);
     const pending = !capability || capability.reasonCode === "capability_expired";
-    const isWs = !pending && state.websocketEnabled && capability.transport === "websocket";
+    const isWs = !pending && state.websocketEnabled && capability?.transport === "websocket";
     const label = unavailable ? "不可用" : isWs ? "WS 可用" : httpLabel;
-    const tooltip = pending
-      ? (!capability ? "能力尚未确认，暂用 HTTP；无需 WS 预热" : "能力已过期，暂用 HTTP；无需 WS 预热")
+    const tooltip = responses && pending
+      ? `WebSocket 能力${!capability ? "尚未确认" : "已过期"}，暂用 HTTP。${httpTooltip}`
       : unavailable
       ? capability.reasonCode === "model_not_allowed" ? unavailableTooltip : (capability.reasonCode || "")
       : isWs ? wsTooltip : httpTooltip;
@@ -1431,8 +1456,8 @@
     const label = escapeHtml(modelLabel);
     const context = item.contextWindow ? "上下文 " + windowSize(item.contextWindow) : "上下文待确认";
     const preset = item.upstreamId === "ai-cove";
-    const badge = preset && item.apiFormat === "openai_responses"
-      ? capabilityBadge(model.slug, "candidate")
+    const badge = preset && item.apiFormat
+      ? capabilityBadge(model.slug, "candidate", item.apiFormat === "openai_responses")
       : `<span class="state-indicator b-model-capability" data-status="pending">${item.apiFormat ? "HTTP" : "待设置"}</span>`;
     return modelListRow({
       model, modelLabel, context, badge,
@@ -3554,7 +3579,7 @@
     if (streamPaused) return;
     const application = $("[data-live-agent]")?.value || "all";
     const nextRequests = (Array.isArray(state.recentRequests) ? state.recentRequests : [])
-      .filter(request => application === "all" || (request.origin?.agent || "manual") === application)
+      .filter(request => application === "all" || requestAgent(request) === application)
       .filter((request) => Number(request.id) > clearedThroughId)
       .slice(-100);
     const currentIds = new Set(displayedRequests.map((request) => String(request.id)));
@@ -3570,7 +3595,8 @@
     const recovering = request.failurePhase === "hybridIdle";
     const releaseRebuild = recovering && status === 1012 && request.failureReason === "service restarting";
     const failed = request.result === "error" && !recovering;
-    const route = request.origin && request.route === "directHttp" && !request.compressed ? "HTTP" : REQUEST_ROUTE_LABELS[request.route];
+    const route = ["directHttp", "hybridPolicyHttp", "hybridCapabilityHttp"].includes(request.route)
+      ? httpTransferLabel(request) : REQUEST_ROUTE_LABELS[request.route];
     const protocol = isLocalBodyReadFailure(request) ? "HTTP" : route ?? request.transport;
     const networkIssue = isNetworkIssue(request);
     const detail = requestFailureDetail(request, { releaseRebuild, recovering });
@@ -3585,8 +3611,8 @@
             ? `${protocol} · ${requestFailureLabel(request)}`
             : route ?? (fallback ? `${request.transport} · 回退` : request.transport);
     const networkMarkup = requestDetailMarkup(request, detail, tooltipId, transportLabel);
-    const model = [window.TurboAgents?.names[request.origin?.agent], requestModel(request), request.reasoningEffort].filter(Boolean).join(" · ");
-    const modelMarkup = `<code class="c-transport__detail c-request-model" tabindex="0" aria-describedby="${tooltipId}">${escapeHtml(model)}</code>`;
+    const model = [requestModel(request), request.reasoningEffort].filter(Boolean).join(" · ");
+    const modelMarkup = `${requestAgentIcon(request)}<code class="c-transport__detail c-request-model" tabindex="0" aria-describedby="${tooltipId}">${escapeHtml(model)}</code>`;
     const transfer = telemetry.formatBytePair(request.rawBytes, request.sentBytes);
     const saving = request.sentBytes > 0 ? telemetry.formatRate(request.rawBytes, request.sentBytes, { signed: true }) : "—";
     return `<tr class="c-request-row${isNew ? " is-new" : ""}" data-request-id="${escapeHtml(request.id)}"><td>${telemetry.formatClock(request.timestampMs)}</td><td><span class="c-request-status c-request-status--${status < 400 && !failed ? "success" : "error"}">${numberFormatter.format(status)}</span></td><td>${modelMarkup}</td><td><strong>${escapeHtml(transfer)}</strong></td><td><div class="c-transport${fallback || recovering ? " c-transport--fallback" : failed ? " c-transport--error" : ""}">${networkMarkup}</div></td><td>${saving}</td></tr>`;
@@ -3761,6 +3787,7 @@
       const nextCapabilities = status.transportCapabilities && typeof status.transportCapabilities === "object"
         ? { ...status.transportCapabilities }
         : state.transportCapabilities;
+      const previous = state;
       state = {
         ...state,
         ...status,
@@ -3768,6 +3795,10 @@
         ...(nextCapabilities ? { transportCapabilities: nextCapabilities } : {}),
         technicalDetail: "",
       };
+      if (state.tab === "config" && state.configView === "catalog" && (
+        state.compressionEnabled !== previous.compressionEnabled || state.websocketEnabled !== previous.websocketEnabled
+        || JSON.stringify(state.transportCapabilities) !== JSON.stringify(previous.transportCapabilities)
+      )) routing?.refreshTransport();
       if (status.catalog && JSON.stringify(status.catalog.models || []) !== previousModels && !preserveCatalogDraft) catalogDraft = null;
       if (wasReadOnly !== Boolean(state.catalog?.problem) && discoveredModels.length && $("[data-model-discovery]")?.open) {
         renderDiscoveredModels($("[data-model-discovery-list]").scrollTop);
@@ -4464,7 +4495,12 @@
         renderState();
       },
     });
-    routing = window.TurboAgents?.bind({ invoke, candidateRow, openModelEditor, navigate(view) {
+    routing = window.TurboAgents?.bind({ invoke, candidateRow, openModelEditor, onAgentsReady() {
+      // The traffic snapshot and app inventory arrive independently at startup.
+      if (!liveStreamHydrated) return;
+      liveStreamHydrated = false;
+      if (state.tab === "live") renderLiveStream({ animateNew: false });
+    }, navigate(view) {
       selectTab("config");
       selectConfigView(view, { focus:true });
     }});

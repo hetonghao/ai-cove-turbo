@@ -1,7 +1,7 @@
 //! CC Switch v4.0.63 live/project/{agy,grok}.rs and `claude_desktop_config.rs`.
 //! The gateway is always the selected Turbo binding. No login or account is copied.
 use super::{
-    ApiFormat, Document, Result, Selection, Value, ensure_free, external_proxy,
+    Agent, ApiFormat, Document, Result, Selection, Value, ensure_free, external_proxy,
     inventory::DESKTOP_PROFILE, json,
 };
 use crate::cc_switch::providers::is_claude_safe_model_id;
@@ -104,7 +104,11 @@ impl Selection {
             .iter()
             .filter(|m| m.api_format == Some(ApiFormat::GeminiNative))
             .collect::<Vec<_>>();
-        entries.sort_by_key(|model| Some(&model.candidate_id) != self.default_id.as_ref());
+        // Antigravity discovers its default from the first GenAI entry. Other
+        // clients have separate default settings and keep the candidate order.
+        if self.agent == Agent::Agy {
+            entries.sort_by_key(|model| Some(&model.candidate_id) != self.default_id.as_ref());
+        }
         let entries = entries.into_iter().map(model_entry).collect::<Vec<_>>();
         genai_models_of(entries.iter())
     }

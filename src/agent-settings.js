@@ -62,22 +62,31 @@
   }
   function nativeModels(app) {
     const models = new Map();
+    const existing = (rawModelId, apiFormat) => ({
+      rawModelId,
+      displayName: rawModelId,
+      apiFormat,
+      upstreamId: "ai-cove",
+      source: "client",
+    });
     for (const provider of app.native?.providers || []) {
       for (const id of provider.models) {
         const api = Object.hasOwn(provider.formats || {}, id) ? provider.formats[id] : null;
         const saved = models.get(id);
         if (saved && saved.apiFormat !== api) saved.apiFormat = null;
-        else if (!saved)
-          models.set(id, {
-            rawModelId: id,
-            displayName: id,
-            apiFormat: api,
-            upstreamId: "ai-cove",
-            source: "client",
-          });
+        else if (!saved) models.set(id, existing(id, api));
       }
     }
+    // Some clients store the selected model separately from the provider's model list.
+    const primary = app.native?.defaultModel;
+    if (primary && !models.has(primary)) models.set(primary, existing(primary, null));
     return [...models.values()];
+  }
+  function orderedModels(models, catalog, selection) {
+    const order = selection?.customOrder ? selection.models : catalog;
+    const ranks = new Map(order.map((m, index) => [m.rawModelId, index]));
+    const rank = (m) => ranks.get(m.rawModelId) ?? order.length;
+    return [...models].sort((a, b) => rank(a) - rank(b));
   }
   function detectionOnly(app, targets) {
     return app.id === "agy" && !isManaged(app, targets);
@@ -86,8 +95,10 @@
     const assignments = targets.filter((target) => target.selection.agent === app.id);
     const configured = new Map(nativeModels(app).map((model) => [model.rawModelId, model]));
     let defaultModel = app.native?.defaultModel;
+    let customOrder;
     for (const { selection, active, attached } of assignments) {
       if ((!active && !attached) || selection.upstreamId !== "ai-cove") continue;
+      if (selection.customOrder && !selection.project) customOrder = selection;
       for (const model of selection.models) {
         const previous = configured.get(model.rawModelId);
         const apiFormat = previous && previous.apiFormat !== model.apiFormat ? null : model.apiFormat;
@@ -96,9 +107,7 @@
           defaultModel = model.rawModelId;
       }
     }
-    const rows = [...configured.values()].sort(
-      (a, b) => Number(b.rawModelId === defaultModel) - Number(a.rawModelId === defaultModel),
-    );
+    const rows = orderedModels(configured.values(), catalog, customOrder);
     const existing = new Set(catalog.map((row) => row.rawModelId));
     return {
       assignments,
@@ -138,7 +147,7 @@
   const title = (name, note, actions = "") =>
     `<header class="rt-header"><div><h2>${name}</h2><p>${note}</p></div><div class="rt-actions">${actions}</div></header>`;
   const tag = (label, style = "") => `<span class="rt-tag ${style}">${esc(label)}</span>`;
-  function bind({ invoke, candidateRow, openModelEditor, navigate }) {
+  function bind({ invoke, candidateRow, openModelEditor, navigate, onAgentsReady }) {
     const catalog = document.querySelector("[data-routing-catalog]");
     if (!catalog) return;
     const agents = document.querySelector("[data-routing-agents]");
@@ -171,8 +180,8 @@
           (a, b) =>
             Number(Boolean(detected(b) || connected(b.id))) - Number(Boolean(detected(a) || connected(a.id))),
         );
-    const icon = (app) =>
-      `<img class="rt-agent-icon" data-brand="${esc(app.id)}" alt="" width="24" height="24" src="./assets/agents/${esc(app.icon)}">`;
+    const icon = (app, alt = "") =>
+      `<img class="rt-agent-icon" data-brand="${esc(app.id)}" alt="${esc(alt)}" width="24" height="24" src="./assets/agents/${esc(app.icon)}">`;
     const appTitle = (app) => `<span class="rt-app-title">${icon(app)}<b>${esc(app.name)}</b></span>`;
     const find = (id) => state.catalog.models.find((row) => row.candidateId === id);
     const sourceName = (id) => (id === "ai-cove" ? "AI Cove" : "旧版配置");
@@ -272,8 +281,10 @@
     }
     async function reload(message, rescan = false) {
       const data = await call("get_routing_state", { rescan });
+      const firstLoad = !state;
       state = data;
       for (const agent of state.agents) names[agent.id] = agent.name;
+      if (firstLoad) onAgentsReady?.();
       for (const filter of fields('[data-live-agent], [data-filter="agent"]', document)) {
         const before = filter.value;
         filter.innerHTML =
@@ -793,7 +804,9 @@
       return app.installed ? "已安装，尚未配置模型" : "未检测到客户端";
     }
     function targetRow(target) {
-      const models = target.selection.models.map(appliedLabel).join("，");
+      const models = orderedModels(target.selection.models, state.catalog.models, target.selection)
+        .map(appliedLabel)
+        .join("，");
       const actions =
         (target.problem ? button("retry", "重试", "", target.id) : "") +
         (target.selection.upstreamId === "ai-cove" ? button("configure", "调整", "", target.id) : "") +
@@ -861,7 +874,7 @@
         <div class="rt-model-id"><code>${id}</code>${primary}</div>
         <small>${esc(list.formats[model.apiFormat] || "待确认端点")}</small>${status}</li>`;
     }
-    function manageAgent(agent, issue) {
+    function manageAgent(agent, issue, selectedIds = new Set()) {
       const app = client(agent);
       if (!editable(app)) return;
       const groups = groupsFor(app);
@@ -873,6 +886,7 @@
       const tabs = [
         ["configured", "已配置", configured.length],
         ["available", "可选模型", available.length],
+        ["chosen", "本次已选", 0],
       ];
       const tabList = tabs
         .map(
@@ -892,7 +906,7 @@
       const choices = available
         .map(
           (model) => `<label class="rt-pick">
-        <input type="checkbox" name="chosen" value="${esc(model.candidateId)}">
+        <input type="checkbox" name="chosen" value="${esc(model.candidateId)}" ${selectedIds.has(model.candidateId) ? "checked" : ""}>
         <code>${esc(model.rawModelId)}</code><small>${esc(list.formats[model.apiFormat] || "待选择端点")}</small></label>`,
         )
         .join("");
@@ -907,7 +921,7 @@
           problemText && !managed ? "AI Cove 密钥" : `<span>连接方式</span>${modeSwitch(app, managed)}`
         }</div>${agentKey(app)}</div>
         <div class="rt-model-tabs"><div role="tablist" aria-label="${esc(app.name)} 的模型">${tabList}</div>${addAll}</div>
-        <div class="rt-model-panes">
+        <div class="rt-model-panes" style="--rt-choice-count:${available.length}">
         <div id="rt-configured" role="tabpanel" aria-labelledby="rt-configured-tab" tabindex="0">
           ${assignments
             .filter((target) => target.problem)
@@ -922,9 +936,12 @@
         <div id="rt-available" role="tabpanel" aria-labelledby="rt-available-tab" tabindex="0">
           ${
             choices
-              ? `<p class="rt-select-note">勾选要添加的候选。预览并确认后，由 Turbo 接管。</p>${choices}`
+              ? `<p class="rt-select-note"></p>${choices}`
               : `<div class="rt-model-empty"><p>${hint}</p>${button("catalog", "前往模型候选")}</div>`
           }
+        </div>
+        <div id="rt-chosen" role="tabpanel" aria-labelledby="rt-chosen-tab" tabindex="0">
+          <p class="rt-select-note">取消勾选可将模型放回「可选模型」。</p>
         </div>
         </div>
         <span role="status" class="sr-only" data-managed-feedback></span>
@@ -935,8 +952,8 @@
         body,
         submit("下一步"),
         (form) => {
-          if (ui("#rt-available").inert) return;
           const ids = new Set(new FormData(form).getAll("chosen"));
+          if (!ids.size) return;
           assign(
             available.filter((model) => ids.has(model.candidateId)),
             agent,
@@ -945,15 +962,29 @@
         app,
       );
       const controls = fields("[data-model-pane]");
+      const boxes = fields('[name="chosen"]');
+      const chosen = ui("#rt-chosen");
+      const options = ui("#rt-available");
+      const chosenTab = ui("#rt-chosen-tab");
       const next = ui('[type="submit"]');
       const finish = ui('footer [data-rt="close"]');
       const sync = () => {
-        const count = fields('[name="chosen"]:checked').length;
+        const count = boxes.filter((box) => box.checked).length;
+        ui("#rt-available-tab span").textContent = available.length - count;
+        const note = options.querySelector(".rt-select-note");
+        if (note)
+          note.textContent =
+            count === available.length
+              ? "所有可选模型都已选中，可在「本次已选」中调整。"
+              : "勾选后移入「本次已选」，确认应用后生效。";
+        ui("#rt-chosen-tab span").textContent = count;
+        chosenTab.hidden = !count;
         next.disabled = !count;
         next.textContent = count ? `下一步（${count}）` : "下一步";
+        return count;
       };
       const selectPane = (id) => {
-        const adding = id === "available";
+        const adding = id !== "configured";
         for (const control of controls) {
           const active = control.dataset.modelPane === id;
           control.setAttribute("aria-selected", String(active));
@@ -962,21 +993,46 @@
         }
         const bulk = ui('[data-rt="add-all-configured"]');
         if (bulk) bulk.hidden = adding;
-        finish.textContent = adding ? "取消" : "完成";
-        next.hidden = !adding || !available.length;
-        sync();
+        finish.textContent = adding || !chosenTab.hidden ? "取消" : "完成";
+        next.hidden = (!adding && chosenTab.hidden) || !available.length;
       };
-      controls.forEach((control, index) => {
+      for (const control of controls) {
         control.onclick = () => selectPane(control.dataset.modelPane);
         control.onkeydown = (event) => {
-          const nextIndex = { ArrowRight: 1 - index, ArrowLeft: 1 - index, Home: 0, End: 1 }[event.key];
+          const visible = controls.filter((tab) => !tab.hidden);
+          const index = visible.indexOf(control);
+          const last = visible.length - 1;
+          const nextIndex = {
+            ArrowRight: index === last ? 0 : index + 1,
+            ArrowLeft: index ? index - 1 : last,
+            Home: 0,
+            End: last,
+          }[event.key];
           if (!Number.isInteger(nextIndex)) return;
           event.preventDefault();
-          controls[nextIndex].click();
-          controls[nextIndex].focus();
+          visible[nextIndex].click();
+          visible[nextIndex].focus();
         };
-      });
-      for (const box of fields('[name="chosen"]')) box.onchange = sync;
+      }
+      for (const [index, box] of boxes.entries()) {
+        const row = box.closest("label");
+        if (box.checked) chosen.append(row);
+        box.onchange = () => {
+          const adjacent = row.nextElementSibling || row.previousElementSibling;
+          const destination = box.checked ? chosen : options;
+          const after = boxes.slice(index + 1).find((item) => item.checked === box.checked);
+          destination.insertBefore(row, after?.closest("label") || null);
+          const count = sync();
+          const remaining = adjacent?.querySelector("input");
+          if (remaining) remaining.focus({ preventScroll: true });
+          else {
+            selectPane(box.checked ? "chosen" : "available");
+            box.focus();
+          }
+          ui("[data-managed-feedback]").textContent = `本次已选 ${count} 个模型`;
+        };
+      }
+      sync();
       selectPane(selectedPane);
     }
     async function addConfigured(control) {
@@ -993,8 +1049,7 @@
       const pane = ui("#rt-configured");
       const selectedIds = new Set(fields('[name="chosen"]:checked').map((box) => box.value));
       const top = pane.scrollTop;
-      manageAgent(agent);
-      for (const box of fields('[name="chosen"]')) box.checked = selectedIds.has(box.value);
+      manageAgent(agent, undefined, selectedIds);
       ui("#rt-configured").scrollTop = top;
       ui("[data-managed-feedback]").textContent = `已加入 ${items.length} 个模型候选`;
       const row = fields("[data-configured-model]").find(
@@ -1003,12 +1058,15 @@
       if (row) row.tabIndex = -1;
       (row || ui('[data-model-pane="configured"]')).focus({ preventScroll: true });
     }
+    function contextSource(model) {
+      return model?.source === "codex-existing" ? "保留原设置" : "跟随候选";
+    }
     function codexOptions(model, selection) {
       const option = selection?.catalogOptions?.find((row) => row.id === model.candidateId);
       const name = esc(model.rawModelId);
       return `<div class="rt-codex-options">
           <label><input type="checkbox" aria-label="显示 ${name}" data-visible-model ${option?.visible === false ? "" : "checked"}>显示</label>
-          <label>上下文<input type="number" min="1" step="1" data-window aria-label="${name} 的 Codex 上下文" placeholder="${esc(model.contextWindow || "跟随候选")}" value="${esc(option?.window)}"></label>
+          <label>上下文<input type="number" min="1" step="1" data-window aria-label="${name} 的 Codex 上下文" placeholder="${esc(model.contextWindow || contextSource(model))}" value="${esc(option?.window)}"></label>
           <button type="button" class="rt-button" aria-label="上移 ${name}" data-up>↑</button>
           <button type="button" class="rt-button" aria-label="下移 ${name}" data-down>↓</button>
         </div>`;
@@ -1080,6 +1138,11 @@
         return;
       }
       const refreshIds = new Set(binding ? [] : base.modelIds);
+      const keepCodexModels =
+        agentId === "codex" &&
+        !binding &&
+        !state.targets.some((t) => t.selection.agent === agentId) &&
+        nativeModels(client(agentId)).length > 0;
       const forms = apps
         .map(({ id }) => {
           const current =
@@ -1090,13 +1153,19 @@
                 t.selection.upstreamId === base.upstreamId &&
                 !t.selection.project,
             );
-          const items = list.add(current?.selection.models || [], rows);
+          const items = orderedModels(
+            list.add(current?.selection.models || [], rows),
+            state.catalog.models,
+            current?.selection,
+          );
           return targetForm(id, items, current, id === agentId, refreshIds);
         })
         .join("");
       show(
         "应用到智能体",
-        `${sourceName(base.upstreamId)} · ${rows.length} 个模型。先预览，再确认写入。`,
+        keepCodexModels
+          ? `保留 Codex 已配置的模型，新增 ${rows.length} 个。预览后再确认写入。`
+          : `${sourceName(base.upstreamId)} · ${rows.length} 个模型。先预览，再确认写入。`,
         `<div class="rt-list">${rows.map((m) => tag(m.rawModelId)).join("")}</div>${forms}`,
         button("export", "仅导出") + submit("预览变更"),
         () => preview(false),
@@ -1135,6 +1204,7 @@
         }
         return {
           ...base,
+          keepCodexModels,
           catalogOptions:
             agent === "codex"
               ? fields("[data-model-id]", section)
@@ -1207,9 +1277,9 @@
             .join("");
           const catalogOptions = (value.selection.catalogOptions ?? [])
             .map((row, i) => {
-              const id = value.selection.models.find((m) => m.candidateId === row.id)?.rawModelId;
+              const model = value.selection.models.find((m) => m.candidateId === row.id);
               return tag(
-                `${i + 1}. ${id} · ${row.visible ? "显示" : "隐藏"} · ${row.window ? Number(row.window).toLocaleString("zh-CN") : "跟随候选"}`,
+                `${i + 1}. ${model?.rawModelId} · ${row.visible ? "显示" : "隐藏"} · ${row.window ? Number(row.window).toLocaleString("zh-CN") : contextSource(model)}`,
               );
             })
             .join("");
@@ -1365,7 +1435,9 @@
           break;
         case "configure":
           assign(
-            target.selection.models.map((m) => find(m.candidateId) || m),
+            orderedModels(target.selection.models, state.catalog.models, target.selection).map(
+              (m) => find(m.candidateId) || m,
+            ),
             target.selection.agent,
             target,
           );
@@ -1449,6 +1521,13 @@
     return {
       reorder,
       sourceName,
+      requestIcon(id) {
+        const app = state && client(id);
+        return app ? icon(app, app.name) : "";
+      },
+      refreshTransport() {
+        if (state && activeView === "catalog" && !state.problems?.catalog) modelRows();
+      },
       canMaintainCodex: () =>
         Boolean(
           state &&

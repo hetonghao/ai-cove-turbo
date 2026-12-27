@@ -434,6 +434,54 @@ fn request_metadata_reads_model_and_codex_ids() {
 }
 
 #[test]
+fn codex_client_evidence_labels_legacy_traffic_without_creating_a_binding()
+-> Result<(), Box<dyn Error>> {
+    let store = TrafficStore::default();
+    let payload = br#"{"model":"same","client_metadata":{"x-codex-turn-metadata":"{\"thread_id\":\"abc\"}"}}"#;
+    let mut headers = HeaderMap::new();
+    let from_turn = request_metadata(&headers, payload);
+    headers.insert("user-agent", HeaderValue::from_static("codex_cli_rs/1.0"));
+    let from_client = request_metadata(&headers, br#"{"model":"same"}"#);
+    headers.insert(
+        "user-agent",
+        HeaderValue::from_static("custom-codex-proxy/1.0"),
+    );
+    headers.insert("thread-id", HeaderValue::from_static("generic"));
+    let manual = request_metadata(&headers, br#"{"model":"same"}"#);
+    for item in [from_turn, from_client, manual] {
+        store.record_with_timing_and_metadata(record(121_000, 100), None, None, Some(item));
+    }
+    let snapshot = store.snapshot_at(121_000);
+    let events = serde_json::to_value(&snapshot.recent_requests)?;
+    let entries = events.as_array().ok_or("missing events")?;
+    assert_eq!(entries.len(), 3);
+    for (index, event) in entries.iter().enumerate() {
+        assert!(event.get("origin").is_none());
+        assert_eq!(
+            event.get("agent").and_then(serde_json::Value::as_str),
+            (index < 2).then_some("codex")
+        );
+    }
+    assert!(!events.to_string().contains("codex_cli_rs"));
+    let totals = &snapshot
+        .windows
+        .first()
+        .ok_or("window")?
+        .buckets
+        .last()
+        .ok_or("bucket")?;
+    assert_eq!(totals.requests(), 3);
+    let codex = totals
+        .series
+        .iter()
+        .find(|s| s.agent.as_deref() == Some("codex"))
+        .ok_or("codex series")?;
+    assert_eq!(codex.requests, 2);
+    assert!(codex.upstream_id.is_none());
+    Ok(())
+}
+
+#[test]
 fn persisted_legacy_events_without_timing_remain_readable() -> Result<(), Box<dyn Error>> {
     let root = tempdir()?;
     let path = root.path().join("traffic.jsonl");

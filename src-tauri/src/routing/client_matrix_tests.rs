@@ -109,7 +109,11 @@ fn all_nineteen_clients_export_apply_resume_and_release_native_models() -> Resul
                 );
                 let binding = app.registry.find(&id).ok_or("binding")?;
                 assert_eq!(
-                    binding.models.values().copied().collect::<Vec<_>>(),
+                    binding
+                        .models
+                        .iter()
+                        .map(|(_, api)| *api)
+                        .collect::<Vec<_>>(),
                     [format]
                 );
                 let mut text = String::new();

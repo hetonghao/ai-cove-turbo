@@ -148,7 +148,7 @@ test("Pi 管理表单按模型 ID 合并原配置和手动分配，已配置与�
   const catalog = ["shared", "optional", "paused", "added"].map(model);
   const { configured, available, additions, defaultModel, assignments } = modelGroups(app, targets, catalog);
   const ids = (items) => items.map((m) => m.rawModelId);
-  assert.deepEqual(ids(configured), ["added", "external", "shared"]);
+  assert.deepEqual(ids(configured), ["shared", "added", "external"]);
   assert.equal(defaultModel, "added");
   assert.equal(configured.find((m) => m.rawModelId === "shared").apiFormat, null);
   assert.deepEqual(ids(available), ["optional", "paused"]);
@@ -156,6 +156,45 @@ test("Pi 管理表单按模型 ID 合并原配置和手动分配，已配置与�
   assert.equal(additions[0].apiFormat, "openai_chat");
   assert.equal(assignments.length, 2);
   assert.equal(targets[0].selection.models[1].apiFormat, "openai_responses");
+});
+
+test("已配置和待选按候选顺序排列，未列出的默认模型仍归入已配置", () => {
+  const app = {
+    id: "pi",
+    native: { providers: [{ models: ["native", "third", "first", "other"] }], defaultModel: "second" },
+  };
+  const catalog = ["first", "a", "second", "third", "b"].map((rawModelId) => ({ rawModelId }));
+  const groups = modelGroups(app, [], catalog);
+  assert.deepEqual(
+    groups.configured.map((m) => m.rawModelId),
+    ["first", "second", "third", "native", "other"],
+  );
+  assert.deepEqual(
+    groups.available.map((m) => m.rawModelId),
+    ["a", "b"],
+  );
+  assert.equal(groups.defaultModel, "second");
+  assert.equal(modelGroups({ id: "codex" }, [], catalog).available.length, catalog.length);
+});
+
+test("Codex 已确认的单独排序优先于候选顺序", () => {
+  const catalog = ["first", "second", "third"].map((rawModelId) => ({ rawModelId, candidateId: rawModelId }));
+  const selection = {
+    agent: "codex",
+    upstreamId: "ai-cove",
+    defaultId: "first",
+    customOrder: true,
+    models: [catalog[2], catalog[0]],
+  };
+  const groups = modelGroups({ id: "codex" }, [{ selection, active: true }], catalog);
+  assert.deepEqual(
+    groups.configured.map((m) => m.rawModelId),
+    ["third", "first"],
+  );
+  assert.deepEqual(
+    groups.available.map((m) => m.rawModelId),
+    ["second"],
+  );
 });
 
 test("没有候选时仍展示识别出的模型，可恢复已从候选移除的已应用版本", () => {

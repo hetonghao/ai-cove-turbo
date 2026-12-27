@@ -1,6 +1,6 @@
 //! Profile overrides and declared-auth checks adapted from CC Switch
 //! live/project/codex.rs:309–326,1075–1107, MIT © 2025 Jason Young.
-use super::{Document, Result, Selection, Value, ensure_free, external_proxy, json};
+use super::{BTreeMap, Document, Result, Selection, Value, ensure_free, external_proxy, json};
 use crate::catalog::{CatalogModel, ReasoningLevel, client_model};
 
 fn check_effective_route(doc: &Value, selector: &str, base: &str) -> Result<()> {
@@ -107,14 +107,18 @@ fn project_catalog(s: &Selection, catalog: &mut Document) -> Result<()> {
         Some(v) => v.as_array().cloned().ok_or("无效的 Codex 目录")?,
         None => vec![],
     };
+    let positions = s
+        .models
+        .iter()
+        .enumerate()
+        .map(|(index, model)| (model.raw_model_id.as_str(), index))
+        .collect::<BTreeMap<_, _>>();
     for row in &mut rows {
         let slug = row
             .get("slug")
             .and_then(Value::as_str)
             .ok_or("原有模型缺少 slug")?;
-        if !s.models.iter().any(|m| m.raw_model_id == slug)
-            && row.get("visibility").is_some_and(|v| v == "list")
-        {
+        if !positions.contains_key(slug) && row.get("visibility").is_some_and(|v| v == "list") {
             row["visibility"] = json!("hide");
         }
     }
@@ -151,7 +155,9 @@ fn project_catalog(s: &Selection, catalog: &mut Document) -> Result<()> {
             json!("list")
         };
         row["priority"] = json!(priority);
-        row["display_name"] = json!(item.display_name);
+        if pos.is_none() || item.source != "codex-existing" {
+            row["display_name"] = json!(item.display_name);
+        }
         if !item.description.is_empty() {
             row["description"] = json!(item.description);
         }
@@ -194,6 +200,13 @@ fn project_catalog(s: &Selection, catalog: &mut Document) -> Result<()> {
             }
         }
     }
+    rows.sort_by_key(|row| {
+        row.get("slug")
+            .and_then(Value::as_str)
+            .and_then(|id| positions.get(id))
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
     catalog.set(&["models"], Value::Array(rows))?;
     Ok(())
 }

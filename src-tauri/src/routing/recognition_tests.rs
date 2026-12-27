@@ -95,6 +95,95 @@ fn recognizes_selected_model_catalog_and_mixed_routes_without_writing_clients() 
 }
 
 #[test]
+fn codex_addition_keeps_selected_legacy_models_and_default_in_candidate_order() -> Result<()> {
+    let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let home = temp.path();
+    let mut app = prepared(home)?;
+    let mut rows = app.state().catalog.models;
+    let old = rows.last_mut().ok_or("old model")?;
+    old.api_format = Some(super::super::ApiFormat::OpenAiResponses);
+    app.save_candidates(1, rows)?;
+    let catalog = ".codex/model-catalogs/ai_cove_turbo.json";
+    let config = format!(
+        "model_provider = 'cove'\nmodel = 'reviewer'\nmodel_catalog_json = '{}'\n[model_providers.cove]\nbase_url = 'http://127.0.0.1:34910/v1'\nwire_api = 'responses'\n",
+        home.join(catalog).display()
+    );
+    let original = json!({"models":[
+        {"slug":"unlisted", "visibility":"list", "display_name":"Existing", "extension":true},
+        {"slug":"reviewer", "visibility":"list", "context_window":123_456, "display_name":"My default"},
+        {"slug":"writer", "visibility":"hide"},
+        {"slug":"hidden", "visibility":"hide"}
+    ]});
+    write(home, ".codex/config.toml", &config)?;
+    write(home, catalog, &original.to_string())?;
+    let mut request = choose(&app, Agent::Codex)?;
+    request.model_ids.truncate(1);
+    request.catalog_options = Some(vec![super::super::adapters::CatalogOption {
+        id: request.model_ids.first().ok_or("new model")?.clone(),
+        visible: true,
+        window: Some(64000),
+    }]);
+    assert!(
+        app.preview(&request).is_err(),
+        "replacement must not silently drop a default"
+    );
+    request.keep_codex_models = true;
+    let p = app.preview(&request)?;
+    let preview = json!(p);
+    assert_eq!(field(&preview, "/selection/models/0/rawModelId")?, "writer");
+    assert_eq!(
+        field(&preview, "/selection/models/1/rawModelId")?,
+        "reviewer"
+    );
+    assert_eq!(
+        field(&preview, "/selection/models/2/rawModelId")?,
+        "unlisted"
+    );
+    assert_eq!(
+        field(&preview, "/selection/defaultId")?,
+        field(&preview, "/selection/models/1/candidateId")?
+    );
+    assert_eq!(field(&preview, "/changes/added")?, &json!(["writer"]));
+    assert_eq!(
+        field(&preview, "/changes/retained")?,
+        &json!(["reviewer", "unlisted"])
+    );
+    assert_eq!(
+        fs::read_to_string(home.join(catalog)).map_err(|e| e.to_string())?,
+        original.to_string()
+    );
+    let id = app.apply(&p.ticket)?;
+    let current: Value = super::super::read_json(&home.join(catalog))?.ok_or("catalog")?;
+    assert_eq!(field(&current, "/models/0/slug")?, "writer");
+    assert_eq!(field(&current, "/models/1/slug")?, "reviewer");
+    let model = |slug: &str| {
+        field(&current, "/models")?
+            .as_array()
+            .and_then(|items| {
+                items
+                    .iter()
+                    .find(|row| row.get("slug").and_then(Value::as_str) == Some(slug))
+            })
+            .ok_or_else(|| "model".to_owned())
+    };
+    assert_eq!(field(model("reviewer")?, "/display_name")?, "My default");
+    assert_eq!(field(model("reviewer")?, "/context_window")?, 123_456);
+    assert_eq!(field(model("reviewer")?, "/priority")?, 1);
+    assert_eq!(field(model("unlisted")?, "/extension")?, true);
+    assert_eq!(field(model("unlisted")?, "/priority")?, 2);
+    assert_eq!(field(model("hidden")?, "/visibility")?, "hide");
+    assert_eq!(field(model("writer")?, "/context_window")?, 64000);
+    assert_eq!(field(model("writer")?, "/priority")?, 0);
+    assert_eq!(app.state().catalog.models.len(), 2);
+    app.release(&id)?;
+    assert_eq!(
+        super::super::read_json::<Value>(&home.join(catalog))?,
+        Some(original)
+    );
+    Ok(())
+}
+
+#[test]
 fn minimax_keeps_model_anchors_when_redirecting_adding_and_restoring() -> Result<()> {
     let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
     let home = temp.path();

@@ -1216,6 +1216,8 @@ async fn websocket_request_records_model_and_codex_context() -> io::Result<()> {
         .ok_or_else(|| io::Error::other("websocket traffic event missing"))?;
     assert_eq!(event.get("model"), Some(&Value::from("gpt-5.3-codex")));
     assert_eq!(event.get("threadId"), Some(&Value::from("thread-123")));
+    assert_eq!(event.get("agent"), Some(&Value::from("codex")));
+    assert!(event.get("origin").is_none());
     assert_eq!(event.get("sessionId"), Some(&Value::from("session-123")));
     assert!(event.get("firstFrameMs").is_some());
     assert!(

@@ -23,20 +23,18 @@ async function cargo(args, env = {}) {
   });
   if (result !== 0) process.exitCode = 1;
 }
-if (mode === "native-matrix" || mode === "local-agents") {
+if (["native-matrix", "local-agents", "pi-stream"].includes(mode)) {
   if (process.platform !== "darwin")
     throw Error("Native clients require an isolated macOS runner with sandbox-exec.");
   const extended = mode === "local-agents";
-  for (const dialect of extended ? ["clients", "agy-gemini"] : ["v1", "v2"]) {
-    const dir = extended
-      ? join(evidence, dialect)
-      : dialect === "v1"
-        ? evidence
-        : join(evidence, "opencode-v2");
+  const piStream = mode === "pi-stream";
+  const dialects = piStream ? [mode] : extended ? ["clients", "agy-gemini"] : ["v1", "v2"];
+  for (const dialect of dialects) {
+    const dir = dialect === "v1" ? evidence : join(evidence, dialect === "v2" ? "opencode-v2" : dialect);
     const observed = { plan: 0, build: 0, toolCall: 0, toolResult: 0 };
-    const server = fixtureServer(observed);
+    const server = fixtureServer(observed, { delayChatEnd: piStream });
     await new Promise((ok, fail) => server.once("error", fail).listen(0, "127.0.0.1", ok));
-    console.log(extended ? "本机客户端" : "OpenCode", dialect);
+    console.log(extended || piStream ? "本机客户端" : "OpenCode", dialect);
     try {
       await cargo(["native_client_matrix", "--", "--ignored", "--nocapture"], {
         E: dir,
@@ -62,7 +60,9 @@ if (mode === "native-matrix" || mode === "local-agents") {
     );
     if (
       !extended &&
-      (!observed.plan || !observed.build || observed.toolCall !== 1 || observed.toolResult !== 1)
+      ((!piStream && (!observed.plan || !observed.build)) ||
+        observed.toolCall !== 1 ||
+        observed.toolResult !== 1)
     ) {
       console.error("未验证角色或工具回合", observed);
       process.exitCode = 1;
@@ -95,9 +95,10 @@ if (mode === "native-matrix" || mode === "local-agents") {
   const extended = ["clients", "agy-gemini"].includes(suite);
   const pi = extended ? null : Object.keys((await read(".pi/agent/models.json")).providers)[0];
   const native = process.env.TURBO_QA_DIALECT === "v2";
-  const op = extended
-    ? []
-    : Object.keys((await read(".config/opencode/opencode.json"))[native ? "providers" : "provider"]);
+  const op =
+    extended || suite === "pi-stream"
+      ? []
+      : Object.keys((await read(".config/opencode/opencode.json"))[native ? "providers" : "provider"]);
   const profile =
     '(version 1) (allow default) (deny network-outbound) (allow network-outbound (remote ip "localhost:*")) (deny file-read* file-write* (subpath "' +
     process.env.HOME +
@@ -152,7 +153,7 @@ if (mode === "native-matrix" || mode === "local-agents") {
     OPENCODE_DISABLE_DEFAULT_PLUGINS: "1",
   };
   // Gemini reads the home .env only in a trusted workspace. This is an empty test-only directory.
-  if (!extended)
+  if (!extended && suite !== "pi-stream")
     await writeFile(join(home, ".gemini/trustedFolders.json"), JSON.stringify({ [work]: "TRUST_FOLDER" }));
   const prompt = "Reply with a single short greeting. Do not call tools.";
   const opBin = join(
@@ -264,6 +265,7 @@ if (mode === "native-matrix" || mode === "local-agents") {
   }
   const results = [];
   for (const [name, bin, args] of cases) {
+    if (suite === "pi-stream" && !name.startsWith("pi-")) continue;
     const binary = name === "gemini" ? gemini : bin;
     if (!existsSync(binary)) {
       results.push({ name, verified: false, reason: "missing" });
@@ -312,4 +314,4 @@ if (mode === "native-matrix" || mode === "local-agents") {
   await mkdir(join(evidence, "22-native"), { recursive: true });
   await writeFile(join(evidence, "22-native/matrix.json"), JSON.stringify(results, null, 2) + "\n");
   if (!results.every((row) => row.verified)) process.exitCode = 1;
-} else throw Error("Expected native-matrix, local-agents or isolation-faults");
+} else throw Error("Expected native-matrix, local-agents, pi-stream or isolation-faults");

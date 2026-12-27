@@ -23,7 +23,8 @@ pub(crate) struct Binding {
     pub websockets: bool,
     pub native: bool,
     pub passthrough: bool,
-    pub models: BTreeMap<String, ApiFormat>,
+    // The models endpoint must return the same order as the applied selection.
+    pub models: Vec<(String, ApiFormat)>,
     pub genai_models: Vec<serde_json::Value>,
     vault: Arc<Vault>,
     credential_digest: String,
@@ -109,7 +110,9 @@ impl Binding {
             && (if self.native {
                 api.native_value(self.agent).is_some() && api.accepts_model(model)
             } else {
-                self.models.get(model) == Some(&api)
+                self.models
+                    .iter()
+                    .any(|(id, format)| id == model && *format == api)
             })
     }
     // A new binding starts with an empty continuation history. Keep only identifiers

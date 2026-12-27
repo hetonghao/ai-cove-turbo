@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase")]
 pub(crate) enum FailureStage {
     LocalRequestBody,
+    ClientClosed,
     Dns,
     Tls,
     Connect,
@@ -47,6 +48,7 @@ pub(crate) fn classify_stream_error(error: &reqwest::Error) -> FailureStage {
 pub(crate) const fn failure_reason(stage: FailureStage) -> &'static str {
     match stage {
         FailureStage::LocalRequestBody => "本地请求读取失败",
+        FailureStage::ClientClosed => "request cancelled by client",
         FailureStage::Dns => "upstream request failed (stage=dns)",
         FailureStage::Tls => "upstream request failed (stage=tls)",
         FailureStage::Connect => "upstream request failed (stage=connect)",
@@ -61,6 +63,9 @@ pub(crate) const fn failure_reason(stage: FailureStage) -> &'static str {
 
 pub(crate) fn failure_stage_from_reason(reason: Option<&str>) -> Option<FailureStage> {
     let reason = reason?;
+    if reason == failure_reason(FailureStage::ClientClosed) {
+        return Some(FailureStage::ClientClosed);
+    }
     let stage = reason
         .strip_prefix("upstream request failed (stage=")
         .and_then(|value| value.strip_suffix(')'))

@@ -259,7 +259,8 @@ impl HttpTiming {
                 }
                 ApiFormat::OpenAiChat => value
                     .pointer("/choices/0/finish_reason")
-                    .is_some_and(serde_json::Value::is_string),
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty() && s != "null"),
                 ApiFormat::Anthropic => {
                     kind == "message_stop"
                         || (self.json_response
@@ -350,17 +351,8 @@ impl HttpTiming {
                 self.observe_line(&last);
                 self.observe_event();
             }
-            if self.managed_failed || !self.terminal_seen {
-                self.finish_with(502, Some("No successful terminal event"));
-                return;
-            }
-            if let (Some(binding), Some(id), Some(model)) = (
-                &self.binding,
-                self.response_id.as_deref(),
-                self.metadata.as_ref().and_then(|m| m.model.as_deref()),
-            ) {
-                binding.completed(model, id);
-            }
+            self.finish_managed_response();
+            return;
         }
         if self.input.control.is_some() {
             self.finish();
@@ -374,6 +366,21 @@ impl HttpTiming {
         } else {
             self.finish();
         }
+    }
+
+    fn finish_managed_response(&mut self) {
+        if self.managed_failed || !self.terminal_seen {
+            self.finish_with(502, Some("No successful terminal event"));
+            return;
+        }
+        if let (Some(binding), Some(id), Some(model)) = (
+            &self.binding,
+            self.response_id.as_deref(),
+            self.metadata.as_ref().and_then(|m| m.model.as_deref()),
+        ) {
+            binding.completed(model, id);
+        }
+        self.finish();
     }
 
     fn finish_with(&mut self, status: u16, failure_reason: Option<&str>) {
@@ -416,7 +423,17 @@ impl HttpTiming {
 
 impl Drop for HttpTiming {
     fn drop(&mut self) {
-        if self.managed() && self.input.control.is_none() && !self.recorded {
+        if self.recorded {
+            return;
+        }
+        if self.managed() && self.input.control.is_none() && (200..300).contains(&self.input.status)
+        {
+            // Pi stops reading at the protocol terminator, often before HTTP EOF.
+            // Only trust complete events already parsed, never a partial trailing frame.
+            if self.terminal_seen || self.managed_failed {
+                self.finish_managed_response();
+                return;
+            }
             self.finish_with(
                 REQUEST_CANCELLED_STATUS,
                 Some("request cancelled by client"),
@@ -522,6 +539,15 @@ mod tests {
             r#"{"choices":[{"finish_reason":"stop"}]}"#,
             false,
         )?;
+        for body in [
+            "data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\r\n\r\ndata: [DONE]\r\n\r\n",
+            "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}",
+            "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: {\"error\":\"private-error\"}\n\n",
+        ] {
+            observed(200, "text/event-stream", body, true)?;
+        }
+        observed(429, "application/json", "", true)?;
         let events = json!(metrics.traffic_snapshot().recent_requests);
         assert!(!events.to_string().contains("private-"));
         let codes: Vec<_> = events
@@ -530,8 +556,17 @@ mod tests {
             .iter()
             .map(|r| r["status"].as_u64().unwrap_or_default())
             .collect();
-        assert_eq!(codes, [502, 502, 499, 403, 200]);
-        assert_eq!(events[4]["result"], "success");
+        assert_eq!(codes, [502, 502, 499, 403, 200, 200, 200, 499, 502, 429]);
+        assert_eq!(
+            events.pointer("/2/failureStage"),
+            Some(&json!("clientClosed"))
+        );
+        for index in 4..=6 {
+            assert_eq!(
+                events.pointer(&format!("/{index}/result")),
+                Some(&json!("success"))
+            );
+        }
         Ok(())
     }
 }

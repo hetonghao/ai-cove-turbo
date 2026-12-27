@@ -32,6 +32,7 @@ pub(crate) struct Request {
     pub roles: BTreeMap<String, String>,
     pub overrides: BTreeMap<String, ApiFormat>,
     pub catalog_options: Option<Vec<CatalogOption>>,
+    pub keep_codex_models: bool,
     pub project: Option<PathBuf>,
     pub dialect: Dialect,
 }
@@ -47,6 +48,7 @@ impl Default for Request {
             roles: BTreeMap::new(),
             overrides: BTreeMap::new(),
             catalog_options: None,
+            keep_codex_models: false,
             project: None,
             dialect: Dialect::Auto,
         }
@@ -586,6 +588,7 @@ impl Manager {
         }
         let mut choice = Selection {
             native: false,
+            custom_order: false,
             catalog_options: vec![],
             agent: request.agent,
             websockets: request.agent == Agent::Codex
@@ -604,6 +607,8 @@ impl Manager {
             .filter(|r| !r.selection.native && r.selection.upstream_id == choice.upstream_id)
         {
             choice.models.clone_from(&previous.selection.models);
+            choice.custom_order =
+                previous.selection.custom_order && request.catalog_options.is_none();
             choice
                 .catalog_options
                 .clone_from(&previous.selection.catalog_options);
@@ -643,7 +648,17 @@ impl Manager {
                 .ok_or("无法覆盖未选择的模型")?;
             row.api_format = Some(*format);
         }
+        if !choice.custom_order {
+            catalog.sort_models(&mut choice.models);
+        }
         choice.update_catalog_options(request.catalog_options.as_deref())?;
+        if request.keep_codex_models {
+            self.keep_codex_models(&mut choice)?;
+            if !choice.custom_order {
+                catalog.sort_models(&mut choice.models);
+            }
+            choice.update_catalog_options(None)?;
+        }
         choice.validate()?;
         Ok(choice)
     }
@@ -819,6 +834,10 @@ impl Manager {
         for (index, row) in selection.models.iter().enumerate() {
             let options_unchanged = previous.and_then(|r| r.selection.catalog_options.get(index))
                 == selection.catalog_options.get(index);
+            if request.keep_codex_models && !request.model_ids.contains(&row.candidate_id) {
+                retained.push(&row.raw_model_id);
+                continue;
+            }
             match old.iter().find(|old| old.candidate_id == row.candidate_id) {
                 Some(original) if original == row && options_unchanged => {
                     retained.push(&row.raw_model_id);

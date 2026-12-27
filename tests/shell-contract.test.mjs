@@ -214,7 +214,7 @@ test("实时页把同类路径计数收进一行并仅在需要时显示侧栏�
   assert.match(metrics, />Hybrid <small>WS<\/small>/);
   assert.match(metrics, />首轮 <small>HTTP<\/small>/);
   assert.match(metrics, />回退 <small>HTTP<\/small>/);
-  assert.match(metrics, />压缩 <small>HTTP<\/small>/);
+  assert.match(metrics, />常规 <small>HTTP<\/small>/);
   assert.match(css, /\.c-route-metrics\s*{[\s\S]*?grid-template-columns:\s*repeat\(4,/);
   assert.match(css, /\.c-sidebar--live\s*{[\s\S]*?scrollbar-gutter:\s*auto;/);
   assert.match(css, /@media \(max-width: 520px\)\s*{[^}]*\.c-console--live > \.c-titlebar\s*{[^}]*padding-top:\s*calc\(var\(--turbo-connection-summary-height\) \+ 20px\)/s);

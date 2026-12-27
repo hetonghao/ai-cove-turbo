@@ -22,6 +22,7 @@ fn sample(agent: Agent) -> Result<Selection> {
     }
     Ok(Selection {
         native: false,
+        custom_order: false,
         catalog_options: vec![],
         websockets: false,
         agent,
@@ -33,6 +34,24 @@ fn sample(agent: Agent) -> Result<Selection> {
         dialect: Dialect::Auto,
     })
 }
+#[test]
+fn gemini_listing_keeps_order_except_when_the_gateway_uses_the_first_model() -> Result<()> {
+    let mut selection = sample(Agent::Pi)?;
+    for model in &mut selection.models {
+        model.api_format = Some(ApiFormat::GeminiNative);
+    }
+    selection.default_id = selection.models.last().map(|m| m.candidate_id.clone());
+    let first = |s: &Selection| {
+        s.genai_model_list()
+            .first()
+            .and_then(|row| row.get("name").cloned())
+    };
+    assert_eq!(first(&selection), Some(json!("models/writer")));
+    selection.agent = Agent::Agy;
+    assert_eq!(first(&selection), Some(json!("models/reviewer")));
+    Ok(())
+}
+
 #[test]
 fn pi_merges_models_without_changing_defaults() -> Result<()> {
     let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;

@@ -948,14 +948,14 @@ test("模型缺失传输能力信息时统一升格为 HTTP", async () => {
   assert.match(harness.list.innerHTML, /压缩 HTTP/);
   assert.doesNotMatch(harness.list.innerHTML, /能力未知/);
   assert.doesNotMatch(harness.list.innerHTML, /不可用/);
-  assert.match(harness.list.innerHTML, /能力尚未确认，暂用 HTTP；无需 WS 预热/);
+  assert.match(harness.list.innerHTML, /WebSocket 能力尚未确认，暂用 HTTP。Turbo 会尝试压缩/);
 });
 
 test("过期能力显示实际 HTTP 路由与待刷新状态", async () => {
   const harness = await catalogHarness({
     capabilityOverrides: { alpha: { allowed: true, transport: "http", reasonCode: "capability_expired" } },
   });
-  assert.match(harness.list.innerHTML, /能力已过期，暂用 HTTP；无需 WS 预热/);
+  assert.match(harness.list.innerHTML, /WebSocket 能力已过期，暂用 HTTP。Turbo 会尝试压缩/);
   assert.doesNotMatch(harness.list.innerHTML, /WS 可用/);
 });
 
@@ -2189,6 +2189,26 @@ test("认证失败列表只显示短标签，hover 保留上游原因且不归�
   assert.match(requestStream.innerHTML, /<dt>会话名称<\/dt><dd>代码审查<\/dd>/);
   assert.match(requestStream.innerHTML, /<dt>异常<\/dt><dd>上游返回状态码 401。<br>上游原因：token_invalidated: Your authentication token has been invalidated\. Please try signing in again\.<\/dd>/);
   assert.doesNotMatch(requestStream.innerHTML, /检查 API 密钥/);
+});
+
+test("已绑定请求区分旧版 499、客户端取消和上游响应，压缩以实际传输为准", async () => {
+  const base = { timestampMs: 1000, result: "error", path: "/v1/chat/completions", transport: "HTTP",
+    route: "directHttp", status: 499, origin: { agent: "pi" }, rawBytes: 12000, bodyBytes: 9000, sentBytes: 1500 };
+  const { requestStream } = await liveTailHarness({ recentRequests: [
+    { ...base, id: 1, failureReason: "上游请求失败（499）" },
+    { ...base, id: 2, compressed: true, failureStage: "clientClosed" },
+    { ...base, id: 3, compressed: false, failureStage: "upstreamHttp" },
+    { ...base, id: 4, status: 200, result: "success", sentBytes: 9000, imageCompression: { count: 1 } },
+    { ...base, id: 5, status: 200, result: "success", route: "hybridCapabilityHttp", compressed: false },
+  ] });
+  const rows = requestStream.innerHTML.split('<tr class="c-request-row').slice(1);
+  assert.equal(rows.length, 5);
+  assert.match(rows[0], /压缩 HTTP · 结果未确认.*旧版 Turbo/);
+  assert.doesNotMatch(rows[0], /请求已取消|上游返回状态码/);
+  assert.match(rows[1], /压缩 HTTP · 请求已取消.*客户端在响应完成前/);
+  assert.match(rows[2], />HTTP · 请求已取消.*上游返回状态码 499/);
+  assert.match(rows[3], />HTTP<\/span>/);
+  assert.match(rows[4], /自动 → HTTP/);
 });
 
 test("本机接收中断、读取失败及旧版误报的 413 都与上游 413 分开显示", async () => {

@@ -51,6 +51,8 @@ pub(crate) struct Selection {
     #[serde(default)]
     pub native: bool,
     #[serde(default)]
+    pub custom_order: bool,
+    #[serde(default)]
     pub catalog_options: Vec<CatalogOption>,
     pub agent: Agent,
     #[serde(default)]
@@ -180,6 +182,11 @@ impl Selection {
                     return Err("请核对 Codex 窗口和排序".into());
                 }
             }
+            self.custom_order = self
+                .models
+                .iter()
+                .map(|m| &m.candidate_id)
+                .ne(updates.iter().map(|o| &o.id));
             self.models.sort_by_key(|m| order.get(&m.candidate_id));
             self.catalog_options = updates.to_vec();
         } else {

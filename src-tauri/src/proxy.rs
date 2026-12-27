@@ -1365,8 +1365,8 @@ async fn proxy_request(
     {
         let models = binding
             .models
-            .keys()
-            .map(|id| serde_json::json!({"id":id,"object":"model","owned_by":"turbo"}))
+            .iter()
+            .map(|(id, _)| serde_json::json!({"id":id,"object":"model","owned_by":"turbo"}))
             .collect::<Vec<_>>();
         return axum::Json(serde_json::json!({"object":"list","data":models})).into_response();
     }
@@ -1451,6 +1451,11 @@ async fn proxy_http_with_control(
     let raw_body = match request_body::read(body).await {
         Ok(body) => body,
         Err(error) => {
+            let mut metadata = traffic::request_metadata(&parts.headers, &[]);
+            if let Some(binding) = &state.binding {
+                metadata.assign(binding, &path);
+            }
+            metadata.failure_stage = Some(network_diagnostics::FailureStage::LocalRequestBody);
             record_http_without_stream(
                 &state.metrics,
                 started_at,
@@ -1464,10 +1469,7 @@ async fn proxy_http_with_control(
                     route: traffic.route,
                     failure_reason: Some(error.message),
                 },
-                Some(traffic::RequestMetadata {
-                    failure_stage: Some(network_diagnostics::FailureStage::LocalRequestBody),
-                    ..traffic::request_metadata(&parts.headers, &[])
-                }),
+                Some(metadata),
             );
             let body = axum::Json(serde_json::json!({"error": {
                 "code": error.code, "message": error.message, "received_bytes": error.received,
@@ -1484,7 +1486,7 @@ async fn proxy_http_with_control(
         return json_error(status, message);
     }
     if let Some(binding) = &state.binding {
-        metadata.assign(binding);
+        metadata.assign(binding, &path);
     } else {
         state.metrics.observe_session_name_hint(&metadata);
     }
@@ -1564,6 +1566,7 @@ async fn proxy_http_with_control(
     } else {
         (raw_body, false)
     };
+    metadata.compressed = Some(compressed);
     let target = resolve_target(&state.upstream, &parts.uri);
     let mut upstream_request = state.client.request(parts.method.clone(), target.clone());
     if let Some(marker) = marker {

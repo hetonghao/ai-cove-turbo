@@ -46,6 +46,8 @@
   --turbo-tab-height: 32px;
   --turbo-tab-inline-padding: 15px;
   --turbo-icon-shell-size: 30px;
+  --turbo-request-agent-size: 16px;
+  --turbo-request-agent-gap: 8px;
   --turbo-radius-sm: 7px;
   --turbo-radius-md: 9px;
   --turbo-radius-lg: 10px;
@@ -3589,6 +3591,32 @@ body[data-active-tab="statistics"] {
 .c-terminal-table td:nth-child(4) strong {
   color: var(--c-ink);
   font-weight: 550;
+}
+
+.c-request-agent {
+  display: inline-grid;
+  place-items: center;
+  width: var(--turbo-request-agent-size);
+  height: var(--turbo-request-agent-size);
+  margin-inline-end: var(--turbo-request-agent-gap);
+  vertical-align: middle;
+}
+
+.c-request-agent :is(img.rt-agent-icon, svg) {
+  width: 100%;
+  height: 100%;
+}
+
+.c-request-agent [data-brand="pi"] {
+  /* The Pi artwork has a larger inset than the other app icons. */
+  transform: scale(1.35);
+}
+
+.c-request-agent svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
 }
 
 .c-request-model {

@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 
 const text = "LOCAL_TURBO_OK";
 const usage = { input_tokens: 1, output_tokens: 1, total_tokens: 2 };
-export function fixtureServer(observed) {
+export function fixtureServer(observed, { delayChatEnd = false } = {}) {
   return createServer(async (req, res) => {
     const nativeAuth =
       process.env.TURBO_QA_UPGRADE === "1" &&
@@ -34,6 +34,12 @@ export function fixtureServer(observed) {
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
     const event = (value, type = "") =>
       res.write((type ? "event: " + type + "\n" : "") + "data: " + JSON.stringify(value) + "\n\n");
+    const finishChat = () => {
+      res.write("data: [DONE]\n\n");
+      // A client may stop reading here, before the transport reaches EOF.
+      if (delayChatEnd) setTimeout(() => res.end(), 500);
+      else res.end();
+    };
     const model = input.model;
     if (
       (raw.includes("LOCAL_AGENT_PLAN") && model !== "writer") ||
@@ -122,8 +128,7 @@ export function fixtureServer(observed) {
           ],
         });
         event({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] });
-        res.end("data: [DONE]\n\n");
-        return;
+        return finishChat();
       }
       if (!input.stream)
         return json({
@@ -138,7 +143,7 @@ export function fixtureServer(observed) {
         choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
         usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
       });
-      res.write("data: [DONE]\n\n");
+      return finishChat();
     } else if (path === "/v1/messages/count_tokens") return json({ input_tokens: 1 });
     else if (path === "/v1/messages") {
       const message = {

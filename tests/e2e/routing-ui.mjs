@@ -93,7 +93,7 @@ export function install(mode) {
       route,
     });
     if (app.id === "agy") app.native = { officialLogin: true, providers: [] };
-    if (!["shell", "modes", "states"].includes(mode)) continue;
+    if (!["shell", "modes", "states", "traffic"].includes(mode)) continue;
     if (app.id === "codex")
       app.native = {
         defaultModel: "gpt-6.3-astra",
@@ -165,6 +165,72 @@ export function install(mode) {
   const tickets = new Map();
   const calls = [];
   window.agentTest = { calls, routing };
+  const status = {};
+  let inventory;
+  if (mode === "traffic") {
+    // Hold the inventory until after the first traffic snapshot.
+    inventory = new Promise((resolve) => {
+      window.agentTest.showAgents = resolve;
+    });
+    const codex = ["gpt-6-luna", "gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.1-terra"];
+    catalog.models = [
+      row(codex[0], "openai_responses"),
+      row("deepseek-v4.1-flash", "openai_chat"),
+      row("claude-sonnet-4-5", "anthropic"),
+      row("gemini-2.5-flash", "gemini_native"),
+      row("gpt-6.2-astra", "openai_responses"),
+      row(codex[1], "openai_responses"),
+      row("gpt-6.1-sol", "openai_responses"),
+      row(codex[2], "openai_responses"),
+      row(codex[3], "openai_responses"),
+      row("gpt-6-sol", "openai_responses"),
+      row("no-endpoint", null),
+      row("blocked", "openai_responses"),
+    ];
+    const pi = { agent: "pi", apiFormat: "openai_chat", upstreamId: "ai-cove" };
+    const common = {
+      status: 200,
+      path: "/v1/chat/completions",
+      transport: "HTTP",
+      route: "directHttp",
+      result: "success",
+      model: "deepseek-v4.1-flash",
+      rawBytes: 2210000,
+      sentBytes: 520000,
+      reasoningEffort: "max",
+      firstFrameMs: 430,
+      durationMs: 2750,
+    };
+    Object.assign(status, {
+      configState: "managed",
+      codexState: "active",
+      compressionEnabled: true,
+      compressionVerified: true,
+      provider: "ai-cove",
+      directHttp: 5,
+      hybridCapabilityHttp: 1,
+      transportCapabilities: {
+        "gpt-6.3-astra": { allowed: true, transport: "websocket", reasonCode: "ok" },
+        "deepseek-v4.1-flash": { allowed: true, transport: "websocket", reasonCode: "ok" },
+        blocked: { allowed: false, reasonCode: "model_not_allowed" },
+      },
+      recentRequests: [
+        { origin: pi, compressed: true },
+        {
+          agent: "codex",
+          path: "/v1/responses",
+          model: "gpt-6.3-astra",
+          compressed: true,
+          route: "hybridCapabilityHttp",
+        },
+        { origin: pi, bodyBytes: 2210000 },
+        { origin: { ...pi, agent: "dsh" }, compressed: false, rawBytes: 420, sentBytes: 420 },
+        { origin: pi, status: 499, result: "error", compressed: true, failureStage: "clientClosed" },
+        { model: "gpt-6.3-astra", compressed: false, rawBytes: 480, sentBytes: 480 },
+      ].map((entry, i) => ({ ...common, ...entry, id: i + 1, timestampMs: Date.now() - 8000 * (6 - i) })),
+    });
+    window.agentTest.status = status;
+  }
   window.__TAURI__ = {
     core: {
       async invoke(command, args) {
@@ -177,9 +243,13 @@ export function install(mode) {
             configMessage: "未检测到 Codex",
             endpoint: routing.endpoint + "/v1",
             upstream: "https://api.ai-cove.com/v1",
+            ...structuredClone(status),
           };
         if (command === "get_skills") return { skills: [] };
-        if (command === "get_routing_state") return structuredClone(routing);
+        if (command === "get_routing_state") {
+          if (inventory) await inventory;
+          return structuredClone(routing);
+        }
         if (command === "set_agent_mode") {
           const client = agents.find((a) => a.id === args.agent);
           if (args.managed && client.modeProblem) throw Error(client.modeProblem);
@@ -296,6 +366,104 @@ export async function exercise(page, mode, snap) {
     );
     assert.deepEqual(overflow, []);
   };
+  if (mode === "traffic") {
+    const requests = page.locator("[data-request-stream] tr");
+    const filter = page.locator("[data-live-agent]");
+    await requests.nth(5).waitFor();
+    await page.evaluate(() => window.agentTest.showAgents());
+    await requests.first().locator('img[data-brand="pi"]').waitFor();
+    assert.equal(await requests.nth(1).locator("img").getAttribute("alt"), "Codex");
+    assert.equal(await requests.nth(5).locator("svg[aria-label=来源未识别]").count(), 1);
+    assert.equal(await requests.first().locator("td").nth(2).innerText(), "deepseek-v4.1-flash · max");
+    assert.deepEqual(await requests.locator(".c-transport > .c-transport__detail").allInnerTexts(), [
+      "压缩 HTTP",
+      "压缩 HTTP",
+      "压缩 HTTP",
+      "HTTP",
+      "压缩 HTTP · 请求已取消",
+      "HTTP",
+    ]);
+    await noOverflow();
+    await snap("live");
+    for (const [agent, count] of [
+      ["codex", 1],
+      ["pi", 3],
+      ["manual", 1],
+      ["all", 6],
+    ]) {
+      await filter.selectOption(agent);
+      assert.equal(await requests.count(), count);
+    }
+    await requests.first().locator(".c-request-model").focus();
+    await page.locator("#request-detail-1").getByText("Pi", { exact: true }).waitFor();
+    await page.keyboard.press("Escape");
+    await page.locator('[data-tab="config"]').click();
+    await page.locator('[data-config-view="catalog"][role=tab]').click();
+    const badges = page.locator("[data-candidate] .b-model-capability");
+    const labels = () => badges.evaluateAll((items) => items.map((el) => el.firstChild.textContent));
+    await badges.first().waitFor();
+    const expected = [...Array(10).fill("压缩 HTTP"), "待设置", "不可用"];
+    expected[7] = "WS 可用";
+    assert.deepEqual(await labels(), expected);
+    await snap("catalog");
+    await page.evaluate(() => {
+      window.agentTest.status.compressionEnabled = false;
+    });
+    await page.waitForFunction(
+      () => document.querySelector("[data-candidate] .b-model-capability").firstChild.textContent === "HTTP",
+    );
+    assert.deepEqual(
+      await labels(),
+      expected.map((s) => (s === "压缩 HTTP" ? "HTTP" : s)),
+    );
+    await page.locator('[data-config-view="agents"][role=tab]').click();
+    await manage("codex");
+    const rows = (selector) => dialog.locator(selector + " code").allTextContents();
+    const configured = await rows(".rt-configured");
+    assert.deepEqual(configured, ["gpt-6-luna", "gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.1-terra"]);
+    await snap("codex");
+    await dialog.locator("#rt-available-tab").click();
+    const tabTop = async () => Math.round((await dialog.locator("#rt-available-tab").boundingBox()).y);
+    const initialTop = await tabTop();
+    const start = await rows("#rt-available");
+    assert.equal(start.length, 8);
+    assert.ok(start.every((id) => !configured.includes(id)));
+    for (const id of ["gpt-6-sol", "gpt-6.2-astra"]) {
+      await dialog.locator(`#rt-available input[value="${id}"]`).check();
+    }
+    assert.deepEqual(
+      await rows("#rt-available"),
+      start.filter((id) => !["gpt-6-sol", "gpt-6.2-astra"].includes(id)),
+    );
+    assert.equal(await dialog.locator("#rt-available-tab span").innerText(), "6");
+    assert.equal(await tabTop(), initialTop);
+    await noOverflow();
+    await snap("available");
+    await dialog.locator("#rt-available-tab").press("End");
+    assert.deepEqual(await rows("#rt-chosen"), ["gpt-6.2-astra", "gpt-6-sol"]);
+    await noOverflow();
+    await snap("chosen");
+    await dialog.locator("#rt-chosen input").first().uncheck();
+    assert.deepEqual(
+      await rows("#rt-available"),
+      start.filter((id) => id !== "gpt-6-sol"),
+    );
+    await dialog.locator("#rt-chosen input").uncheck();
+    assert.deepEqual(await rows("#rt-available"), start);
+    assert.ok(await dialog.locator("#rt-chosen-tab").isHidden());
+    assert.ok(await button("下一步").isDisabled());
+    for (const id of ["gpt-6-sol", "gpt-6.2-astra"]) {
+      await dialog.locator(`#rt-available input[value="${id}"]`).check();
+    }
+    await dialog.locator("[type=submit]").click();
+    await dialog.getByText(/保留 Codex 已配置的模型/).waitFor();
+    await button("预览变更").click();
+    await button("确认应用").waitFor();
+    const request = await page.evaluate(() => window.agentTest.codex);
+    assert.equal(request.keepCodexModels, true);
+    assert.deepEqual(request.modelIds, ["gpt-6.2-astra", "gpt-6-sol"]);
+    return;
+  }
   if (mode === "states") {
     const tab = (name) => page.locator(`[data-config-view="${name}"][role=tab]`).click();
     await button("编辑 writer").click();
@@ -323,7 +491,7 @@ export async function exercise(page, mode, snap) {
     await noOverflow();
     await snap("minimax-14");
     await rows.last().locator("button").click();
-    assert.match(await rows.last().innerText(), /已在候选/);
+    assert.match(await rows.first().innerText(), /long-.*已在候选/s);
     await noOverflow();
     await dialog.getByText("配置来源与位置").click();
     await dialog.locator(".rt-provider").last().scrollIntoViewIfNeeded();
@@ -611,7 +779,8 @@ export async function exercise(page, mode, snap) {
     await manage("pi");
     const configured = dialog.locator("[data-configured-model]");
     assert.equal(await configured.count(), 7);
-    assert.match(await configured.first().innerText(), /gpt-6.2-sol\s*默认/);
+    assert.match(await configured.first().innerText(), /writer/);
+    assert.match(await configured.nth(1).innerText(), /gpt-6.2-sol\s*默认/);
     assert.equal(await dialog.locator("#rt-configured input[type=checkbox]").count(), 0);
     await dialog.locator("#rt-available").waitFor({ state: "hidden" });
     assert.equal(await dialog.locator("#rt-available").getAttribute("inert"), "");
@@ -621,7 +790,7 @@ export async function exercise(page, mode, snap) {
       Math.round((await dialog.locator("[data-model-pane=configured]").boundingBox()).y);
     const beforeSwitch = await tabY();
     await button("将 gpt-6.2-sol 加入候选").click();
-    assert.match(await configured.first().innerText(), /已在候选/);
+    assert.match(await configured.nth(1).innerText(), /已在候选/);
     assert.equal(
       await page.evaluate(
         () => window.agentTest.routing.catalog.models.filter((m) => m.rawModelId === "gpt-6.2-sol").length,
@@ -636,6 +805,14 @@ export async function exercise(page, mode, snap) {
     assert.equal(await dialog.locator("[name=chosen]").count(), 1);
     assert.equal(await dialog.locator("[name=chosen]").getAttribute("value"), "reviewer");
     await dialog.locator("[name=chosen]").check();
+    assert.equal(await dialog.locator("#rt-available input").count(), 0);
+    assert.equal(await dialog.locator("#rt-chosen input:checked").count(), 1);
+    assert.equal(await dialog.locator("#rt-chosen-tab").getAttribute("aria-selected"), "true");
+    assert.equal(await dialog.locator("#rt-available-tab span").innerText(), "0");
+    await dialog.locator("#rt-chosen input").uncheck();
+    assert.equal(await dialog.locator("#rt-available input").count(), 1);
+    assert.equal(await dialog.locator("#rt-chosen-tab").isVisible(), false);
+    await dialog.locator("#rt-available input").check();
     await noOverflow();
     await snap("pi-available");
     await dialog.locator("[type=submit]").click();

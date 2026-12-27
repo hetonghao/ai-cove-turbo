@@ -21,7 +21,7 @@ fn credentials(headers: &HeaderMap) -> impl Iterator<Item = &str> {
         .map(|v| v.strip_prefix("Bearer ").unwrap_or(v))
 }
 
-fn path_format(path: &str) -> Option<(ApiFormat, Option<&str>)> {
+pub(super) fn path_format(path: &str) -> Option<(ApiFormat, Option<&str>)> {
     match path {
         p if is_responses_path(p) || p == "/v1/responses/compact" => {
             Some((ApiFormat::OpenAiResponses, None))
@@ -75,8 +75,8 @@ pub(super) fn resolve(state: &mut ProxyState, request: &mut AxumRequest) -> Resu
             || !binding.native
                 && !binding
                     .models
-                    .values()
-                    .any(|f| *f == ApiFormat::OpenAiResponses)
+                    .iter()
+                    .any(|(_, f)| *f == ApiFormat::OpenAiResponses)
         {
             return Err(WRONG_ENDPOINT);
         }

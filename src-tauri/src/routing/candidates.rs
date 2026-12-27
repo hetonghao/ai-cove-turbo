@@ -115,6 +115,22 @@ pub(crate) struct Catalog {
     extra: BTreeMap<String, Value>,
 }
 impl Catalog {
+    pub(super) fn sort_models(&self, models: &mut [Candidate]) {
+        let positions = self
+            .models
+            .iter()
+            .enumerate()
+            .map(|(position, row)| (row.candidate_id.as_str(), position))
+            .collect::<BTreeMap<_, _>>();
+        // A removed candidate keeps its applied settings and relative position at the end.
+        models.sort_by_key(|m| {
+            positions
+                .get(m.candidate_id.as_str())
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+    }
+
     pub(super) const fn empty() -> Self {
         Self {
             schema_version: 1,

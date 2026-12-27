@@ -7,7 +7,9 @@ import { chromium } from "playwright";
 import { install, exercise } from "../tests/e2e/routing-ui.mjs";
 
 const mode = process.argv[2] ?? "assignment";
-assert.ok(["shell", "shell-conflict", "assignment", "conflict", "setup", "modes", "states"].includes(mode));
+assert.ok(
+  ["shell", "shell-conflict", "assignment", "conflict", "setup", "modes", "states", "traffic"].includes(mode),
+);
 const root = await realpath(fileURLToPath(new URL("../src/", import.meta.url)));
 const evidence = path.resolve(process.env.E || ".omo/evidence/agent-routing", mode);
 await mkdir(evidence, { recursive: true });
@@ -51,10 +53,15 @@ try {
       await readFile(path.join(root, "index.html")),
     );
     browser = await chromium.launch({ headless: true });
-    const widths = mode === "states" ? [1180, 360] : [1440, 390, 375, 768, 1280];
+    const widths =
+      mode === "states"
+        ? [1180, 360]
+        : mode === "traffic"
+          ? [1180, 360, 768, 1280]
+          : [1440, 390, 375, 768, 1280];
     for (const width of widths) {
       const context = await browser.newContext({
-        viewport: { width, height: mode === "states" ? 800 : width <= 390 ? 844 : 940 },
+        viewport: { width, height: ["states", "traffic"].includes(mode) ? 800 : width <= 390 ? 844 : 940 },
         colorScheme: width <= 390 ? "light" : "dark",
         reducedMotion: width <= 390 ? "reduce" : "no-preference",
       });
@@ -80,7 +87,7 @@ try {
         await page.screenshot({ path: path.join(evidence, `${width}-${name}.png`), animations: "disabled" });
       };
       try {
-        await page.goto(origin + "/?tab=config&view=catalog");
+        await page.goto(origin + (mode === "traffic" ? "/?tab=live" : "/?tab=config&view=catalog"));
         await exercise(page, mode, snap);
         assert.deepEqual(errors, []);
         console.log(mode, width, "通过");

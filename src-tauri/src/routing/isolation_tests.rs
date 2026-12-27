@@ -231,6 +231,102 @@ async fn wire_matrix_rejects_cross_protocol_and_replay() -> TestResult {
 }
 
 #[tokio::test]
+async fn native_pi_uses_the_actual_endpoint_and_records_http_compression() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let router = Router::new().fallback(move |uri: Uri, headers: HeaderMap, body: Bytes| {
+        let _ = tx.send((headers.get("content-encoding").cloned(), body));
+        async move {
+            axum::Json(match uri.path() {
+                "/v1/responses" => json!({"id":"resp_ok", "status":"completed"}),
+                "/v1/chat/completions" => json!({"choices":[{"finish_reason":"stop"}]}),
+                "/v1/messages" => json!({"type":"message", "stop_reason":"end_turn"}),
+                _ => json!({"candidates":[{"finishReason":"STOP"}]}),
+            })
+        }
+    });
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let mut manager = prepared(temp.path())?;
+    manager.point_to_fixture(addr, true)?;
+    let metrics = Arc::new(Metrics::default());
+    let enabled = Arc::new(AtomicBool::new(true));
+    let proxy = proxy::start_proxy_with_routes(
+        ProxyOptions {
+            upstream: format!("http://{addr}/v1").parse()?,
+            compression_enabled: enabled.clone(),
+            websocket_enabled: Arc::new(AtomicBool::new(false)),
+            ai_cove_private_websocket_zstd: false,
+            metrics: metrics.clone(),
+            listen_port: 0,
+        },
+        ModelPolicyStore::automatic(temp.path().join("policy")),
+        None,
+        manager.registry.clone(),
+    )
+    .await?;
+    manager.listen(proxy.endpoint());
+    let path = temp.path().join(".pi/agent/models.json");
+    let config = json!({"providers":{"mine":{"api":"openai-completions", "baseUrl":"https://api.ai-cove.com/v1", "apiKey":"sk-pi-fixture", "models":[{"id":"same"}]}}});
+    crate::routing::save_json(&path, &config)?;
+    manager.auto_connect(false, false);
+    let client = reqwest::Client::new();
+    let base = proxy.endpoint().trim_end_matches("/v1");
+    for (endpoint, api, model, len, compress) in [
+        ("/v1/chat/completions", "openai_chat", "same", 4096, true),
+        ("/v1/responses", "openai_responses", "same", 4096, true),
+        ("/v1/messages", "anthropic", "dynamic", 4096, true),
+        (
+            "/v1beta/models/dynamic:generateContent",
+            "gemini_native",
+            "dynamic",
+            4096,
+            true,
+        ),
+        ("/v1/chat/completions", "openai_chat", "same", 12, false),
+        ("/v1/responses", "openai_responses", "same", 4096, false),
+    ] {
+        enabled.store(compress || len < 1024, Ordering::Relaxed);
+        let input = json!({"model":model, "input":"x".repeat(len)}).to_string();
+        let response = client
+            .post(format!("{base}/t/pi-native{endpoint}"))
+            .header("content-type", "application/json; charset=utf-8")
+            .header("user-agent", "codex_cli_rs/1.0")
+            .bearer_auth("sk-pi-fixture")
+            .body(input.clone())
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        response.bytes().await?;
+        let (encoding, bytes) = rx.recv().await.ok_or("missing upload")?;
+        if compress {
+            assert_eq!(
+                encoding.as_ref().and_then(|v| v.to_str().ok()),
+                Some("zstd")
+            );
+            assert_eq!(zstd::stream::decode_all(bytes.as_ref())?, input.as_bytes());
+        } else {
+            assert!(encoding.is_none());
+            assert_eq!(bytes, input);
+        }
+        let snapshot = metrics.traffic_snapshot();
+        let event = json!(snapshot.recent_requests.last().ok_or("no traffic event")?);
+        assert_eq!(event.pointer("/origin/agent"), Some(&json!("pi")));
+        assert_eq!(event.pointer("/origin/apiFormat"), Some(&json!(api)));
+        assert_eq!(event.get("compressed"), Some(&json!(compress)));
+        assert_eq!(event.get("result"), Some(&json!("success")));
+        assert!(event.get("agent").is_none());
+    }
+    manager.shutdown()?;
+    proxy.stop().await;
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn native_proxy_forwards_original_auth_then_uses_scoped_key_without_leaks() -> TestResult {
     let temp = tempfile::tempdir()?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

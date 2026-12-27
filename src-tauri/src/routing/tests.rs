@@ -314,6 +314,8 @@ async fn wire_matrix_reaches_each_native_endpoint() -> Result<()> {
     let listing: Value = serde_json::from_slice(&listed.bytes().await.map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     assert_eq!(listing["data"].as_array().map(Vec::len), Some(4));
+    assert_eq!(listing.pointer("/data/0/id"), Some(&json!("writer")));
+    assert_eq!(listing.pointer("/data/1/id"), Some(&json!("reviewer")));
     assert!(!listing.to_string().contains(token));
     let gemini = client
         .get(format!("{root}/v1beta/models"))
@@ -483,6 +485,62 @@ fn restart_refuses_legacy_upstream_and_keeps_the_cove_route() -> Result<()> {
     assert!(app.registry.find(&a).is_some());
     app.release(&a)?;
     Ok(())
+}
+
+#[test]
+fn agent_order_follows_candidates_on_apply_and_keeps_removed_models_last() -> Result<()> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let mut app = prepared(dir.path())?;
+    let mut first = choose(&app, Agent::Pi)?;
+    let writer = first.model_ids.remove(0);
+    first.default_id = first.model_ids.first().cloned();
+    let p = app.preview(&first)?;
+    app.apply(&p.ticket)?;
+    let path = dir.path().join(".pi/agent/models.json");
+    let read = || -> Result<Vec<String>> {
+        let doc = super::read_json::<Value>(&path)?.ok_or("missing config")?;
+        let models = doc
+            .get("providers")
+            .and_then(Value::as_object)
+            .and_then(|p| p.values().next())
+            .and_then(|p| p.get("models")?.as_array())
+            .ok_or("missing models")?;
+        Ok(models
+            .iter()
+            .filter_map(|m| m.get("id")?.as_str().map(str::to_owned))
+            .collect())
+    };
+    let mut addition = choose(&app, Agent::Pi)?;
+    addition.model_ids = vec![writer.clone()];
+    let p = app.preview(&addition)?;
+    assert_eq!(
+        json!(p).pointer("/selection/defaultId"),
+        Some(&json!(first.default_id))
+    );
+    assert_eq!(json!(p).pointer("/routes/0/model"), Some(&json!("writer")));
+    app.apply(&p.ticket)?;
+    assert_eq!(read()?, ["writer", "reviewer"]);
+
+    let mut catalog = app.state().catalog.models;
+    catalog.reverse();
+    app.save_candidates(1, catalog.clone())?;
+    assert_eq!(read()?, ["writer", "reviewer"]);
+    let mut reordered = choose(&app, Agent::Pi)?;
+    reordered.model_ids.reverse();
+    let p = app.preview(&reordered)?;
+    app.apply(&p.ticket)?;
+    assert_eq!(read()?, ["reviewer", "writer"]);
+
+    catalog.retain(|m| m.candidate_id == writer);
+    app.save_candidates(2, catalog)?;
+    let p = app.preview(&choose(&app, Agent::Pi)?)?;
+    assert_eq!(
+        json!(p).pointer("/selection/defaultId"),
+        Some(&json!(first.default_id))
+    );
+    app.apply(&p.ticket)?;
+    assert_eq!(read()?, ["writer", "reviewer"]);
+    app.shutdown()
 }
 
 #[test]
@@ -826,6 +884,10 @@ fn agent_preview_preserves_siblings_and_unselected_roles() -> Result<()> {
     let r:Request=serde_json::from_value(json!({"agent":"codex","upstreamId":PRESET,"revision":2,
         "catalogOptions":[{"id":models[1].candidate_id,"visible":true,"window":64000},{"id":models[0].candidate_id,"visible":false}]})).map_err(|e|e.to_string())?;
     let p = app.preview(&r)?;
+    assert_eq!(
+        json!(p).pointer("/selection/customOrder"),
+        Some(&json!(true))
+    );
     assert_eq!(
         json!(p)["selection"]["roles"]["review"],
         models[0].candidate_id

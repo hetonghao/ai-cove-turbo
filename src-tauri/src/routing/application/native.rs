@@ -1,8 +1,8 @@
 //! Upgrade existing AI Cove routes in place. A native receipt owns just the
 //! connection fields, never the user's providers, model lists or login accounts.
 use super::{
-    Agent, Binding, Candidate, Dialect, Manager, PRESET, Result, Selection, VisibleApps, json,
-    random_id, read_json, save_json,
+    Agent, ApiFormat, Binding, Candidate, CatalogOption, Dialect, Manager, PRESET, Result,
+    Selection, VisibleApps, json, random_id, read_json, save_json,
 };
 use crate::routing::{
     LOCAL_PREFIX,
@@ -15,6 +15,7 @@ impl Selection {
     fn native(agent: Agent) -> Self {
         Self {
             native: true,
+            custom_order: false,
             agent,
             upstream_id: PRESET.into(),
             models: vec![],
@@ -29,6 +30,51 @@ impl Selection {
 }
 
 impl Manager {
+    // Codex has one active catalog. Adding from the manager must carry the
+    // previously active models into the first explicit binding, even if the
+    // user removed one from the shared candidate list.
+    pub(super) fn keep_codex_models(&self, choice: &mut Selection) -> Result<()> {
+        if choice.agent != Agent::Codex
+            || choice.upstream_id != PRESET
+            || self
+                .targets
+                .get(&choice.id())
+                .is_some_and(|r| !r.selection.native)
+        {
+            return Err("Codex 的接入配置已变化，请重新检测后再添加模型".into());
+        }
+        let docs = Agent::Codex.native_documents(&self.home, false)?;
+        let local = self.endpoint.as_deref().ok_or("请先启动本机通道")?;
+        let info = Agent::Codex.inspect_documents(&docs, local, false);
+        let provider = info
+            .providers
+            .iter()
+            .find(|p| p.route.is_some())
+            .ok_or("Codex 的 AI Cove 地址已变化，请重新检测后再添加模型")?;
+        let catalog = docs
+            .iter()
+            .find_map(|doc| doc.value.get("models")?.as_array());
+        for name in &provider.models {
+            if choice.models.iter().any(|m| m.raw_model_id == *name) {
+                continue;
+            }
+            let mut model =
+                Candidate::from_entry(PRESET, name, &serde_json::Value::Null, "codex-existing");
+            model.api_format = Some(ApiFormat::OpenAiResponses);
+            if choice.default_id.is_none() && info.default_model.as_ref() == Some(name) {
+                choice.default_id = Some(model.candidate_id.clone());
+            }
+            let row = catalog.and_then(|rows| rows.iter().find(|row| row["slug"] == *name));
+            choice.catalog_options.push(CatalogOption {
+                id: model.candidate_id.clone(),
+                visible: row.is_none_or(|r| r["visibility"] != "hide"),
+                window: None,
+            });
+            choice.models.push(model);
+        }
+        Ok(())
+    }
+
     // The legacy integration only knows the root provider. A named profile or
     // an overridden config directory belongs to the native adapter instead.
     pub(crate) fn legacy_codex_allowed(&self, config: &std::path::Path) -> bool {
@@ -326,6 +372,9 @@ impl Manager {
                 model.api_format = Some(api);
                 selection.models.push(model);
             }
+        }
+        if let Ok(catalog) = self.catalog() {
+            catalog.sort_models(&mut selection.models);
         }
         selection.validate()?;
         self.export_selection(&selection)

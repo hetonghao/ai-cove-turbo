@@ -71,7 +71,7 @@ fn build_window(
                 series: totals
                     .into_iter()
                     .flat_map(|(group, classes)| {
-                        let identity = group.split_once('/');
+                        let (agent, upstream) = group.split_once('/').unwrap_or((group, ""));
                         classes
                             .into_iter()
                             .enumerate()
@@ -79,8 +79,9 @@ fn build_window(
                             .map(move |(index, value)| {
                                 let (transport, result) = class_values(index);
                                 TrafficSeries {
-                                    agent: identity.map(|(app, _)| app.to_owned()),
-                                    upstream_id: identity.map(|(_, id)| id.to_owned()),
+                                    agent: (!agent.is_empty()).then(|| agent.to_owned()),
+                                    upstream_id: (!upstream.is_empty())
+                                        .then(|| upstream.to_owned()),
                                     transport,
                                     result,
                                     requests: value.requests,

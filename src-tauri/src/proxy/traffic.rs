@@ -12,6 +12,7 @@ use tempfile::NamedTempFile;
 use tokio::sync::Notify;
 
 use super::network_diagnostics::FailureStage;
+use crate::routing::Agent;
 
 mod window;
 
@@ -104,6 +105,11 @@ pub(crate) struct RequestOrigin {
 pub(crate) struct RequestEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     origin: Option<RequestOrigin>,
+    // A client hint can label legacy requests, but cannot verify a binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent: Option<Agent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compressed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     image_compression: Option<crate::image_processing::Report>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -163,6 +169,8 @@ impl RequestEvent {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RequestMetadata {
     pub(crate) origin: Option<RequestOrigin>,
+    pub(super) agent: Option<Agent>,
+    pub(super) compressed: Option<bool>,
     pub(crate) failure_stage: Option<FailureStage>,
     pub(crate) body_bytes: Option<usize>,
     pub(crate) image_compression: Option<crate::image_processing::Report>,
@@ -176,21 +184,17 @@ pub(crate) struct RequestMetadata {
 }
 
 impl RequestMetadata {
-    pub(super) fn assign(&mut self, binding: &crate::routing::Binding) {
-        if let Some(api_format) = self
-            .model
-            .as_ref()
-            .and_then(|m| binding.models.get(m))
-            .copied()
-        {
-            self.origin = Some(RequestOrigin {
-                agent: binding.agent.id().into(),
-                target_id: binding.target_id.clone(),
-                upstream_id: binding.source.id.clone(),
-                version: binding.version.clone(),
-                api_format,
-            });
-        }
+    pub(super) fn assign(&mut self, binding: &crate::routing::Binding, path: &str) {
+        // Native clients can choose a model dynamically or use it on several endpoints.
+        // The resolved route identifies the client and the actual protocol used.
+        self.agent = Some(binding.agent);
+        self.origin = super::bindings::path_format(path).map(|(api_format, _)| RequestOrigin {
+            agent: binding.agent.id().into(),
+            target_id: binding.target_id.clone(),
+            upstream_id: binding.source.id.clone(),
+            version: binding.version.clone(),
+            api_format,
+        });
         self.temporary_name = None;
         self.thread_id = None;
         self.session_id = None;
@@ -201,6 +205,28 @@ impl RequestMetadata {
             )
         });
     }
+}
+
+fn codex_headers(headers: &axum::http::HeaderMap) -> bool {
+    headers.contains_key("x-codex-installation-id")
+        || headers.contains_key("x-codex-window-id")
+        || ["originator", "user-agent"].into_iter().any(|name| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(['/', ' ']).next())
+                .is_some_and(|id| {
+                    matches!(
+                        id,
+                        "codex_cli_rs"
+                            | "codex_desktop"
+                            | "codex_exec"
+                            | "codex_app_server"
+                            | "Codex"
+                            | "codex"
+                    )
+                })
+        })
 }
 
 pub(crate) fn request_metadata(headers: &axum::http::HeaderMap, payload: &[u8]) -> RequestMetadata {
@@ -220,6 +246,11 @@ pub(crate) fn request_metadata(headers: &axum::http::HeaderMap, payload: &[u8]) 
     let header_session_id = header_string(headers, "session-id");
 
     RequestMetadata {
+        agent: (turn_metadata
+            .as_ref()
+            .is_some_and(serde_json::Value::is_object)
+            || codex_headers(headers))
+        .then_some(Agent::Codex),
         reasoning_effort: value
             .as_ref()
             .and_then(|body| {
@@ -547,11 +578,18 @@ impl TrafficStore {
         }
         let origin = metadata.as_ref().and_then(|m| m.origin.clone());
         let managed = origin.is_some();
+        let agent = metadata.as_ref().filter(|_| !managed).and_then(|m| m.agent);
         let group = origin
             .as_ref()
-            .map(|o| format!("{}/{}", o.agent, o.upstream_id));
+            .map(|o| format!("{}/{}", o.agent, o.upstream_id))
+            .or_else(|| agent.map(|client| client.id().to_owned()));
+        let failure_stage = metadata.as_ref().and_then(|m| m.failure_stage).or_else(|| {
+            super::network_diagnostics::failure_stage_from_reason(record.failure_reason)
+        });
         let event = RequestEvent {
             origin,
+            agent,
+            compressed: metadata.as_ref().and_then(|m| m.compressed),
             image_compression: metadata.as_ref().and_then(|m| m.image_compression.clone()),
             platform_request_id: if managed {
                 None
@@ -572,15 +610,18 @@ impl TrafficStore {
             route: record.route,
             failure_phase: record.failure_phase,
             failure_reason: record.failure_reason.map(|reason| {
-                if managed {
+                if managed
+                    && !matches!(
+                        failure_stage,
+                        Some(FailureStage::LocalRequestBody | FailureStage::ClientClosed)
+                    )
+                {
                     format!("上游请求失败（{}）", record.status)
                 } else {
                     reason.to_owned()
                 }
             }),
-            failure_stage: metadata.as_ref().and_then(|m| m.failure_stage).or_else(|| {
-                super::network_diagnostics::failure_stage_from_reason(record.failure_reason)
-            }),
+            failure_stage,
             first_frame_ms,
             first_token_ms,
             duration_ms,
