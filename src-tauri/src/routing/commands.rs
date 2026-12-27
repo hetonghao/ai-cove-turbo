@@ -61,11 +61,8 @@ pub(crate) async fn finish_setup(runtime: Runtime<'_>) -> Result<()> {
     runtime.with_routing(|m| m.finish_setup()).await
 }
 #[tauri::command]
-pub(crate) async fn discover_models(
-    runtime: Runtime<'_>,
-    agent: Option<Agent>,
-) -> Result<Discovery> {
-    let request = runtime.with_routing(move |m| m.discover_for(agent)).await?;
+pub(crate) async fn discover_models(runtime: Runtime<'_>) -> Result<Discovery> {
+    let request = runtime.with_routing(|m| m.discover_for(None)).await?;
     run_discovery(runtime, request).await
 }
 

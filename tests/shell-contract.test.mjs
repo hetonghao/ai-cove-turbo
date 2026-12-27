@@ -220,6 +220,15 @@ test("实时页把同类路径计数收进一行并仅在需要时显示侧栏�
   assert.match(css, /@media \(max-width: 520px\)\s*{[^}]*\.c-console--live > \.c-titlebar\s*{[^}]*padding-top:\s*calc\(var\(--turbo-connection-summary-height\) \+ 20px\)/s);
 });
 
+test("模型发现命令固定使用全局密钥，界面不提供按智能体取密钥的入口", async () => {
+  const commands = await readFile(new URL("../src-tauri/src/routing/commands.rs", sourceUrl), "utf8");
+  const command = commands.slice(commands.indexOf("async fn discover_models"), commands.indexOf("pub(crate) struct SetupResult"));
+  assert.doesNotMatch(command, /agent: Option<Agent>/);
+  assert.match(command, /discover_for\(None\)/);
+  const agents = await readFile(new URL("agent-settings.js", sourceUrl), "utf8");
+  assert.doesNotMatch(agents, /name="credential"|手工与旧版|全部应用/);
+});
+
 test("实时页只保留一处配置生效状态", async () => {
   const html = await readFile(new URL("index.html", sourceUrl), "utf8");
   const app = await readFile(new URL("app.js", sourceUrl), "utf8");
@@ -432,12 +441,12 @@ test("模型目录支持上游发现、编辑向导与完整能力字段", async
   assert.match(rust, /CatalogModelUpdate/);
 });
 
-test("从 AI Cove 发现模型使用已保存的密钥并保护已有候选", async () => {
+test("从 AI Cove 发现模型固定使用全局密钥并保护已有候选", async () => {
   const routing = await readFile(new URL("agent-settings.js",sourceUrl),"utf8");
-  assert.match(routing,/name="credential"/);
+  assert.match(routing,/call\("discover_models"\)/);
   assert.doesNotMatch(routing,/name="upstream"|name="baseUrl"|save_upstream|remove_upstream/);
   assert.match(routing,/list.same\(row, m\)/);
-  assert.match(routing,/exists \? "disabled"/);
+  assert.match(routing,/rt-in-catalog.*aria-label="已在清单"/);
   assert.match(routing,/results.filter/);
   assert.match(routing,/list.add/);
 });

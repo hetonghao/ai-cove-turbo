@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 
 // Only the desktop IPC boundary is simulated. No user files or remote credentials are used.
 export function install(mode) {
-  const layout = mode === "layout";
+  const controls = mode === "controls";
+  const layout = mode === "layout" || controls;
   if (layout) mode = "traffic";
   const row = (id, apiFormat) => ({
     candidateId: id,
@@ -267,10 +268,22 @@ export function install(mode) {
     }
     window.agentTest.showAgents();
   }
+  if (controls) {
+    status.catalog = { state: "owned", models: [], differenceCounts: { alpha: 1, beta: 1 } };
+    window.agentTest.found = ["zeta", "gpt-10", "alpha-2", "deepseek-v4.1-flash", "gpt-6.2-sol", "gpt-5.2", "deepseek-v3", "alpha-11"];
+  }
   window.__TAURI__ = {
     core: {
       async invoke(command, args) {
         calls.push(command);
+        if (controls && command === "check_for_updates") {
+          if (window.agentTest.offerUpdate) Object.assign(status, { updateState: "available", updateMessage: "可以更新到 Turbo 2.5.0" });
+          return structuredClone(status);
+        }
+        if (controls && command === "get_catalog_differences") {
+          const difference = [{ field: "display_name", local: "显示名称", codex: "新名称" }];
+          return { revision: "fixture", rootAvailable: true, models: { alpha: difference, beta: difference } };
+        }
         if (command === "get_app_status")
           return {
             serviceHealthy: true,
@@ -289,7 +302,7 @@ export function install(mode) {
           Object.assign(status, { codexState: "waiting_request", restartRequired: false });
           return { ...status, serviceHealthy: true };
         }
-        if (command === "get_skills") return { skills: [] };
+        if (command === "get_skills") return { skills: [], catalogState: "fresh" };
         if (command === "get_routing_state") {
           if (inventory) await inventory;
           return structuredClone(routing);
@@ -353,7 +366,9 @@ export function install(mode) {
           return;
         }
         if (command === "discover_models") {
+          if (args?.agent || !routing.globalKey) throw Error("只允许使用全局密钥");
           window.agentTest.discovery = args;
+          if (controls) return { models: window.agentTest.found.map((id) => row(id, id.startsWith("gpt") ? "openai_responses" : "openai_chat")) };
           return { models: [row("editor", "openai_chat"), row("writer", "openai_chat")], truncated: false };
         }
         if (command === "save_candidates") {
@@ -501,7 +516,7 @@ export async function exercise(page, mode, snap) {
     assert.equal(await select.inputValue(), value);
     assert.equal(await trigger.innerText(), text);
     assert.equal(await trigger.getAttribute("aria-expanded"), "false");
-    if (value && !["manual", "all", "unused"].includes(value)) {
+    if (value && !["all", "unused"].includes(value)) {
       assert.equal(await trigger.locator("img").getAttribute("data-brand"), value);
     }
   };
@@ -524,7 +539,10 @@ export async function exercise(page, mode, snap) {
     ]);
     await noOverflow();
     await snap("live");
-    const liveFilter = role("combobox", "筛选实时应用");
+    assert.equal(await page.locator('[data-state="provider"]').innerText(), "AI Cove");
+    const liveFilter = role("combobox", "筛选实时智能体");
+    assert.equal(await liveFilter.innerText(), "全部智能体");
+    assert.equal(await filter.locator('option[value="manual"]').count(), 0);
     await liveFilter.press("ArrowDown");
     const menu = page.locator("#rt-agent-options");
     await menu.waitFor();
@@ -545,7 +563,6 @@ export async function exercise(page, mode, snap) {
     for (const [agent, count] of [
       ["codex", 1],
       ["pi", 3],
-      ["manual", 1],
       ["all", 6],
     ]) {
       await selectAgent(filter, agent);
@@ -557,7 +574,7 @@ export async function exercise(page, mode, snap) {
     await page.locator('[data-tab="statistics"]').click();
     const stats = page.locator('[data-filter="agent"]');
     await selectAgent(stats, "dsh");
-    await role("combobox", "筛选统计应用").click();
+    await role("combobox", "筛选统计智能体").click();
     await snap("statistics-picker");
     await page.locator("#panel-statistics h1").click();
     await menu.waitFor({ state: "hidden" });
@@ -567,6 +584,7 @@ export async function exercise(page, mode, snap) {
     const endpoint = page.locator('[data-candidate-filter="endpoint"]');
     const agent = page.locator('[data-candidate-filter="agent"]');
     const search = page.locator("[data-search]");
+    assert.equal(await agent.locator("option").last().innerText(), "未应用");
     const ids = () => rowsInCatalog.evaluateAll((rows) => rows.map((row) => row.dataset.candidate));
     await rowsInCatalog.first().waitFor();
     assert.equal(await rowsInCatalog.count(), 12);
@@ -701,7 +719,7 @@ export async function exercise(page, mode, snap) {
     await page.mouse.move(0, 0);
     await toast.waitFor({ state: "hidden", timeout: 7000 });
     await button("从上游发现").click();
-    assert.equal(await dialog.locator("[name=credential] option[value=agy]").count(), 0);
+    assert.equal(await dialog.locator("[name=credential]").count(), 0);
     await page.keyboard.press("Escape");
     await tab("agents");
     await manage("mcode");
@@ -924,10 +942,9 @@ export async function exercise(page, mode, snap) {
     assert.equal(await page.evaluate(() => window.agentTest.calls.includes("set_cove_key")), false);
     assert.equal(await page.evaluate(() => window.agentTest.calls.includes("discover_models")), false);
     await snap("global-discovery");
-    await dialog.locator("[name=credential]").selectOption("codex");
-    assert.equal(await dialog.locator("[name=incoming]").count(), 0);
+    assert.equal(await dialog.locator("[name=credential]").count(), 0);
     await button("获取列表").click();
-    assert.deepEqual(await page.evaluate(() => window.agentTest.discovery), { agent: "codex" });
+    assert.equal(await page.evaluate(() => window.agentTest.discovery), undefined);
     await page.reload();
     await source.selectOption("codex");
     await page.evaluate(() => { window.agentTest.discoveryFails = true; });
@@ -940,7 +957,7 @@ export async function exercise(page, mode, snap) {
     await snap("discovery-retry");
     await button("获取列表").click();
     await dialog.locator("[name=incoming]").first().waitFor();
-    assert.deepEqual(await page.evaluate(() => window.agentTest.discovery), { agent: null });
+    assert.equal(await page.evaluate(() => window.agentTest.discovery), undefined);
     await button("取消").click();
     assert.equal(await setup.isVisible(), false);
     return;
@@ -965,7 +982,9 @@ export async function exercise(page, mode, snap) {
     const mcode = page.locator('[data-client="mcode"]');
     assert.match(await mcode.innerText(), /接管未完成/);
     assert.doesNotMatch(await mcode.innerText(), /登录|原生直连|YAML|config.yaml/);
-    assert.equal(await page.locator("[data-routing-notice]").isVisible(), false);
+    const previousNotice = page.locator("[data-routing-notice]");
+    assert.ok(await previousNotice.evaluate((el) => el.hidden && el.inert));
+    await previousNotice.waitFor({ state: "hidden", timeout: 1000 });
     await snap("minimax-list");
     await manage("mcode");
     await dialog.getByText("自动接管未完成").waitFor();

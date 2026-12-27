@@ -187,7 +187,7 @@
   const title = (name, note, actions = "") =>
     `<header class="rt-header"><div><h2>${name}</h2><p>${note}</p></div><div class="rt-actions">${actions}</div></header>`;
   const tag = (label, style = "") => `<span class="rt-tag ${style}">${esc(label)}</span>`;
-  function bind({ invoke, candidateRow, openModelEditor, renderCodexAction, navigate, onAgentsReady }) {
+  function bind({ invoke, bindFilterReset, candidateRow, openModelEditor, renderCodexAction, navigate, onAgentsReady }) {
     const catalog = document.querySelector("[data-routing-catalog]");
     if (!catalog) return;
     const agents = document.querySelector("[data-routing-agents]");
@@ -249,8 +249,12 @@
     }
     function dismissNotice() {
       clearTimeout(noticeTimer);
+      notice.inert = true;
       notice.hidden = true;
-      noticeMessage.replaceChildren();
+    }
+    function releaseNotice() {
+      dismissNotice();
+      if (notice.parentElement !== document.body) document.body.append(notice);
     }
     function scheduleDismissal() {
       clearTimeout(noticeTimer);
@@ -263,23 +267,22 @@
     notice.addEventListener("focusin", () => clearTimeout(noticeTimer));
     notice.addEventListener("focusout", scheduleDismissal);
     function tell(message, error = false) {
-      const host = dialog.open ? ui("[data-form-feedback]") : notice;
-      if (!host) return;
-      const node = host === notice ? noticeMessage : host;
-      if (host === notice) dismissNotice();
-      host.dataset.error = String(error);
-      host.hidden = !message;
-      node.setAttribute("role", error ? "alert" : "status");
-      if (error) node.innerHTML = problem(message);
-      else node.textContent = message || "";
-      if (host === notice) {
-        // The narrow version slot fits a single line. Longer guidance keeps the full toast.
-        notice.toggleAttribute("data-brief", Boolean(message && !error && message.length <= 12));
-        scheduleDismissal();
-      }
+      if (!message) return dismissNotice();
+      // The active modal owns the browser's top layer. A body sibling would be inert.
+      const host = dialog.open ? dialog : document.body;
+      if (notice.parentElement !== host) host.append(notice);
+      notice.dataset.error = String(error);
+      notice.toggleAttribute("data-brief", !dialog.open && !error && message.length <= 12);
+      noticeMessage.setAttribute("role", error ? "alert" : "status");
+      if (error) noticeMessage.innerHTML = problem(message);
+      else noticeMessage.textContent = message;
+      notice.inert = false;
+      notice.hidden = false;
+      scheduleDismissal();
     }
     function dismiss() {
       ++requestVersion;
+      releaseNotice();
       dialog.close();
       dialog.replaceChildren();
       const parent = parents.pop();
@@ -309,12 +312,11 @@
     }
     bindDialog(dialog);
     function show(heading, note, body, actions, save, app, backLabel = "返回") {
-      dismissNotice();
+      releaseNotice();
       ++requestVersion;
       if (app) {
         while (parents.length) dismiss();
       } else if (dialog.open) {
-        if (ui('[data-form-feedback][data-error="false"]')) tell("");
         parents.push({ dialog, submit: onSubmit, focus: document.activeElement });
         dialog.inert = true;
         dialog = document.createElement("dialog");
@@ -326,7 +328,7 @@
       dialog.setAttribute("aria-labelledby", headingId);
       const cancel = button("dismiss", parents.length ? backLabel : app ? "完成" : "取消");
       dialog.innerHTML = `<form><header>${app ? icon(app) : ""}<div><h2 id="${headingId}" tabindex="-1">${esc(heading)}</h2>${note ? `<p>${esc(note)}</p>` : ""}</div><button class="rt-close" type="button" data-rt="dismiss" aria-label="关闭"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button></header>
-        <div class="rt-body">${body}</div><div role="alert" data-form-feedback hidden></div>
+        <div class="rt-body">${body}</div>
         <footer>${cancel}${actions}</footer></form>`;
       onSubmit = save;
       if (!dialog.open) dialog.showModal();
@@ -361,11 +363,10 @@
       for (const filter of fields('[data-live-agent], [data-filter="agent"]', document)) {
         const before = filter.value;
         filter.innerHTML =
-          option("all", "全部应用", before) +
+          option("all", "全部智能体", before) +
           visibleAgents()
             .map((app) => option(app.id, app.name, before))
-            .join("") +
-          option("manual", "手工与旧版", before);
+            .join("");
         agentFilter(filter);
         if (filter.value !== before) filter.dispatchEvent(new Event("change", { bubbles: true }));
       }
@@ -408,11 +409,15 @@
     }, true);
     function agentFilter(select) {
       hideOptions();
-      const label = select.getAttribute("aria-label") || "筛选统计应用";
+      const label = select.getAttribute("aria-label") || "筛选统计智能体";
       const trigger = select.nextElementSibling?.classList.contains("rt-agent-filter")
         ? select.nextElementSibling : document.createElement("button");
       trigger.type = "button";
       trigger.className = "rt-agent-filter";
+      if (select.id) {
+        trigger.id = select.id + "-picker";
+        select.closest(".c-filters > div").querySelector("label").htmlFor = trigger.id;
+      }
       trigger.setAttribute("role", "combobox");
       trigger.setAttribute("aria-label", label);
       trigger.setAttribute("aria-controls", menu.id);
@@ -428,7 +433,10 @@
           '<svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>';
         trigger.dataset.selected = String(select.selectedIndex > 0);
       };
-      select.onchange = sync;
+      select.onchange = () => {
+        if (opener === trigger) hideOptions();
+        sync();
+      };
       sync();
       let current;
       const highlight = (index) => {
@@ -554,7 +562,7 @@
         <div class="b-model-catalog__toolbar">
           <span data-count></span><input type="search" data-search placeholder="搜索模型" aria-label="搜索模型" value="${esc(filters.query)}">
           <select data-candidate-filter="endpoint" aria-label="按端点类型筛选">${formatOptions(filters.endpoint, "全部端点")}${option("unset", "待设置", filters.endpoint)}</select>
-          <select data-candidate-filter="agent" aria-label="按智能体筛选">${option("", "全部智能体", filters.agent)}${option("unused", "未应用", filters.agent)}${visibleAgents().filter(editable).map((app) => option(app.id, app.name, filters.agent)).join("")}</select>
+          <select data-candidate-filter="agent" aria-label="按智能体筛选">${option("", "全部智能体", filters.agent)}${visibleAgents().filter(editable).map((app) => option(app.id, app.name, filters.agent)).join("")}${option("unused", "未应用", filters.agent)}</select>
           <div class="b-model-catalog__toolbar-actions">${
             selecting
               ? '<button type="button" data-rt="pick-all">全选</button>'
@@ -564,6 +572,8 @@
           </div>
         </div>
         <div class="b-model-catalog__list" data-rows aria-live="polite"></div>`;
+      bindFilterReset(ui('[data-candidate-filter="endpoint"]', catalog), "端点", "");
+      bindFilterReset(ui('[data-candidate-filter="agent"]', catalog), "智能体", "");
       agentFilter(ui('[data-candidate-filter="agent"]', catalog));
       modelRows();
       ui("[data-rows]", catalog).scrollTop = scroll;
@@ -617,18 +627,14 @@
     }
     function discovery(initial) {
       let results = [];
-      const keys = savedKeys().filter((app) => app.visible !== false);
-      if (!state.globalKey && !keys.length) {
+      if (!state.globalKey) {
         keyEditor(null, true);
         return;
       }
-      const choices =
-        (state.globalKey ? option("", "全局密钥", "") : '<option value="" disabled selected>选择专属密钥</option>') +
-        keys.map((app) => option(app.id, app.name + " 专属密钥")).join("");
       show(
         "从上游发现",
-        state.globalKey ? "默认使用全局密钥。只加入勾选的模型。" : "先设置全局密钥，或选择一把专属密钥获取模型。",
-        `<div class="rt-toolbar"><select name="credential" aria-label="获取模型使用的密钥">${choices}</select>${button("fetch", "获取列表")}<input type="search" placeholder="搜索模型" aria-label="筛选发现结果" data-find></div><div data-found></div>`,
+        "使用全局密钥获取 AI Cove 模型。",
+        `<div class="rt-toolbar rt-discovery-tools"><input type="search" placeholder="搜索模型" aria-label="筛选发现结果" data-find>${button("fetch", "获取列表")}</div><div data-found></div>`,
         submit("加入候选"),
         async (form) => {
           const ids = new Set(new FormData(form).getAll("incoming"));
@@ -643,25 +649,14 @@
         },
       );
       const fetch = ui('[data-rt="fetch"]');
-      const select = ui('[name="credential"]');
+      const summary = ui("header p");
+      summary.setAttribute("role", "status");
       const found = ui("[data-found]");
       const search = ui("[data-find]");
-      if (!state.globalKey) {
-        fetch.disabled = true;
-        found.innerHTML = button("setup-global", "设置全局密钥", "plain");
-      }
-      select.onchange = () => {
-        ++requestVersion;
-        results = [];
-        search.value = "";
-        fetch.disabled = false;
-        found.replaceChildren();
-        tell("");
-      };
       function filterResults() {
         const term = search.value.trim().toLowerCase();
-        for (const label of fields("label", found))
-          label.hidden = !label.textContent.toLowerCase().includes(term);
+        for (const row of found.children)
+          row.hidden = !row.querySelector("code").textContent.toLowerCase().includes(term);
       }
       search.oninput = filterResults;
       async function loadModels(result) {
@@ -669,24 +664,27 @@
         fetch.disabled = true;
         results = [];
         found.replaceChildren();
-        tell("正在读取模型列表…");
+        dismissNotice();
+        summary.textContent = "正在使用全局密钥获取模型…";
         try {
           if (result?.error) throw new Error("全局密钥已保存。获取列表失败，请重试。" + result.error);
-          const data = result ? result.discovery : await call("discover_models", { agent: select.value || null });
+          const data = result ? result.discovery : await call("discover_models");
           if (version !== requestVersion) return;
-          results = data.models;
+          results = list.sortDiscovered(data.models);
           found.innerHTML = results
             .map((m) => {
               const exists = state.catalog.models.some((row) => list.same(row, m));
-              return `<label class="rt-pick"><input type="checkbox" name="incoming" value="${esc(m.candidateId)}" ${exists ? "disabled" : ""}><code>${esc(m.rawModelId)}</code>${tag(exists ? "已在清单" : list.formats[m.apiFormat] || "待选择")}</label>`;
+              const name = `<code>${esc(m.rawModelId)}</code>`;
+              if (exists) return `<div class="rt-pick rt-in-catalog" title="已在清单"><svg viewBox="0 0 20 20" role="img" aria-label="已在清单"><path d="m4 10 4 4 8-9"/></svg>${name}${list.formats[m.apiFormat] ? tag(list.formats[m.apiFormat]) : ""}</div>`;
+              return `<label class="rt-pick"><input type="checkbox" name="incoming" value="${esc(m.candidateId)}">${name}${tag(list.formats[m.apiFormat] || "待选择")}</label>`;
             })
             .join("");
           filterResults();
-          tell(
-            `找到 ${results.length} 个模型。${data.truncated ? "上游还有下一页，未显示的模型可手动添加。" : ""}`,
-          );
+          summary.textContent = `全局密钥 · 找到 ${results.length} 个模型。${data.truncated ? "上游还有下一页，未显示的模型可手动添加。" : ""}`;
         } catch (error) {
-          if (version === requestVersion) tell(String(error), true);
+          if (version !== requestVersion) return;
+          summary.textContent = "使用全局密钥获取 AI Cove 模型。";
+          tell(String(error), true);
         } finally {
           if (version === requestVersion) fetch.disabled = false;
         }
@@ -695,7 +693,7 @@
         event.stopPropagation();
         void loadModels();
       };
-      if (state.globalKey) void loadModels(initial);
+      void loadModels(initial);
     }
     function keyFields(agent, saved, setupForm = false) {
       const keys = agent ? [] : savedKeys();
@@ -1017,7 +1015,7 @@
     function modeSwitch(agent, managed) {
       const choice = (action, label, pressed) =>
         `<button type="button" data-rt="${action}" data-id="${esc(agent.id)}" aria-pressed="${pressed}" ${pressed || agent.error ? "disabled" : ""}>${label}</button>`;
-      return `<div class="rt-mode" role="group" aria-label="${esc(agent.name)} 连接方式">${choice("direct", "原生直连", !managed)}${choice("managed", "Turbo 接管", managed)}</div>`;
+      return `<div class="rt-mode" role="group" aria-label="${esc(agent.name)} 连接方式">${choice("managed", "Turbo 接管", managed)}${choice("direct", "原生直连", !managed)}</div>`;
     }
     function agentKey(app) {
       const label =
@@ -1311,7 +1309,6 @@
           }
         </div>
         </div>
-        <span role="status" class="sr-only" data-managed-feedback></span>
       </div>`;
       show(
         "管理 " + app.name,
@@ -1380,7 +1377,7 @@
       const top = pane.scrollTop;
       manageAgent(agent, undefined, selectedIds);
       ui("#rt-configured").scrollTop = top;
-      ui("[data-managed-feedback]").textContent = `已加入 ${items.length} 个模型候选`;
+      tell(`已加入 ${items.length} 个模型候选。`);
       const row = fields("[data-configured-model]").find(
         (el) => el.dataset.configuredModel === control.dataset.id,
       );
@@ -1670,6 +1667,9 @@
     }
     async function act(control) {
       const { rt: action, id } = control.dataset;
+      // A pointer click in WebKit can leave focus on the previous input. Nested
+      // dialogs need the actual trigger when returning to the parent form.
+      if (dialog.open && dialog.contains(control)) control.focus({ preventScroll: true });
       if (!state) await reload();
       const item = find(id);
       const target = state.targets.find((t) => t.id === id);
@@ -1795,9 +1795,6 @@
         case "key":
           keyEditor(id || null);
           break;
-        case "setup-global":
-          keyEditor(null, true);
-          break;
         case "clear-key":
           clearKey(id || null);
           break;
@@ -1855,6 +1852,7 @@
     });
     return {
       reorder,
+      notify: tell,
       sourceName,
       managedAgentCount: () => managed?.length,
       managedModels: () => managedModels(state),

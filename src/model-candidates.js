@@ -7,6 +7,15 @@
     gemini_native: "Gemini",
   };
   const same = (left, right) => left.upstreamId === right.upstreamId && left.rawModelId === right.rawModelId;
+  function sortDiscovered(models) {
+    const collator = new Intl.Collator("zh-CN", { numeric: true, sensitivity: "base" });
+    const rank = (name) => /^gpt/i.test(name) ? 0 : /^deepsee?k/i.test(name) ? 1 : 2;
+    return models.map((model) => {
+      const name = model.rawModelId.split("/").pop();
+      return { model, name, group: rank(name) };
+    }).sort((a, b) => a.group - b.group || collator.compare(a.name, b.name)
+      || collator.compare(a.model.rawModelId, b.model.rawModelId)).map(({ model }) => model);
+  }
   function add(rows, incoming) {
     const next = [...rows];
     for (const row of incoming) if (!next.some((saved) => same(row, saved))) next.push(row);
@@ -69,7 +78,7 @@
       return [row.rawModelId, row.displayName].join(" ").toLowerCase().includes(term);
     });
   }
-  const api = { formats, add, edit, remove, move, same, differs, recoverEfforts, usage, filter };
+  const api = { formats, add, edit, remove, move, same, differs, recoverEfforts, usage, filter, sortDiscovered };
   if (typeof module !== "undefined") module.exports = api;
   else window.TurboCandidates = api;
 })();

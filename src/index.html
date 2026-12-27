@@ -137,7 +137,7 @@
                   <header class="c-terminal__header">
                     <div><span class="c-overline">TRANSFER STREAM</span><h2 id="request-stream-title">传输终端</h2></div>
                     <div class="c-terminal__actions">
-                      <select class="rt-live-filter" data-live-agent aria-label="筛选实时应用"><option value="all">全部应用</option><option value="manual">手工与旧版</option></select>
+                      <select class="rt-live-filter" data-live-agent aria-label="筛选实时智能体" data-reset-label="智能体"><option value="all">全部智能体</option></select>
                       <span class="c-stream" data-live-stream-state><i aria-hidden="true"></i><span data-live-stream-label>实时更新</span></span>
                       <button type="button" data-action="toggle-stream" aria-pressed="false"><span data-live-action-label>暂停</span></button>
                       <button type="button" data-action="clear-stream">清空</button>
@@ -187,10 +187,10 @@
             <div class="c-titlebar c-titlebar--statistics">
               <div><p class="c-overline">STATISTICS / AGGREGATES</p><h1>传输统计</h1><p>汇总请求趋势、传输体积与节省效果，快速了解 Turbo 的运行表现。</p></div>
               <form class="c-filters" aria-label="统计筛选">
-                <label><span>应用</span><select data-filter="agent"><option value="all">全部应用</option><option value="manual">手工与旧版</option></select></label>
-                <label><span>时间范围</span><select data-filter="range"><option value="1">最近 1 分钟</option><option value="10">最近 10 分钟</option><option value="60">最近 1 小时</option><option value="1440" selected>最近 1 天</option></select></label>
-                <label><span>传输方式</span><select data-filter="transport"><option value="all" selected>全部方式</option><option value="HTTP">HTTP</option><option value="WS">WebSocket</option></select></label>
-                <label><span>结果</span><select data-filter="result"><option value="all" selected>全部结果</option><option value="success">成功</option><option value="fallback">回退</option><option value="error">失败</option></select></label>
+                <div><label for="filter-agent">智能体</label><select data-filter="agent" id="filter-agent" data-reset-label="智能体"><option value="all">全部智能体</option></select></div>
+                <div><label for="filter-range">时间范围</label><select data-filter="range" id="filter-range" data-reset-label="时间范围"><option value="1">最近 1 分钟</option><option value="10">最近 10 分钟</option><option value="60">最近 1 小时</option><option value="1440" selected>最近 1 天</option></select></div>
+                <div><label for="filter-transport">传输方式</label><select data-filter="transport" id="filter-transport" data-reset-label="传输方式"><option value="all" selected>全部方式</option><option value="HTTP">HTTP</option><option value="WS">WebSocket</option></select></div>
+                <div><label for="filter-result">结果</label><select data-filter="result" id="filter-result" data-reset-label="结果"><option value="all" selected>全部结果</option><option value="success">成功</option><option value="fallback">回退</option><option value="error">失败</option></select></div>
               </form>
             </div>
 
@@ -387,36 +387,36 @@
               <p class="b-action-feedback sr-only" data-state="config-message" data-tone="neutral" role="status" aria-live="polite">正在读取 Turbo 状态</p>
             </article>
               </div>
+              <dialog id="catalog-differences-dialog" class="b-model-dialog b-catalog-dialog b-differences" aria-labelledby="catalog-differences-title" aria-describedby="catalog-differences-help">
+                <div class="b-model-dialog__surface b-differences__layout">
+                  <header>
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8h17l-4-4m5 12H4l4 4"/></svg>
+                    <div>
+                      <h2 id="catalog-differences-title">模型差异清单</h2>
+                      <p id="catalog-differences-help">只保存已选项。清单外的设置跟随 Codex，未声明的保留本地值。</p>
+                    </div>
+                    <button type="button" class="b-model-dialog__close" data-review-close autofocus aria-label="关闭差异清单"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button>
+                  </header>
+                  <div class="b-differences__filters" data-review-filters>
+                    <div data-review-selector><label for="filter-model">模型</label><select id="filter-model" data-review-filter aria-label="筛选模型"></select></div>
+                    <label data-review-kept-control hidden><input type="checkbox" data-review-show-kept>显示已保留</label>
+                    <span data-review-summary role="status"></span>
+                  </div>
+                  <div class="b-differences__feedback">
+                    <div data-review-notice role="alert"></div>
+                    <details data-review-error hidden><summary>技术详情</summary><pre></pre></details>
+                  </div>
+                  <div class="b-differences__list" data-review-list></div>
+                  <footer>
+                    <span data-review-selection role="status"></span>
+                    <button type="button" data-review-reload hidden>重新读取</button>
+                    <button type="button" class="b-catalog-dialog__primary" data-review-draft hidden></button>
+                    <button type="button" class="b-catalog-dialog__primary" data-review-save disabled>保存选择</button>
+                  </footer>
+                </div>
+              </dialog>
               <div id="config-view-panel-catalog" class="b-config-view" data-config-view-panel="catalog" role="tabpanel" aria-labelledby="config-view-catalog" hidden>
                 <section class="b-model-catalog b-model-catalog--wide turbo-tilt-bubble" data-tilt-only data-routing-catalog aria-label="模型候选"><p class="rt-empty">正在读取模型候选…</p></section>
-                <dialog id="catalog-differences-dialog" class="b-model-dialog b-catalog-dialog b-differences" aria-labelledby="catalog-differences-title" aria-describedby="catalog-differences-help">
-                  <div class="b-model-dialog__surface b-differences__layout">
-                    <header>
-                      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8h17l-4-4m5 12H4l4 4"/></svg>
-                      <div>
-                        <h2 id="catalog-differences-title">模型差异清单</h2>
-                        <p id="catalog-differences-help">只保存已选项。清单外的设置跟随 Codex，未声明的保留本地值。</p>
-                      </div>
-                      <button type="button" class="b-model-dialog__close" data-review-close autofocus aria-label="关闭差异清单"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button>
-                    </header>
-                    <div class="b-differences__filters" data-review-filters>
-                      <label>模型<select data-review-filter aria-label="筛选模型"></select></label>
-                      <label data-review-kept-control hidden><input type="checkbox" data-review-show-kept>显示已保留</label>
-                      <span data-review-summary role="status"></span>
-                    </div>
-                    <div class="b-differences__feedback">
-                      <div data-review-notice role="alert"></div>
-                      <details data-review-error hidden><summary>技术详情</summary><pre></pre></details>
-                    </div>
-                    <div class="b-differences__list" data-review-list></div>
-                    <footer>
-                      <span data-review-selection role="status"></span>
-                      <button type="button" data-review-reload hidden>重新读取</button>
-                      <button type="button" class="b-catalog-dialog__primary" data-review-draft hidden></button>
-                      <button type="button" class="b-catalog-dialog__primary" data-review-save disabled>保存选择</button>
-                    </footer>
-                  </div>
-                </dialog>
                 <dialog class="b-model-dialog b-catalog-dialog" data-model-editor aria-labelledby="b-model-editor-title">
                   <form class="b-model-dialog__surface" data-model-editor-form novalidate>
                     <header>
@@ -517,7 +517,6 @@
                     </div>
                   </header>
                   <p class="b-skills__status" data-skills-meta role="status" aria-live="polite"></p>
-                  <p class="b-skills__status" data-skills-message role="status" aria-live="polite"></p>
                   <div class="b-skills__list" data-skills-list aria-live="polite" aria-busy="false"></div>
                   <p class="b-skills__note">更新或卸载前，Turbo 会自动备份该技能的本地文件。</p>
                 </section>

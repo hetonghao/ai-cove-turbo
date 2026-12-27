@@ -52,7 +52,7 @@
     box.append(full);
     return box;
   }
-  function bind({ dialog, invoke, getModels, getDraft, onSaved }) {
+  function bind({ dialog, bindFilterReset, invoke, getModels, getDraft, onSaved }) {
     if (!dialog) return;
     const part = (name) => dialog.querySelector("[data-review-" + name + "]");
     const list = part("list"),
@@ -76,6 +76,7 @@
       order = [],
       radioId = 0;
     const picks = new Map();
+    const syncReset = bindFilterReset(filter, "模型", "");
     const errorDetails = part("error");
     function report(error, fallback) {
       // Tauri returns a typed user message. Platform errors stay behind an explicit disclosure.
@@ -167,7 +168,8 @@
       filter.replaceChildren(opt("", "全部差异模型"), ...slugs.map((slug) => opt(slug, slug)));
       filter.value = slugs.includes(wanted) ? wanted : "";
       filter.disabled = !slugs.length;
-      filter.closest("label").hidden = slugs.length < 2;
+      part("selector").hidden = slugs.length < 2;
+      syncReset();
       filters.hidden = slugs.length < 2 && keptControl.hidden;
       renderGroups();
     }
@@ -216,7 +218,7 @@
       footer();
       filter.replaceChildren();
       filter.disabled = true;
-      filter.closest("label").hidden = true;
+      part("selector").hidden = true;
       keptControl.hidden = true;
       showKept.checked = false;
       reload.hidden = true;

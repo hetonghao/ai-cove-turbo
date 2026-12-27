@@ -125,8 +125,7 @@ function buildDocument() {
   panel.setAttribute("data-config-view-panel", "skills");
   const list = new MiniElement("div", document);
   list.setAttribute("data-skills-list", "");
-  const message = new MiniElement("p", document);
-  message.setAttribute("data-skills-message", "");
+  const notifications = [];
   const meta = new MiniElement("span", document);
   meta.setAttribute("data-skills-meta", "");
   const count = new MiniElement("b", document);
@@ -151,14 +150,14 @@ function buildDocument() {
   dialogConfirm.setAttribute("data-skill-dialog-confirm", "");
   const dialogClose = new MiniElement("button", document);
   dialogClose.setAttribute("data-skill-dialog-close", "");
-  for (const el of [list, message, meta, installedCount, info, refreshButton]) panel.appendChild(el);
+  for (const el of [list, meta, installedCount, info, refreshButton]) panel.appendChild(el);
   for (const el of [dialogTitle, dialogSummary, dialogDiff, dialogError, dialogConfirm, dialogClose]) dialog.appendChild(el);
   const root = new MiniElement("body", document);
   root.appendChild(panel);
   root.appendChild(dialog);
   root.appendChild(count);
   document._root = root;
-  return { document, panel, list, message, meta, count, installedCount, info, refreshButton, dialog, dialogTitle, dialogSummary, dialogDiff, dialogConfirm, dialogClose };
+  return { document, panel, list, notifications, meta, count, installedCount, info, refreshButton, dialog, dialogTitle, dialogSummary, dialogDiff, dialogConfirm, dialogClose };
 }
 
 function skillsStatus(overrides = {}) {
@@ -360,7 +359,7 @@ test("unmanaged install opens dialog then confirms with confirmReplace", async (
       return { status: skillsStatus(), backupPath: "/tmp/backup" };
     },
   });
-  TurboSkills.activate(true);
+  TurboSkills.activate(true, (...message) => dom.notifications.push(message));
   await tick(); await tick();
   const row = dom.list.children.find((child) => child.dataset.skillId === "unmanaged-skill");
   const install = row.querySelectorAll('[data-skill-action="install"]')[0];
@@ -375,7 +374,7 @@ test("unmanaged install opens dialog then confirms with confirmReplace", async (
   assert.ok(installCall);
   assert.equal(installCall[1].confirmReplace, true);
   assert.equal(installCall[1].expectedLocalRevision, "rev-unmanaged");
-  assert.equal(dom.message.textContent, "安装完成；原目录已备份，可展开“最近备份”查看。");
+  assert.deepEqual(dom.notifications.at(-1), ["安装完成。原目录已备份，可展开“最近备份”查看。", false]);
   const updatedRow = Array.from(dom.list.children).find((child) => child.dataset.skillId === "unmanaged-skill");
   assert.equal(updatedRow.querySelector('[data-skill-backup-path]').textContent, "/tmp/backup");
   assert.equal(dom.dialog.open, false);
@@ -416,12 +415,12 @@ test("revision_changed error refreshes status and shows message", async () => {
       throw { code: "revision_changed", message: "本地内容在上次检查后发生变化" };
     },
   });
-  TurboSkills.activate(true);
+  TurboSkills.activate(true, (...message) => dom.notifications.push(message));
   await tick(); await tick();
   const row = dom.list.children.find((child) => child.dataset.skillId === "ai-cove-imagine");
   click(row.querySelectorAll('[data-skill-action="install"]')[0], dom.list);
   await tick(); await tick(); await tick();
-  assert.match(dom.message.textContent, /发生变化/);
+  assert.deepEqual(dom.notifications.at(-1), ["本地内容在上次检查后发生变化", true]);
   assert.equal(calls.filter(([name]) => name === "get_skills").length >= 2, true);
 });
 

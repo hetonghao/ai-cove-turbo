@@ -23,6 +23,7 @@
   };
 
   let els = null;
+  let notify;
   let status = null;
   let visible = false;
   let loaded = false;
@@ -41,7 +42,6 @@
     return {
       panel,
       list: panel.querySelector('[data-skills-list]'),
-      message: panel.querySelector('[data-skills-message]'),
       meta: panel.querySelector('[data-skills-meta]'),
       count: document.querySelector('[data-skills-count]'),
       installedCount: panel.querySelector('[data-skills-installed-count]'),
@@ -164,9 +164,7 @@
   }
 
   function setActionMessage(text, tone = '') {
-    if (!els?.message) return;
-    els.message.textContent = text;
-    els.message.dataset.tone = tone;
+    notify?.(text, tone === 'error');
   }
 
   function describeError(error) {
@@ -518,8 +516,8 @@
         const updated = findSkill(skill.id);
         if (updated) updated.backupPath = result.backupPath;
         const message = updated
-          ? completed + '；原目录已备份，可展开“最近备份”查看。'
-          : completed + '；已备份到 ' + result.backupPath;
+          ? completed + '。原目录已备份，可展开“最近备份”查看。'
+          : completed + '。已备份到 ' + result.backupPath;
         setActionMessage(message, 'success');
       } else {
         setActionMessage(completed + '。', 'success');
@@ -650,7 +648,8 @@
     }
   }
 
-  function activate(nextVisible) {
+  function activate(nextVisible, onMessage) {
+    notify = onMessage;
     if (!els) {
       els = collectElements();
       if (!els) return;

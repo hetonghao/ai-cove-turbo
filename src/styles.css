@@ -2695,7 +2695,17 @@ body[data-active-tab="config"] {
   z-index: calc(var(--turbo-focus-layer) + 1);
   width: min(var(--turbo-update-bubble-width), calc(100vw - 48px));
   pointer-events: auto;
-  animation: turbo-update-bubble-in var(--speed-fast) var(--ease-out) both;
+  transform-origin: calc(25px + var(--update-shift, 0px)) -14px;
+}
+
+@media (max-width: 440px) {
+  .is-macos-overlay .turbo-update-bubble-slot {
+    --update-shift: var(--turbo-titlebar-controls-inset);
+    margin-inline-start: calc(-1 * var(--update-shift));
+  }
+  .is-macos-overlay .turbo-update-bubble__tail {
+    margin-inline-start: var(--update-shift);
+  }
 }
 
 .turbo-update-bubble {
@@ -2812,9 +2822,33 @@ body[data-active-tab="config"] {
   opacity: 0.52;
 }
 
-@keyframes turbo-update-bubble-in {
-  from { opacity: 0; transform: translateY(-5px); }
-  to { opacity: 1; transform: translateY(0); }
+.turbo-update-bubble__actions .turbo-bubble-action:is(:hover, :focus-visible) {
+  transform: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .turbo-update-bubble-slot,
+  .rt-notice {
+    transition: opacity 160ms var(--ease-out), transform var(--speed-standard) var(--ease-out),
+      display var(--speed-standard) allow-discrete;
+  }
+
+  .turbo-update-bubble-slot[hidden],
+  .rt-notice[hidden] {
+    opacity: 0;
+    transform: translateY(var(--notice-offset, -5px)) scale(0.97);
+    transition-duration: var(--speed-fast);
+    transition-timing-function: ease-in;
+    pointer-events: none;
+  }
+
+  @starting-style {
+    .turbo-update-bubble-slot:not([hidden]),
+    .rt-notice:not([hidden]) {
+      opacity: 0;
+      transform: translateY(var(--notice-offset, -8px)) scale(0.94);
+    }
+  }
 }
 
 @keyframes turbo-brand-bubble-in {
@@ -3957,7 +3991,7 @@ body[data-active-tab="statistics"] {
   margin-inline-start: auto;
 }
 
-.c-filters label {
+.c-filters > div {
   display: grid;
   gap: 5px;
   min-width: 0;
@@ -4602,7 +4636,7 @@ body[data-active-tab="statistics"] {
     padding-inline: 8px;
   }
 
-  .c-terminal__actions .rt-agent-filter {
+  .c-terminal__actions .turbo-filter {
     flex: 1;
   }
 
@@ -7051,10 +7085,6 @@ body[data-active-tab="config"][data-config-view="catalog"] #panel-config .b-mode
   color: var(--b-skills-danger);
 }
 
-.b-skills__status[data-tone="success"] {
-  color: var(--b-skills-ok);
-}
-
 .b-skills__list {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -7465,7 +7495,7 @@ body[data-active-tab="config"][data-config-view="catalog"] #panel-config .b-mode
   padding: 12px var(--dialog-padding);
   border-bottom: 1px solid var(--b-line);
 }
-.b-differences__filters label { display: flex; align-items: center; gap: 8px; }
+.b-differences__filters :is(label, [data-review-selector]) { display: flex; align-items: center; gap: 8px; }
 .b-differences__filters select { width: auto; max-width: min(58vw, 320px); min-height: 36px; font-size: inherit; }
 .b-differences__filters [data-review-summary] { margin-inline-start: auto; }
 .b-differences__feedback {

@@ -57,7 +57,8 @@ export async function checkLayout(page, snap) {
   await read('[data-rt="discover"]').press("Enter");
   await read("[data-found] .rt-pick").first().waitFor();
   await align(".rt-dialog[open] .rt-toolbar :is(input, select, button)", "height");
-  assert.equal(await page.evaluate(() => window.agentTest.discovery.agent), null);
+  assert.equal(await read('[name="credential"]').count(), 0);
+  assert.equal(await page.evaluate(() => window.agentTest.discovery), undefined);
   await snap("discovery");
   await page.keyboard.press("Escape");
   await read('[data-rt="discover"]').press("Enter");

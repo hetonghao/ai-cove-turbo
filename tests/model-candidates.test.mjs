@@ -33,6 +33,15 @@ test("候选删除、重新排序和重复 ID 不会改写已应用版本", () =
   assert.deepEqual(rows, [base, other]);
 });
 
+test("发现模型按 GPT、DeepSeek、其他模型分组，各组自然排序且不改变原清单", () => {
+  const names = ["zeta", "gpt-10", "deepseek-v4", "alpha-12", "GPT-5.2", "DeepSeek-V3", "alpha-2", "gpt-image-2", "vendor/gpt-6"];
+  const models = names.map((rawModelId) => ({ rawModelId }));
+  assert.deepEqual(candidates.sortDiscovered(models).map((m) => m.rawModelId), [
+    "GPT-5.2", "vendor/gpt-6", "gpt-10", "gpt-image-2", "DeepSeek-V3", "deepseek-v4", "alpha-2", "alpha-12", "zeta",
+  ]);
+  assert.deepEqual(models.map((m) => m.rawModelId), names);
+});
+
 test("discovery_must_not_apply_or_erase_draft", () => {
   const draft = { ...base, apiFormat: null, contextWindow: 88000 };
   const apps = [{ app: { id: "pi" }, configured: [base] }];

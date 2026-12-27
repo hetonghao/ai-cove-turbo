@@ -6,12 +6,13 @@ import { fileURLToPath } from "node:url";
 import { chromium, webkit } from "playwright";
 import { install, exercise } from "../tests/e2e/routing-ui.mjs";
 import { checkLayout } from "../tests/e2e/layout.mjs";
+import { checkControls } from "../tests/e2e/controls.mjs";
 
 const mode = process.argv[2] ?? "assignment";
 const browserName = process.env.TURBO_QA_BROWSER || "chromium";
 assert.ok(["chromium", "webkit"].includes(browserName));
 assert.ok(
-  ["shell", "shell-conflict", "assignment", "conflict", "setup", "modes", "states", "traffic", "actions", "transport", "efforts", "layout"].includes(mode),
+  ["shell", "shell-conflict", "assignment", "conflict", "setup", "modes", "states", "traffic", "actions", "transport", "efforts", "layout", "controls"].includes(mode),
 );
 const transport = mode === "transport" && await import("../tests/e2e/transport-settings.mjs");
 const root = await realpath(fileURLToPath(new URL("../src/", import.meta.url)));
@@ -59,6 +60,7 @@ try {
     browser = await ({ chromium, webkit })[browserName].launch({ headless: true });
     const widths = {
       layout: [1180, 360, 375, 520, 611, 640, 721, 768, 820, 821, 980, 1280],
+      controls: [1180, 360, 768, 1280],
       states: [1180, 360],
       actions: [1440, 390, 375, 360, 768, 1280],
     }[mode] ?? (["traffic", "transport", "efforts"].includes(mode)
@@ -66,7 +68,7 @@ try {
       : [1440, 390, 375, 768, 1280]);
     for (const width of widths) {
       const context = await browser.newContext({
-        viewport: { width, height: ["states", "traffic", "transport", "efforts", "layout"].includes(mode) ? 800 : width <= 390 ? 844 : 940 },
+        viewport: { width, height: ["states", "traffic", "transport", "efforts", "layout", "controls"].includes(mode) ? 800 : width <= 390 ? 844 : 940 },
         colorScheme: width <= 390 ? "light" : "dark",
         reducedMotion: width <= 390 ? "reduce" : "no-preference",
       });
@@ -95,6 +97,7 @@ try {
       try {
         await page.goto(origin + (mode === "traffic" ? "/?tab=live" : "/?tab=config&view=catalog"));
         if (mode === "layout") await checkLayout(page, snap);
+        else if (mode === "controls") await checkControls(page, snap);
         else await (transport ? transport.exercise : exercise)(page, mode, snap);
         assert.deepEqual(errors, []);
         console.log(mode, width, "通过");

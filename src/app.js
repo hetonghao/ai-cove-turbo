@@ -336,7 +336,7 @@
 
   function syncSkillsActivation() {
     const active = state.tab === "config" && !document.hidden;
-    window.TurboSkills?.activate?.(active);
+    window.TurboSkills?.activate?.(active, routing?.notify);
     routing?.activate(active ? state.configView : null);
   }
 
@@ -381,6 +381,7 @@
     const updateState = String(state.updateState).toLowerCase();
     const available = ["available", "downloaded"].includes(updateState);
     const visible = updateBubbleOpen && available && pendingAction !== "install-update";
+    slot.inert = !visible;
     slot.hidden = !visible;
     [$("[data-action='install-update-bubble']"), $("[data-action='ignore-update-bubble']")].forEach((control) => {
       if (control) control.disabled = Boolean(pendingAction) || !available;
@@ -388,7 +389,7 @@
     if (!visible) return;
     const message = $("[data-update-bubble-message]");
     const cleanMessage = String(state.updateMessage || "发现可安装的新版本").replace(/^Preview：/, "");
-    if (message) message.textContent = cleanMessage;
+    if (message && message.textContent !== cleanMessage) message.textContent = cleanMessage;
   }
 
   function setUpdateBubbleOpen(open) {
@@ -912,7 +913,7 @@
       "config-state": formatConfigState(),
       "config-message": ["restart_required", "waiting_start", "restarting", "restart_failed", "waiting_request"].includes(state.codexState) && configReady()
         ? activationSummary(noWebsocketModels) : state.configMessage || "—",
-      provider: state.provider || "—",
+      provider: state.provider === "ai-cove" ? "AI Cove" : state.provider || "—",
       upstream: state.upstream || "—",
       "compression-verified": formatVerification(),
       compression: state.compressionEnabled ? "开" : "关",
@@ -1988,8 +1989,13 @@
     }
   }
 
+  function catalogSaved(message) {
+    modelCatalogActionMessage = "";
+    routing?.notify?.(message);
+  }
+
   function revealSavedModel(slug, message) {
-    modelCatalogActionMessage = message;
+    catalogSaved(message);
     renderState({ forceCatalog: true });
     const row = catalogRows().find((item) => item.dataset.modelSlug === slug);
     row?.scrollIntoView?.({ block: "nearest" });
@@ -3712,8 +3718,7 @@
     const result = $('[data-filter="result"]')?.value ?? "all";
     const agent = $('[data-filter="agent"]')?.value || 'all';
     const windowsForFilter = agent === 'all' ? state.trafficWindows : state.trafficWindows.map(w => ({
-      ...w, buckets: w.buckets.map(b => ({...b, series: b.series.filter(item =>
-        (item.agent || 'manual') === agent)}))
+      ...w, buckets: w.buckets.map(b => ({...b, series: b.series.filter(item => item.agent === agent)}))
     }));
     const chart = telemetry.selectWindow(windowsForFilter, range);
     const buckets = chart?.buckets ?? [];
@@ -3734,7 +3739,7 @@
     const transportLabel = transport === "all" ? "全部方式" : transport === "WS" ? "WebSocket" : "HTTP";
     const resultLabel = result === "all" ? "全部结果" : result === "success" ? "成功" : result === "fallback" ? "回退" : "失败";
     const summary = $("[data-stats-summary]");
-    if (summary) summary.textContent = [RANGE_LABELS[range] ?? RANGE_LABELS[1440], transportLabel, resultLabel, agent === 'all' ? '' : window.TurboAgents?.names[agent] || '手工与旧版'].filter(Boolean).join(' / ');
+    if (summary) summary.textContent = [RANGE_LABELS[range] ?? RANGE_LABELS[1440], transportLabel, resultLabel, agent === 'all' ? '' : window.TurboAgents?.names[agent]].filter(Boolean).join(' / ');
     const granularity = $("[data-stat-granularity]");
     if (granularity) granularity.textContent = telemetry.granularityLabel(chart?.bucketSeconds ?? 3_600);
 
@@ -3979,9 +3984,9 @@
       renderControls();
       try {
         state.catalog = await invoke("choose_context_window", { expectedWindow, perModel });
-        modelCatalogActionMessage = perModel
+        catalogSaved(perModel
           ? "已改为按模型管理。使用 T3 时，请单独重新加载它的 Codex 服务。"
-          : "已保留全局窗口。可在模型编辑器中改为按模型管理。";
+          : "已保留全局窗口。可在模型编辑器中改为按模型管理。");
         if (inEditor) {
           clearEditorError();
           modelEditorElement('[data-model-field="context-window"]')?.focus();
@@ -4013,7 +4018,7 @@
           const restoredDraft = mergeSavedModelIntoListDraft(state.catalog.models, catalogDraft, previousModels);
           catalogDraft = restoredDraft ? restoredDraft.concat(unsavedModels) : null;
         }
-        modelCatalogActionMessage = "模型目录已修复。";
+        catalogSaved("模型目录已修复。");
       } catch (error) {
         catalogRepairError = error instanceof Error ? error.message : String(error);
         const detail = $("[data-model-catalog-error]");
@@ -4286,6 +4291,7 @@
     if (!bubble || !hitArea) return;
     const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
     const workspace = bubble.hasAttribute?.("data-tilt-only");
+    const update = bubble.hasAttribute?.("data-update-bubble");
     const hasGlareEffect = Boolean(glare || (tail && gradient) || bubble.dataset.tiltGlare === "true");
     const target = { x: 0, y: 0, scale: 1, glareX: 50, glareY: 50, tailX: 12, tailY: 8, tailGlareX: 50, tailGlareY: 50 };
     const current = { ...target };
@@ -4367,9 +4373,10 @@
     };
     const handleMove = (event) => {
       if (event.pointerType === "touch" || reducedMotion?.matches) return;
-      if (workspace && (bubble.matches(":focus-within") || event.target?.closest?.(
-        "button, input, select, [tabindex], .b-controls, .b-model-catalog__toolbar, .b-model-catalog__list",
-      ))) {
+      if ((update && event.target?.closest?.(".turbo-update-bubble__actions")) ||
+        (workspace && (bubble.matches(":focus-within") || event.target?.closest?.(
+          "button, input, select, [tabindex], .b-controls, .b-model-catalog__toolbar, .b-model-catalog__list",
+        )))) {
         lastPointer = null;
         reset();
         return;
@@ -4380,7 +4387,7 @@
     };
     document.addEventListener("pointermove", handleMove, { passive: true });
     document.addEventListener("pointerleave", reset, { passive: true });
-    if (workspace) bubble.addEventListener("focusin", reset);
+    if (workspace || update) bubble.addEventListener("focusin", reset);
     reducedMotion?.addEventListener?.("change", () => {
       if (reducedMotion.matches) { reset(); bubble.style.transform = "none"; }
       else if (lastPointer && inside(lastPointer.x, lastPointer.y)) applyPointer(lastPointer.x, lastPointer.y);
@@ -4493,7 +4500,35 @@
     });
   }
 
+  // Keep the select as the source of truth for native and icon-based filters.
+  function bindFilterReset(select, label, initial = select.value) {
+    const wrap = document.createElement("span");
+    wrap.className = "turbo-filter";
+    const reset = document.createElement("button");
+    reset.type = "button";
+    reset.className = "turbo-filter-clear";
+    reset.title = "重置" + label + "筛选";
+    reset.setAttribute("aria-label", reset.title);
+    reset.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8m0-8-8 8"/></svg>';
+    select.before(wrap);
+    wrap.append(select, reset);
+    const sync = () => {
+      reset.hidden = select.value === initial;
+      wrap.classList.toggle("is-filtered", !reset.hidden);
+    };
+    reset.addEventListener("click", () => {
+      if (select.disabled) return;
+      select.value = initial;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+      (wrap.querySelector('[role="combobox"]') || select).focus({ preventScroll: true });
+    });
+    select.addEventListener("change", sync);
+    sync();
+    return sync;
+  }
+
   function init() {
+    all("select[data-reset-label]").forEach((select) => bindFilterReset(select, select.dataset.resetLabel));
     all("[data-copy-route]").forEach(bindRouteCopy);
     bindImagePreferences();
     window.matchMedia?.("(prefers-reduced-motion: reduce)")?.addEventListener?.("change", (event) => {
@@ -4501,7 +4536,7 @@
       stopTabMotion($(".turbo-shell"));
     });
     window.TurboCatalogDifferences?.bind({
-      dialog: $("#catalog-differences-dialog"), invoke, getModels: catalogModels, getDraft: catalogReviewDraft,
+      dialog: $("#catalog-differences-dialog"), bindFilterReset, invoke, getModels: catalogModels, getDraft: catalogReviewDraft,
       onSaved(catalog, count) {
         catalogMutationVersion += 1;
         editorDraft = null; editorOriginal = null; editorDraftKey = "";
@@ -4509,11 +4544,11 @@
         const previousModels = state.catalog.models;
         state.catalog = catalog;
         catalogDraft = draft ? mergeSavedModelIntoListDraft(catalog.models, draft, previousModels) : null;
-        modelCatalogActionMessage = "已保存 " + count + " 项差异选择。";
+        catalogSaved("已保存 " + count + " 项差异选择。");
         renderState();
       },
     });
-    routing = window.TurboAgents?.bind({ invoke, candidateRow, openModelEditor, renderCodexAction, onAgentsReady() {
+    routing = window.TurboAgents?.bind({ invoke, bindFilterReset, candidateRow, openModelEditor, renderCodexAction, onAgentsReady() {
       // The traffic snapshot and app inventory arrive independently at startup.
       liveStreamHydrated = false;
       renderState({ animateNew: false });
