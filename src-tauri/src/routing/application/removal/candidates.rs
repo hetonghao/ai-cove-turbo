@@ -18,6 +18,8 @@ pub(crate) struct CandidateRemovalPreview {
 struct AgentPreview {
     models: BTreeSet<String>,
     blocked: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issue: Option<String>,
     files: BTreeSet<PathBuf>,
     client: bool,
     release: bool,
@@ -145,10 +147,24 @@ impl Manager {
         let mut agents = BTreeMap::new();
         let mut changes = Vec::new();
         for agent in Agent::ALL.into_iter().filter(|a| a.available_in_release()) {
-            let (preview, plans) = self.candidate_changes(agent, &selected)?;
-            if !preview.models.is_empty() || !preview.blocked.is_empty() {
-                agents.insert(agent, preview);
-                changes.extend(plans);
+            match self.candidate_changes(agent, &selected) {
+                Ok((preview, plans)) => {
+                    if !preview.models.is_empty() || !preview.blocked.is_empty() {
+                        agents.insert(agent, preview);
+                        changes.extend(plans);
+                    }
+                }
+                // Individually safe edits can conflict in combination. Do not
+                // issue a write plan for this client, even for its other sources.
+                Err(reason) => {
+                    agents.insert(
+                        agent,
+                        AgentPreview {
+                            issue: Some(reason),
+                            ..AgentPreview::default()
+                        },
+                    );
+                }
             }
         }
         self.removal = Some(PendingRemoval::Candidates {

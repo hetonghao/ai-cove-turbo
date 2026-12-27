@@ -2,6 +2,7 @@
 //! Port of the block editor in `omp_config.rs`, the profile splicer in `dsh_config.rs`
 //! and the section locator in `hermes_config.rs`. The caller verifies the whole result.
 use serde_json::Value;
+use std::collections::BTreeSet;
 use yaml_serde::Value as Yaml;
 
 type Result<T> = std::result::Result<T, String>;
@@ -218,26 +219,36 @@ fn edit_mcode_options(block: &[&str], previous: &Value, next: &Value) -> Option<
     if patched == *next {
         return Some(result);
     }
-    // A single removed model may refer to an anchor in a different model.
-    // Preserve the rest of the block byte for byte. The caller reparses the
-    // entire YAML, so deleting an anchor still used elsewhere is rejected.
+    // Remove all selected blocks in one pass. The caller reparses the complete
+    // result, so aliases can be removed together with their anchor, but no
+    // surviving alias can be left dangling.
     let models = patched.get_mut("models")?.as_object_mut()?;
     let kept = next.get("models")?.as_object()?;
-    if kept.is_empty() || models.len() != kept.len() + 1 {
+    let mut removed = BTreeSet::new();
+    models.retain(|id, _| {
+        let keep = kept.contains_key(id);
+        if !keep {
+            removed.insert(id.clone());
+        }
+        keep
+    });
+    if removed.is_empty() || patched != *next {
         return None;
     }
-    let id = models.keys().find(|k| !kept.contains_key(*k))?.clone();
-    models.shift_remove(&id);
-    if patched != *next {
-        return None;
-    }
-    remove_mcode_model(&result, field_indent?, &id)
+    remove_mcode_models(&result, field_indent?, removed, kept.is_empty())
 }
 
-fn remove_mcode_model(block: &str, field_indent: usize, id: &str) -> Option<String> {
+fn remove_mcode_models(
+    block: &str,
+    field_indent: usize,
+    mut removed: BTreeSet<String>,
+    empty: bool,
+) -> Option<String> {
     let mut in_models = false;
     let mut model_indent = None;
-    let mut remove: Option<std::ops::Range<usize>> = None;
+    let mut skip_children = false;
+    let mut output = String::with_capacity(block.len());
+    let mut copied = 0;
     let mut offset = 0;
     for line in block.split_inclusive('\n') {
         let start = offset;
@@ -247,22 +258,30 @@ fn remove_mcode_model(block: &str, field_indent: usize, id: &str) -> Option<Stri
             continue;
         }
         let indent = line.len() - content.len();
-        if let Some(range) = &mut remove {
-            if indent <= model_indent? {
-                break;
-            }
-            range.end = offset;
-        } else if indent == field_indent {
+        if skip_children && indent > model_indent? {
+            copied = offset;
+            continue;
+        }
+        skip_children = false;
+        if indent == field_indent {
             in_models = content.split('#').next()?.trim_end() == "models:";
         } else if in_models
             && indent == *model_indent.get_or_insert(indent)
-            && mapping_key(content).ok()? == id
+            && removed.remove(&mapping_key(content).ok()?)
         {
-            remove = Some(start..offset);
+            output.push_str(block.get(copied..start)?);
+            if empty && removed.is_empty() {
+                output.push_str(line.get(..indent)?);
+                output.push_str("{}\n");
+            }
+            copied = offset;
+            skip_children = true;
         }
     }
-    let mut output = block.to_owned();
-    output.replace_range(remove?, "");
+    if !removed.is_empty() {
+        return None;
+    }
+    output.push_str(block.get(copied..)?);
     Some(output)
 }
 

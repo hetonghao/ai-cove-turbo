@@ -587,7 +587,7 @@
       await reload(message);
     }
     function candidateRemovalRow(app, change, rows) {
-      const { models, blocked, files, client: native, release } = change;
+      const { models, blocked, files, client: native, release, issue } = change;
       const removable = rows.filter((row) => models.includes(row.rawModelId));
       const selected = removable.map((row) => row.rawModelId).join("、");
       const protectedModels = Object.entries(blocked).map(([name, reason]) =>
@@ -597,7 +597,10 @@
       if (app.visible === false) notes.push("已在列表中隐藏");
       if (native) notes.push(app.id === "codex" ? "从 Codex 可选列表隐藏，保留模型定义" : "包含客户端原有配置");
       if (release) notes.push("移除最后一个模型后，解除对应分配并恢复原配置");
-      const details = files.length
+      const details = issue
+        ? `<p>这组模型无法一起安全移除。可减少勾选数量后重试，也可继续删除候选。</p>
+          <details><summary>查看原因</summary><code>${esc(issue)}</code></details>`
+        : files.length
         ? `<details><summary>查看 ${files.length} 个配置文件</summary>${files.map((file) => `<code>${esc(file)}</code>`).join("")}</details>`
         : "";
       return `<section class="rt-delete-agent">
@@ -695,7 +698,7 @@
       dismissNotice();
       const row = item ? list.recoverEfforts(item, usageIndex) : {};
       const id = copy ? null : row.candidateId;
-      const model = {
+      const model = item ? {
         slug: copy ? "" : row.rawModelId || "",
         displayName: row.displayName || "",
         description: row.description || "",
@@ -704,7 +707,7 @@
         inputModalities: row.inputModalities || [],
         supportedReasoningLevels: (row.reasoningLevels || []).map((effort) => ({ effort })),
         defaultReasoningLevel: row.reasoning || null,
-      };
+      } : null;
       const revision = state.catalog.revision;
       openModelEditor(model, copy ? "copy" : id ? "edit" : "create", row.candidateId, async (draft) => {
         const next = {
@@ -1990,7 +1993,7 @@
       ui(`[data-pick="${pick}"]`, catalog)?.focus({ preventScroll: true });
     });
     function reorder(id, before) {
-      if (!before || id === before) return;
+      if (selecting || !before || id === before) return;
       void run(async () => {
         await save(list.move(state.catalog.models, id, before), "候选顺序已保存。");
         ui(`[data-move="${id}"]`, catalog)?.focus();

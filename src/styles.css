@@ -718,14 +718,14 @@ h2 {
   stroke-width: 1.7;
 }
 
-.b-model-row__drag:hover,
+.b-model-row__drag:enabled:hover,
 .b-model-row__drag:focus-visible {
   border-color: var(--b-accent);
   color: var(--b-accent);
   background: var(--b-accent-soft);
 }
 
-.b-model-row__drag:active {
+.b-model-row__drag:enabled:active {
   cursor: grabbing;
   transform: scale(0.96);
 }
@@ -5947,8 +5947,12 @@ body[data-active-tab="config"][data-config-view="catalog"] #panel-config .b-mode
 
 .b-model-editor__efforts {
   display: grid;
-  grid-template-columns: repeat(7, minmax(0, 1fr));
+  grid-template-columns: repeat(var(--effort-columns, 7), minmax(0, 1fr));
   gap: 8px;
+}
+
+[data-model-editor][data-mode="create"] [data-model-efforts] {
+  --effort-columns: 6;
 }
 
 .b-model-editor__inputs {
@@ -7463,16 +7467,6 @@ body[data-active-tab="config"][data-config-view="catalog"] #panel-config .b-mode
     grid-template-columns: 30px minmax(0, 1fr) max-content;
     gap: 6px;
     padding-inline: 8px;
-  }
-  body[data-active-tab="config"][data-config-view="catalog"] #panel-config .b-model-row:has([data-pick]) {
-    padding-inline: 6px;
-    gap: 4px;
-  }
-  body[data-active-tab="config"][data-config-view="catalog"] #panel-config .b-model-row__actions:has([data-pick]) {
-    gap: 2px;
-  }
-  body[data-active-tab="config"][data-config-view="catalog"] #panel-config [data-pick] ~ button {
-    padding-inline: 2px;
   }
 }
 

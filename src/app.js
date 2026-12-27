@@ -1448,9 +1448,10 @@
 
   // Both lists use the same row. The data attributes keep their actions and storage independent.
   function modelListRow({ model, modelLabel, context, sourceMarkup, confirmationClass = "", rowData,
-    handleData, status = "", badge, beforeEdit = "", editData, copyData, afterCopy }) {
+    handleData, status = "", badge, pick = "", beforeEdit = "", editData, copyData, afterCopy }) {
     const label = escapeHtml(modelLabel);
-    return `<article class="b-model-row" draggable="false" ${rowData}><button class="b-model-row__drag" type="button" ${handleData} aria-label="拖动 ${label} 调整优先级" title="拖动调整优先级"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="6" r="1.5"/><circle cx="16" cy="6" r="1.5"/><circle cx="8" cy="12" r="1.5"/><circle cx="16" cy="12" r="1.5"/><circle cx="8" cy="18" r="1.5"/><circle cx="16" cy="18" r="1.5"/></svg></button><span class="b-model-row__copy"><span class="b-model-row__identity">${status}<strong>${label}</strong>${modelSlugMarkup(model, modelLabel)}</span><span class="b-model-row__details${confirmationClass}"><span>${escapeHtml(context)}</span>${sourceMarkup}</span>${badge}</span><span class="b-model-row__actions">${beforeEdit}<button class="b-model-row__edit" type="button" ${editData} aria-label="编辑 ${label}">编辑</button><button class="b-model-row__copy-action" type="button" ${copyData} aria-label="复制 ${label}">复制</button>${afterCopy}</span></article>`;
+    const actions = pick || `${beforeEdit}<button class="b-model-row__edit" type="button" ${editData} aria-label="编辑 ${label}">编辑</button><button class="b-model-row__copy-action" type="button" ${copyData} aria-label="复制 ${label}">复制</button>${afterCopy}`;
+    return `<article class="b-model-row" draggable="false" ${rowData}><button class="b-model-row__drag" type="button" ${handleData} aria-label="拖动 ${label} 调整优先级" title="拖动调整优先级"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="6" r="1.5"/><circle cx="16" cy="6" r="1.5"/><circle cx="8" cy="12" r="1.5"/><circle cx="16" cy="12" r="1.5"/><circle cx="8" cy="18" r="1.5"/><circle cx="16" cy="18" r="1.5"/></svg></button><span class="b-model-row__copy"><span class="b-model-row__identity">${status}<strong>${label}</strong>${modelSlugMarkup(model, modelLabel)}</span><span class="b-model-row__details${confirmationClass}"><span>${escapeHtml(context)}</span>${sourceMarkup}</span>${badge}</span><span class="b-model-row__actions">${actions}</span></article>`;
   }
 
   function candidateRow({ item, position, endpoint, usage, pick }) {
@@ -1464,8 +1465,8 @@
       model, modelLabel, context, badge: usage,
       sourceMarkup: `<span class="rt-endpoint" title="${escapeHtml(endpoint)}">${item.apiFormat === "openai_chat" ? "Chat" : escapeHtml(endpoint)}</span>${capability}`,
       rowData: `data-candidate="${id}"`,
-      handleData: `data-move="${id}" data-index="${position}" aria-keyshortcuts="ArrowUp ArrowDown"`,
-      beforeEdit: pick,
+      handleData: pick ? "disabled" : `data-move="${id}" data-index="${position}" aria-keyshortcuts="ArrowUp ArrowDown"`,
+      pick,
       editData: `data-rt="edit" data-id="${id}"`,
       copyData: `data-rt="copy" data-id="${id}"`,
       afterCopy: `<button class="b-model-row__delete" type="button" data-rt="remove" data-id="${id}" aria-label="移除 ${label}" title="移除 ${label}">${modelTrashIcon()}</button>`,
@@ -1707,7 +1708,16 @@
       source.textContent = "来源：用户";
       source.dataset.source = "用户";
     }
-    if (key === "slug") syncEditorName();
+    if (key === "slug") {
+      syncEditorName();
+      if (candidateSave && editorMode === "create" && !editorTouchedFields.has("apiFormat")) {
+        setEditorField("apiFormat", defaultCandidateEndpoint(target.value));
+      }
+    }
+  }
+
+  function defaultCandidateEndpoint(id) {
+    return /^gpt-/i.test(id.trim()) ? "openai_responses" : "openai_chat";
   }
 
   function syncEditorName() {
@@ -1734,6 +1744,19 @@
   }
 
   function createModelDraft() {
+    const supportedReasoningLevels = ["low", "medium", "high", "xhigh"].map((effort) => ({ effort, description: "" }));
+    if (candidateSave) {
+      return {
+        slug: "",
+        displayName: "",
+        description: "",
+        contextWindow: 512_000,
+        apiFormat: defaultCandidateEndpoint(""),
+        inputModalities: [...DEFAULT_MODEL_CAPABILITIES.inputModalities],
+        supportedReasoningLevels,
+        defaultReasoningLevel: null,
+      };
+    }
     return {
       slug: "",
       displayName: "",
@@ -1746,7 +1769,7 @@
       autoCompactTokenLimit: Math.floor(MODEL_CONTEXT_DEFAULT * 0.9),
       truncationPolicy: "auto",
       inputModalities: ["text", "image"],
-      supportedReasoningLevels: [{ effort: "low", description: "" }, { effort: "medium", description: "" }, { effort: "high", description: "" }, { effort: "xhigh", description: "" }],
+      supportedReasoningLevels,
       defaultReasoningLevel: "high",
       supportsReasoningSummaryParameter: false,
       defaultReasoningSummary: "none",
@@ -1900,7 +1923,10 @@
     if (!container) return;
     const selected = new Set((editorDraft?.supportedReasoningLevels || []).map((level) => level.effort));
     const custom = [...selected].filter((effort) => !MODEL_REASONING_OPTIONS.includes(effort));
-    const options = MODEL_REASONING_OPTIONS.map((effort) => '<label><input type="checkbox" data-model-field="model-effort" data-model-effort="' + escapeHtml(effort) + '"' + (selected.has(effort) ? " checked" : "") + ' /> <span>' + escapeHtml(effort) + "</span></label>").join("");
+    const options = MODEL_REASONING_OPTIONS.map((effort) => {
+      if (editorMode === "create" && effort === "minimal") return "";
+      return '<label><input type="checkbox" data-model-field="model-effort" data-model-effort="' + escapeHtml(effort) + '"' + (selected.has(effort) ? " checked" : "") + ' /> <span>' + escapeHtml(effort) + "</span></label>";
+    }).join("");
     const preserved = custom.length ? '<small class="b-model-editor__preserved-efforts">同时保留上游提供的 ' + escapeHtml(custom.join("、")) + "</small>" : "";
     container.innerHTML = options + preserved;
   }

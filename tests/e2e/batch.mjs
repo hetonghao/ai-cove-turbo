@@ -56,7 +56,52 @@ export async function checkBatch(page, snap) {
   assert.equal(await page.evaluate(() => window.agentTest.authorizations), 2);
   await page.keyboard.press("Escape");
 
+  // The same three IDs as the reported MiniMax preview. A failed client
+  // remains read-only while other clients can still be selected.
+  await page.evaluate(() => {
+    const provider = window.agentTest.routing.agents.find((a) => a.id === "mcode").native.providers[0];
+    provider.models.push("gpt-6.2-sol", "gpt-6.2-astra");
+    window.agentTest.previewIssue = "mcode";
+  });
   await button("批量操作").click();
+  for (const model of ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"]) await pick(model).check();
+  await button("删除选定模型").click();
+  await sync("MiniMax Code").waitFor();
+  assert.ok(await sync("MiniMax Code").isDisabled());
+  assert.ok(await sync("Pi").isChecked());
+  assert.ok(await button("确认删除").isEnabled());
+  assert.equal(await read("[data-routing-notice]").isVisible(), false);
+  await dialog.getByText(/可减少勾选数量/).waitFor();
+  await capture("protected-client");
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => { window.agentTest.previewIssue = null; });
+  await button("删除选定模型").click();
+  await sync("MiniMax Code").waitFor();
+  assert.ok(await sync("MiniMax Code").isChecked());
+  assert.ok(await button("确认删除").isEnabled());
+  assert.equal(await calls("apply_candidate_removal"), 0);
+  await capture("minimax-preview");
+  await page.keyboard.press("Escape");
+  await button("取消").click();
+  await page.evaluate(() => {
+    window.agentTest.routing.agents.find((a) => a.id === "mcode").native.providers[0].models.splice(-2);
+  });
+  assert.equal(await read('[data-candidate] [data-rt="edit"]').count(), 12);
+  assert.equal(await read('[data-candidate] [data-move]:enabled').count(), 12);
+
+  await button("批量操作").click();
+  const rows = read("[data-candidate]");
+  assert.equal(await rows.locator('[data-rt="edit"], [data-rt="copy"], [data-rt="remove"]').count(), 0);
+  assert.equal(await rows.locator(".b-model-row__drag:disabled").count(), await rows.count());
+  assert.ok(await rows.evaluateAll((items) => items.every((row) => {
+    const checkbox = row.querySelector("[data-pick]").getBoundingClientRect();
+    return Math.abs(row.getBoundingClientRect().right - checkbox.right) < 16;
+  })));
+  const handle = rows.first().locator(".b-model-row__drag");
+  await handle.dispatchEvent("keydown", { key: "ArrowDown", bubbles: true });
+  await handle.dispatchEvent("pointerdown", { button: 0, pointerId: 11 });
+  await rows.nth(1).dispatchEvent("pointerup", { pointerId: 11 });
+  assert.equal(await calls("save_candidates"), 0);
   assert.ok(await button("应用到智能体").isDisabled());
   assert.ok(await button("删除选定模型").isDisabled());
   await pick("gpt-6-luna").check();
@@ -122,4 +167,48 @@ export async function checkBatch(page, snap) {
   await capture("management");
   await button("取消").click();
   assert.equal(await calls("save_visible_agents"), 0);
+  await read('[role="tab"][data-config-view="catalog"]').click();
+  await checkNewCandidate(page, capture);
+}
+
+async function checkNewCandidate(page, capture) {
+  const button = (name) => page.getByRole("button", { name, exact: true });
+  const editor = page.locator("[data-model-editor]");
+  const id = editor.locator('[name="rawModelId"]');
+  const api = editor.locator('[name="apiFormat"]');
+  const windowSize = editor.locator('[name="contextWindow"]');
+  const efforts = () => editor.locator("[data-model-effort]:checked").evaluateAll((boxes) => boxes.map((b) => b.dataset.modelEffort));
+  const defaults = ["low", "medium", "high", "xhigh"];
+  await button("添加模型").click();
+  assert.equal(await editor.locator('[data-model-effort="minimal"]').count(), 0);
+  assert.deepEqual(await efforts(), defaults);
+  assert.equal(await editor.locator('[data-model-field="reasoning-effort"]').inputValue(), "");
+  assert.equal(await windowSize.inputValue(), "512000");
+  assert.equal(await editor.locator('[data-model-context-preset="512000"]').getAttribute("aria-pressed"), "true");
+  assert.equal(await api.inputValue(), "openai_chat");
+  await capture("add-defaults");
+  await id.fill("GPT-6.3-test");
+  assert.equal(await api.inputValue(), "openai_responses");
+  await id.fill("other-gpt-test");
+  assert.equal(await api.inputValue(), "openai_chat");
+  await api.selectOption("anthropic");
+  await id.fill("gpt-manual");
+  assert.equal(await api.inputValue(), "anthropic");
+  await button("撤销修改").click();
+  assert.equal(await api.inputValue(), "openai_chat");
+  await id.fill("gpt-test");
+  assert.equal(await api.inputValue(), "openai_responses");
+  await capture("add-gpt");
+  await button("保存候选").click();
+  await editor.waitFor({ state: "hidden" });
+  const saved = await page.evaluate(() => window.agentTest.routing.catalog.models.at(-1));
+  assert.equal(saved.contextWindow, 512000);
+  assert.equal(saved.apiFormat, "openai_responses");
+  assert.deepEqual(saved.reasoningLevels, defaults);
+  await button("复制 deepseek-v4.1-flash").click();
+  await id.fill("gpt-copy");
+  assert.equal(await api.inputValue(), "openai_chat");
+  assert.equal(await windowSize.inputValue(), "128000");
+  assert.deepEqual(await efforts(), []);
+  await button("取消").click();
 }

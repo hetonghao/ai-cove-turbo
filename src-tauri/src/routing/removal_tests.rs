@@ -600,6 +600,122 @@ fn previously_selected_model_remains_protected_while_a_manual_default_masks_it()
 }
 
 #[test]
+fn batch_minimax_preview_removes_only_selected_blocks_after_confirmation() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let file = ".minimax/config.yaml";
+    let source = r"custom_provider:
+  mine:
+    api: openai-completions
+    options:
+      baseURL: 'https://api.ai-cove.com/v1' # keep
+      apiKey: sk-fixture-only
+    models:
+      gpt-6.2-astra:
+        input: &types [text, image]
+      # keep between models
+      untouched: {custom: 1}
+      'gpt-6.2-sol':
+        input: [text, image]
+      last: {} # preserve
+future: true
+";
+    put(home, file, source)?;
+    let mut app = prepared(home)?;
+    let ids = ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"];
+    let models = ids
+        .iter()
+        .map(|id| Candidate::from_entry(PRESET, id, &Value::Null, "manual"))
+        .collect();
+    app.save_candidates(app.state().catalog.revision, models)?;
+    app.auto_connect(false, false);
+    let before = fs::read(home.join(file))?;
+    let preview = deleting(&mut app, &ids)?;
+    assert_eq!(
+        json!(preview)["agents"]["mcode"]["models"],
+        json!(["gpt-6.2-astra", "gpt-6.2-sol"])
+    );
+    assert_eq!(fs::read(home.join(file))?, before);
+    assert_eq!(app.state().catalog.models.len(), 3);
+    confirm(&mut app, &preview, &[Agent::Mcode])?;
+    assert!(app.state().catalog.models.is_empty());
+    app.shutdown()?;
+    let expected = source
+        .replace(
+            "      gpt-6.2-astra:\n        input: &types [text, image]\n",
+            "",
+        )
+        .replace("      'gpt-6.2-sol':\n        input: [text, image]\n", "");
+    assert_eq!(fs::read_to_string(home.join(file))?, expected);
+    Ok(())
+}
+
+#[test]
+fn batch_minimax_unrenderable_combination_keeps_other_clients_selectable() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let file = ".minimax/config.yaml";
+    // Each model can be removed alone. Removing both would orphan the alias.
+    let source = r"custom_provider:
+  mine:
+    api: openai-completions
+    options:
+      baseURL: https://api.ai-cove.com/v1
+    models:
+      writer: {input: &types [text]}
+      reviewer: {input: &types [text]}
+      keep: {input: *types}
+";
+    put(home, file, source)?;
+    put(
+        home,
+        ".pi/agent/models.json",
+        r#"{"providers":{"cove":{"baseUrl":"https://api.ai-cove.com/v1","models":[{"id":"writer"},{"id":"keep"}]}}}"#,
+    )?;
+    let mut app = prepared(home)?;
+    for model in ["writer", "reviewer"] {
+        app.preview_model_removal(Agent::Mcode, model, None)?;
+    }
+    let preview = deleting(&mut app, &["writer", "reviewer"])?;
+    let agents = &json!(preview)["agents"];
+    assert_eq!(agents["mcode"]["models"], json!([]));
+    assert!(agents["mcode"]["issue"].is_string());
+    assert_eq!(agents["mcode"]["files"], json!([]));
+    assert_eq!(agents["pi"]["models"], json!(["writer"]));
+    assert_eq!(fs::read_to_string(home.join(file))?, source);
+    assert!(confirm(&mut app, &preview, &[Agent::Mcode]).is_err());
+    let preview = deleting(&mut app, &["writer", "reviewer"])?;
+    confirm(&mut app, &preview, &[Agent::Pi])?;
+    assert_eq!(fs::read_to_string(home.join(file))?, source);
+    assert_eq!(configured_models(&app, Agent::Pi, false)?, ["keep"]);
+    assert!(app.state().catalog.models.is_empty());
+    Ok(())
+}
+
+#[test]
+fn batch_minimax_can_remove_an_anchor_and_its_last_alias_together() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let file = ".minimax/config.yaml";
+    let source = "custom_provider:\n  mine:\n    api: openai-completions\n    options:\n      baseURL: https://api.ai-cove.com/v1\n    models: # keep the section\n      writer: {input: &types [text]}\n      reviewer: {input: *types}\n    extra: true\n".replace('\n', "\r\n");
+    put(home, file, &source)?;
+    let mut app = prepared(home)?;
+    let preview = deleting(&mut app, &["writer"])?;
+    assert_eq!(json!(preview)["agents"]["mcode"]["models"], json!([]));
+    let preview = deleting(&mut app, &["writer", "reviewer"])?;
+    assert_eq!(fs::read_to_string(home.join(file))?, source);
+    confirm(&mut app, &preview, &[Agent::Mcode])?;
+    assert_eq!(
+        fs::read_to_string(home.join(file))?,
+        source.replace(
+            "      writer: {input: &types [text]}\r\n      reviewer: {input: *types}\r\n",
+            "      {}\r\n",
+        )
+    );
+    Ok(())
+}
+
+#[test]
 fn removing_a_minimax_model_keeps_shared_yaml_definitions_roles_and_comments() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let home = tmp.path();

@@ -374,13 +374,14 @@ test("模型候选共用一份清单和编辑表单，保留紧凑行、拖拽�
   assert.match(css, /@media \(min-width: 721px\) and \(max-width: 900px\)\s*\{[\s\S]*?\.b-model-catalog__list\s*\{[\s\S]*?max-block-size:\s*calc\(92px \* 4 \+ 7px \* 3 \+ 22px\);/);
   assert.match(css, /@media \(max-width: 720px\)\s*\{[\s\S]*?\.b-model-catalog__list\s*\{[\s\S]*?max-block-size:\s*calc\(97px \* 8 \+ 7px \* 7 \+ 22px\);/);
   assert.match(css, /\.b-model-catalog--wide\s*\{[\s\S]*?width:\s*auto;/);
-  assert.match(css, /\.b-model-row__drag:hover[\s\S]*?color:\s*var\(--b-accent\);/);
+  assert.match(css, /\.b-model-row__drag:enabled:hover[\s\S]*?color:\s*var\(--b-accent\);/);
   assert.match(css, /\.b-model-row\.is-dragging\s*\{[\s\S]*?transform:\s*translateY\(var\(--turbo-model-drag-offset\)\) scale\(var\(--turbo-model-drag-scale\)\)[\s\S]*?box-shadow:/);
   assert.match(css, /\.b-model-row\.is-drop-target\s*\{[\s\S]*?border-color:\s*var\(--b-accent\)[\s\S]*?transform:\s*scale\(var\(--turbo-model-drop-scale\)\)[\s\S]*?box-shadow:/);
   assert.match(css, /\.b-model-row\.is-dragging::after[\s\S]*?border:\s*1px dashed/);
   assert.match(css, /\.b-model-row\.is-drop-target::after[\s\S]*?border:\s*2px dashed var\(--b-accent\)/);
   assert.doesNotMatch(css, /\.b-model-catalog__list\s*\{[^}]*overflow:\s*visible;/);
-  assert.match(css, /\.b-model-editor__efforts\s*\{[^}]*grid-template-columns:\s*repeat\(7, minmax\(0, 1fr\)\)/);
+  assert.match(css, /\.b-model-editor__efforts\s*\{[^}]*grid-template-columns:\s*repeat\(var\(--effort-columns, 7\), minmax\(0, 1fr\)\)/);
+  assert.match(css, /\[data-mode="create"\] \[data-model-efforts\]\s*\{\s*--effort-columns: 6;/);
   assert.match(css, /\.b-model-editor__efforts\s*\{[^}]*grid-template-columns:\s*repeat\(3, minmax\(0, 1fr\)\)/);
   assert.match(css, /\.b-model-editor__efforts label:has\(:focus-visible\)/);
   assert.match(css, /\.b-model-dialog__surface\s*\{[\s\S]*?block-size:\s*min\(760px, calc\(100dvh - 28px\)\);[\s\S]*?grid-template-rows:\s*auto minmax\(0, 1fr\) auto auto;/);
@@ -426,7 +427,8 @@ test("模型目录支持上游发现、编辑向导与完整能力字段", async
   assert.match(app, /MODEL_CONTEXT_DEFAULT = 275_000/);
   assert.match(app, /MODEL_REASONING_OPTIONS = \["minimal", "low", "medium", "high", "xhigh", "max", "ultra"\]/);
   assert.match(app, /function renderEditorEffortOptions[\s\S]*MODEL_REASONING_OPTIONS\.map/);
-  assert.match(app, /supportedReasoningLevels: \[\{ effort: "low", description: "" \}, \{ effort: "medium", description: "" \}, \{ effort: "high", description: "" \}, \{ effort: "xhigh", description: "" \}\]/);
+  assert.match(app, /supportedReasoningLevels = \["low", "medium", "high", "xhigh"\]\.map/);
+  assert.match(app, /editorMode === "create" && effort === "minimal"/);
   assert.match(app, /defaultReasoningLevel: "high"/);
   assert.match(app, /effectiveContextWindowPercent: 95/);
   assert.match(app, /truncationPolicy: "auto"/);

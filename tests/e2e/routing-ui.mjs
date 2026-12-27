@@ -388,6 +388,10 @@ export function install(mode) {
           for (const app of agents) {
             const linked = args.candidateIds.filter((id) => app.native?.providers.some((p) => p.models.includes(id)));
             if (!linked.length) continue;
+            if (window.agentTest.previewIssue === app.id) {
+              changes[app.id] = { models: [], blocked: {}, files: [], issue: "YAML 配置格式不兼容，已保留原文件" };
+              continue;
+            }
             const models = linked.filter((id) => id !== app.native.defaultModel);
             const blocked = linked.includes(app.native.defaultModel) ? { [app.native.defaultModel]: "默认模型或角色仍在使用这个模型。" } : {};
             changes[app.id] = { models, blocked, client: Boolean(models.length), release: false, files: models.length ? app.paths : [] };
