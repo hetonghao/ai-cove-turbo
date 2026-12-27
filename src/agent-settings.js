@@ -886,7 +886,6 @@
       const tabs = [
         ["configured", "已配置", configured.length],
         ["available", "可选模型", available.length],
-        ["chosen", "本次已选", 0],
       ];
       const tabList = tabs
         .map(
@@ -921,7 +920,7 @@
           problemText && !managed ? "AI Cove 密钥" : `<span>连接方式</span>${modeSwitch(app, managed)}`
         }</div>${agentKey(app)}</div>
         <div class="rt-model-tabs"><div role="tablist" aria-label="${esc(app.name)} 的模型">${tabList}</div>${addAll}</div>
-        <div class="rt-model-panes" style="--rt-choice-count:${available.length}">
+        <div class="rt-model-panes">
         <div id="rt-configured" role="tabpanel" aria-labelledby="rt-configured-tab" tabindex="0">
           ${assignments
             .filter((target) => target.problem)
@@ -936,12 +935,9 @@
         <div id="rt-available" role="tabpanel" aria-labelledby="rt-available-tab" tabindex="0">
           ${
             choices
-              ? `<p class="rt-select-note"></p>${choices}`
+              ? `<p class="rt-select-note">勾选要添加的模型，预览并确认后生效。</p>${choices}`
               : `<div class="rt-model-empty"><p>${hint}</p>${button("catalog", "前往模型候选")}</div>`
           }
-        </div>
-        <div id="rt-chosen" role="tabpanel" aria-labelledby="rt-chosen-tab" tabindex="0">
-          <p class="rt-select-note">取消勾选可将模型放回「可选模型」。</p>
         </div>
         </div>
         <span role="status" class="sr-only" data-managed-feedback></span>
@@ -952,6 +948,7 @@
         body,
         submit("下一步"),
         (form) => {
+          if (ui("#rt-available").inert) return;
           const ids = new Set(new FormData(form).getAll("chosen"));
           if (!ids.size) return;
           assign(
@@ -962,29 +959,15 @@
         app,
       );
       const controls = fields("[data-model-pane]");
-      const boxes = fields('[name="chosen"]');
-      const chosen = ui("#rt-chosen");
-      const options = ui("#rt-available");
-      const chosenTab = ui("#rt-chosen-tab");
       const next = ui('[type="submit"]');
       const finish = ui('footer [data-rt="close"]');
       const sync = () => {
-        const count = boxes.filter((box) => box.checked).length;
-        ui("#rt-available-tab span").textContent = available.length - count;
-        const note = options.querySelector(".rt-select-note");
-        if (note)
-          note.textContent =
-            count === available.length
-              ? "所有可选模型都已选中，可在「本次已选」中调整。"
-              : "勾选后移入「本次已选」，确认应用后生效。";
-        ui("#rt-chosen-tab span").textContent = count;
-        chosenTab.hidden = !count;
+        const count = fields('[name="chosen"]:checked').length;
         next.disabled = !count;
         next.textContent = count ? `下一步（${count}）` : "下一步";
-        return count;
       };
       const selectPane = (id) => {
-        const adding = id !== "configured";
+        const adding = id === "available";
         for (const control of controls) {
           const active = control.dataset.modelPane === id;
           control.setAttribute("aria-selected", String(active));
@@ -993,46 +976,21 @@
         }
         const bulk = ui('[data-rt="add-all-configured"]');
         if (bulk) bulk.hidden = adding;
-        finish.textContent = adding || !chosenTab.hidden ? "取消" : "完成";
-        next.hidden = (!adding && chosenTab.hidden) || !available.length;
+        finish.textContent = adding ? "取消" : "完成";
+        next.hidden = !adding || !available.length;
+        sync();
       };
-      for (const control of controls) {
+      controls.forEach((control, index) => {
         control.onclick = () => selectPane(control.dataset.modelPane);
         control.onkeydown = (event) => {
-          const visible = controls.filter((tab) => !tab.hidden);
-          const index = visible.indexOf(control);
-          const last = visible.length - 1;
-          const nextIndex = {
-            ArrowRight: index === last ? 0 : index + 1,
-            ArrowLeft: index ? index - 1 : last,
-            Home: 0,
-            End: last,
-          }[event.key];
+          const nextIndex = { ArrowRight: 1 - index, ArrowLeft: 1 - index, Home: 0, End: 1 }[event.key];
           if (!Number.isInteger(nextIndex)) return;
           event.preventDefault();
-          visible[nextIndex].click();
-          visible[nextIndex].focus();
+          controls[nextIndex].click();
+          controls[nextIndex].focus();
         };
-      }
-      for (const [index, box] of boxes.entries()) {
-        const row = box.closest("label");
-        if (box.checked) chosen.append(row);
-        box.onchange = () => {
-          const adjacent = row.nextElementSibling || row.previousElementSibling;
-          const destination = box.checked ? chosen : options;
-          const after = boxes.slice(index + 1).find((item) => item.checked === box.checked);
-          destination.insertBefore(row, after?.closest("label") || null);
-          const count = sync();
-          const remaining = adjacent?.querySelector("input");
-          if (remaining) remaining.focus({ preventScroll: true });
-          else {
-            selectPane(box.checked ? "chosen" : "available");
-            box.focus();
-          }
-          ui("[data-managed-feedback]").textContent = `本次已选 ${count} 个模型`;
-        };
-      }
-      sync();
+      });
+      for (const box of fields('[name="chosen"]')) box.onchange = sync;
       selectPane(selectedPane);
     }
     async function addConfigured(control) {

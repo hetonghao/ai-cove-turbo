@@ -809,9 +809,8 @@ body:not([data-active-tab="config"]) .rt-notice,
 .rt-model-panes {
   display: grid;
   grid-template: minmax(0, 1fr) / minmax(0, 1fr);
-  --rt-pane-limit: min(480px, 54dvh);
-  min-height: min(var(--rt-pane-limit), max(140px, calc(44px + var(--rt-choice-count) * 48px)));
-  max-height: var(--rt-pane-limit);
+  min-height: min(140px, 36dvh);
+  max-height: 480px;
   margin-inline: calc(0px - var(--rt-spacing));
 }
 .rt-model-panes > [role="tabpanel"] {
@@ -935,16 +934,13 @@ body:not([data-active-tab="config"]) .rt-notice,
   padding: 2px 6px;
 }
 .rt-dialog .rt-model-id code,
-.rt-dialog :is(#rt-available, #rt-chosen) code {
+.rt-dialog #rt-available code {
   color: var(--turbo-ink);
   font-size: var(--turbo-model-editor-label);
   min-width: 0;
 }
 .rt-model-panes .rt-pick:is(:hover, :focus-within) {
   background: var(--turbo-accent-soft);
-}
-.rt-dialog #rt-chosen .rt-pick code {
-  color: var(--rt-action);
 }
 .rt-configured :is(.rt-added, .rt-add-model) {
   text-align: center;

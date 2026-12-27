@@ -431,26 +431,26 @@ export async function exercise(page, mode, snap) {
     for (const id of ["gpt-6-sol", "gpt-6.2-astra"]) {
       await dialog.locator(`#rt-available input[value="${id}"]`).check();
     }
-    assert.deepEqual(
-      await rows("#rt-available"),
-      start.filter((id) => !["gpt-6-sol", "gpt-6.2-astra"].includes(id)),
-    );
-    assert.equal(await dialog.locator("#rt-available-tab span").innerText(), "6");
+    const checkedModels = () =>
+      dialog.locator("#rt-available input:checked").evaluateAll((boxes) => boxes.map((box) => box.value));
+    assert.equal(await dialog.locator("[data-model-pane]").count(), 2);
+    assert.deepEqual(await rows("#rt-available"), start);
+    assert.deepEqual(await checkedModels(), ["gpt-6.2-astra", "gpt-6-sol"]);
+    assert.equal(await dialog.locator("#rt-available-tab span").innerText(), "8");
+    assert.ok(await button("下一步（2）").isEnabled());
     assert.equal(await tabTop(), initialTop);
     await noOverflow();
     await snap("available");
-    await dialog.locator("#rt-available-tab").press("End");
-    assert.deepEqual(await rows("#rt-chosen"), ["gpt-6.2-astra", "gpt-6-sol"]);
-    await noOverflow();
-    await snap("chosen");
-    await dialog.locator("#rt-chosen input").first().uncheck();
-    assert.deepEqual(
-      await rows("#rt-available"),
-      start.filter((id) => id !== "gpt-6-sol"),
-    );
-    await dialog.locator("#rt-chosen input").uncheck();
+    await dialog.locator("#rt-available-tab").press("Home");
+    assert.equal(await dialog.locator("#rt-configured-tab").getAttribute("aria-selected"), "true");
+    assert.deepEqual(await rows(".rt-configured"), configured);
+    await dialog.locator("#rt-configured-tab").press("End");
+    assert.deepEqual(await checkedModels(), ["gpt-6.2-astra", "gpt-6-sol"]);
+    await dialog.locator('#rt-available input[value="gpt-6.2-astra"]').uncheck();
+    assert.deepEqual(await checkedModels(), ["gpt-6-sol"]);
+    assert.ok(await button("下一步（1）").isEnabled());
+    await dialog.locator('#rt-available input[value="gpt-6-sol"]').uncheck();
     assert.deepEqual(await rows("#rt-available"), start);
-    assert.ok(await dialog.locator("#rt-chosen-tab").isHidden());
     assert.ok(await button("下一步").isDisabled());
     for (const id of ["gpt-6-sol", "gpt-6.2-astra"]) {
       await dialog.locator(`#rt-available input[value="${id}"]`).check();
@@ -805,14 +805,11 @@ export async function exercise(page, mode, snap) {
     assert.equal(await dialog.locator("[name=chosen]").count(), 1);
     assert.equal(await dialog.locator("[name=chosen]").getAttribute("value"), "reviewer");
     await dialog.locator("[name=chosen]").check();
-    assert.equal(await dialog.locator("#rt-available input").count(), 0);
-    assert.equal(await dialog.locator("#rt-chosen input:checked").count(), 1);
-    assert.equal(await dialog.locator("#rt-chosen-tab").getAttribute("aria-selected"), "true");
-    assert.equal(await dialog.locator("#rt-available-tab span").innerText(), "0");
-    await dialog.locator("#rt-chosen input").uncheck();
-    assert.equal(await dialog.locator("#rt-available input").count(), 1);
-    assert.equal(await dialog.locator("#rt-chosen-tab").isVisible(), false);
-    await dialog.locator("#rt-available input").check();
+    assert.equal(await dialog.locator("[data-model-pane]").count(), 2);
+    assert.equal(await dialog.locator("#rt-available input:checked").count(), 1);
+    assert.equal(await dialog.locator("#rt-available-tab").getAttribute("aria-selected"), "true");
+    assert.equal(await dialog.locator("#rt-available-tab span").innerText(), "1");
+    assert.ok(await button("下一步（1）").isEnabled());
     await noOverflow();
     await snap("pi-available");
     await dialog.locator("[type=submit]").click();
