@@ -260,7 +260,6 @@
                   <small>稍后可在「运行偏好」中设置密钥。</small>
                 </form>
               </section>
-              <div class="rt-notice" data-routing-notice role="status" hidden></div>
               <div id="config-view-panel-settings" class="b-config-view" data-config-view-panel="settings" role="tabpanel" aria-labelledby="config-view-settings">
             <article class="b-popover b-popover--wide turbo-tilt-bubble" data-tilt-only>
               <div class="b-config-layout">
@@ -440,7 +439,10 @@
                       </div>
                       <div class="b-model-editor__identity" data-candidate-fields>
                         <label class="b-model-editor__field"><span>API 端点</span><select name="apiFormat" data-model-field="apiFormat"></select></label>
-                        <label class="b-model-editor__field"><span>输入类型</span><input name="inputs" data-model-field="inputs" placeholder="text, image" spellcheck="false" autocomplete="off" /></label>
+                        <div class="b-model-editor__field">
+                          <span id="model-input-label">输入类型</span>
+                          <div class="b-model-editor__efforts b-model-editor__inputs" data-model-inputs role="group" aria-labelledby="model-input-label"></div>
+                        </div>
                       </div>
                       <div class="b-model-editor__field">
                         <span><label for="model-context-window">上下文窗口</label> <small data-model-source-for="contextWindow"></small></span>
@@ -460,14 +462,16 @@
                         </div>
                         <p class="b-model-editor__hint" id="model-compact-hint" data-model-compact-hint aria-live="polite"></p>
                       </div>
-                      <div class="b-model-editor__field">
-                        <span>支持的思考强度 <small data-model-source-for="supportedReasoningLevels"></small></span>
+                      <div class="b-model-editor__field b-model-editor__reasoning">
+                        <div class="b-model-editor__reasoning-header">
+                          <span>支持的思考强度 <small data-model-source-for="supportedReasoningLevels"></small></span>
+                          <label class="b-model-editor__default"><span>默认 <small data-model-source-for="defaultReasoningLevel"></small></span><select aria-label="默认思考强度" data-model-field="reasoning-effort"></select></label>
+                        </div>
                         <div class="b-model-editor__efforts" data-model-efforts role="group" aria-label="支持的思考强度"></div>
-                        <label class="b-model-editor__default"><span>默认思考强度 <small data-model-source-for="defaultReasoningLevel"></small></span><select data-model-field="reasoning-effort"></select></label>
                       </div>
                       <details class="b-model-editor__advanced">
                         <summary>模型描述（可选）<small data-model-source-for="description"></small></summary>
-                        <textarea aria-label="模型描述" data-model-field="description" rows="2" placeholder="留空自动生成"></textarea>
+                        <textarea aria-label="模型描述" data-model-field="description" rows="2" placeholder="可填写模型的用途和特点"></textarea>
                       </details>
                     </div>
                     <div class="b-model-dialog__error" id="model-editor-error" data-model-editor-error role="alert"></div>
@@ -542,6 +546,11 @@
       </main>
     </div>
 
+    <div class="rt-notice" data-routing-notice hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path class="rt-notice-check" d="m8 12 2.5 2.5L16 9"/><path class="rt-notice-alert" d="M12 7.5v5M12 16h.01"/></svg>
+      <div role="status" aria-atomic="true" data-notice-message></div>
+      <button type="button" class="rt-close" aria-label="关闭提示"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button>
+    </div>
     <script src="./telemetry.js"></script>
     <script src="./strands.js"></script>
     <script src="./connection-dom.js"></script>

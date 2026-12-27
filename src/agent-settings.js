@@ -79,8 +79,37 @@
     }
     return [...models.values()];
   }
+  function detectionOnly(app, targets) {
+    return app.id === "agy" && !isManaged(app, targets);
+  }
+  function modelGroups(app, targets, catalog) {
+    const assignments = targets.filter((target) => target.selection.agent === app.id);
+    const configured = new Map(nativeModels(app).map((model) => [model.rawModelId, model]));
+    let defaultModel = app.native?.defaultModel;
+    for (const { selection, active, attached } of assignments) {
+      if ((!active && !attached) || selection.upstreamId !== "ai-cove") continue;
+      for (const model of selection.models) {
+        const previous = configured.get(model.rawModelId);
+        const apiFormat = previous && previous.apiFormat !== model.apiFormat ? null : model.apiFormat;
+        configured.set(model.rawModelId, { ...model, apiFormat });
+        if (selection.defaultId && selection.defaultId === model.candidateId && !selection.project)
+          defaultModel = model.rawModelId;
+      }
+    }
+    const rows = [...configured.values()].sort(
+      (a, b) => Number(b.rawModelId === defaultModel) - Number(a.rawModelId === defaultModel),
+    );
+    const existing = new Set(catalog.map((row) => row.rawModelId));
+    return {
+      assignments,
+      defaultModel,
+      configured: rows,
+      additions: rows.filter((row) => !existing.has(row.rawModelId)),
+      available: catalog.filter((row) => !configured.has(row.rawModelId)),
+    };
+  }
   if (typeof module !== "undefined") {
-    module.exports = { requestsFor, verification, isManaged, nativeModels };
+    module.exports = { requestsFor, verification, isManaged, nativeModels, modelGroups, detectionOnly };
     return;
   }
   const list = window.TurboCandidates;
@@ -116,6 +145,8 @@
     const setup = document.querySelector("[data-cove-setup]");
     const dialog = document.querySelector("#routing-dialog");
     const notice = document.querySelector("[data-routing-notice]");
+    const noticeMessage = notice.querySelector("[data-notice-message]");
+    let noticeTimer;
     const modelEditor = document.querySelector("[data-model-editor]");
     modelEditor.querySelector('[name="apiFormat"]').innerHTML = formatOptions(null);
     const checked = new Set();
@@ -130,6 +161,8 @@
     const selected = () => state.catalog.models.filter((row) => checked.has(row.candidateId));
     const client = (id) => state.agents.find((a) => a.id === id);
     const connected = (id) => isManaged(client(id), state.targets);
+    const editable = (app) => !detectionOnly(app, state.targets);
+    const groupsFor = (app) => modelGroups(app, state.targets, state.catalog.models);
     const detected = (app) => app.installed || app.detected;
     const visibleAgents = () =>
       state.agents
@@ -161,13 +194,32 @@
             : "操作未完成。请检查配置路径和磁盘空间后重试。";
       return `<span>${note}</span><details><summary>技术详情</summary><code>${esc(message)}</code></details>`;
     }
+    function dismissNotice() {
+      clearTimeout(noticeTimer);
+      notice.hidden = true;
+      noticeMessage.replaceChildren();
+    }
+    function scheduleDismissal() {
+      clearTimeout(noticeTimer);
+      if (notice.hidden || notice.dataset.error === "true" || notice.matches(":focus-within, :hover")) return;
+      noticeTimer = setTimeout(dismissNotice, 4200);
+    }
+    notice.querySelector("button").addEventListener("click", dismissNotice);
+    notice.addEventListener("mouseenter", () => clearTimeout(noticeTimer));
+    notice.addEventListener("mouseleave", scheduleDismissal);
+    notice.addEventListener("focusin", () => clearTimeout(noticeTimer));
+    notice.addEventListener("focusout", scheduleDismissal);
     function tell(message, error = false) {
-      const node = dialog.open ? ui("[data-form-feedback]") : notice;
-      if (!node) return;
+      const host = dialog.open ? ui("[data-form-feedback]") : notice;
+      if (!host) return;
+      const node = host === notice ? noticeMessage : host;
+      if (host === notice) dismissNotice();
+      host.dataset.error = String(error);
+      host.hidden = !message;
+      node.setAttribute("role", error ? "alert" : "status");
       if (error) node.innerHTML = problem(message);
       else node.textContent = message || "";
-      node.dataset.error = String(error);
-      node.hidden = !message;
+      if (host === notice) scheduleDismissal();
     }
     function close() {
       ++requestVersion;
@@ -175,14 +227,31 @@
       dialog.replaceChildren();
       onSubmit = undefined;
     }
-    function show(heading, note, body, actions, save) {
+    function show(heading, note, body, actions, save, app) {
+      dismissNotice();
       ++requestVersion;
-      dialog.innerHTML = `<form><header><div><h2 id="rt-form-heading">${esc(heading)}</h2><p>${esc(note)}</p></div><button class="rt-close" type="button" data-rt="close" aria-label="关闭"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button></header>
+      const previous = ui("[data-manager]")?.closest("form");
+      const previousSubmit = onSubmit;
+      const previousFocus = document.activeElement;
+      const pane = previous?.querySelector('[role="tabpanel"]:not([inert])');
+      const previousTop = pane?.scrollTop;
+      const canReturn = previous && !app;
+      const cancel = canReturn ? button("return", "返回") : button("close", app ? "完成" : "取消");
+      dialog.innerHTML = `<form><header>${app ? icon(app) : ""}<div><h2 id="rt-form-heading" tabindex="-1">${esc(heading)}</h2>${note ? `<p>${esc(note)}</p>` : ""}</div><button class="rt-close" type="button" data-rt="close" aria-label="关闭"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button></header>
         <div class="rt-body">${body}</div><div role="alert" data-form-feedback hidden></div>
-        <footer>${button("close", "取消")}${actions}</footer></form>`;
+        <footer>${cancel}${actions}</footer></form>`;
       onSubmit = save;
       if (!dialog.open) dialog.showModal();
-      ui("[autofocus]")?.focus();
+      (ui("[autofocus]") || ui("h2")).focus({ preventScroll: true });
+      if (canReturn)
+        ui('[data-rt="return"]').onclick = (event) => {
+          event.stopPropagation();
+          if (busy) return;
+          dialog.replaceChildren(previous);
+          onSubmit = previousSubmit;
+          if (pane) pane.scrollTop = previousTop;
+          previousFocus?.focus({ preventScroll: true });
+        };
     }
     function confirmAction(heading, note, label, action) {
       show(heading, note, "", submit(label, "danger"), action);
@@ -222,7 +291,9 @@
       renderSetup();
       const alerts = Object.entries(data.problems || {})
         .filter(
-          ([key]) => !data.agents.some((app) => app.modeProblem && app.modeProblem === data.problems[key]),
+          ([key, value]) =>
+            !data.agents.some((app) => app.modeProblem === value || app.error === value) &&
+            !data.targets.some((target) => target.id === key && target.problem === value),
         )
         .map(([, value]) => value);
       tell(message || alerts.join(" · "), !message && alerts.length > 0);
@@ -302,6 +373,7 @@
       await reload(message);
     }
     function editor(item, copy = false) {
+      dismissNotice();
       const row = item || {};
       const id = copy ? null : row.candidateId;
       const model = {
@@ -335,13 +407,13 @@
         }
         const models = list.edit(state.catalog.models, id, next);
         await call("save_candidates", { revision, models });
-        await reload("候选已保存。已应用的智能体配置保持不变。");
+        await reload(`已保存候选 ${draft.slug}`);
       });
     }
 
     function discovery() {
       let results = [];
-      const keys = visibleAgents().filter((app) => app.keySource === "agent");
+      const keys = visibleAgents().filter((app) => editable(app) && app.keySource === "agent");
       if (!state.globalKey && !keys.length) {
         keyEditor(null, true);
         return;
@@ -473,6 +545,7 @@
     }
     function keyEditor(agent, discoverAfter = false) {
       const app = agent && client(agent);
+      if (app && !editable(app)) return;
       const saved = app ? app.keySource === "agent" : state.globalKey;
       const note = app
         ? app.keyImported
@@ -530,64 +603,115 @@
     }
     function changeMode(agent, managed) {
       const app = client(agent);
+      if (!editable(app)) return;
       if (managed && !app.native?.providers.length) {
-        pickForAgent(agent);
+        ui("[data-model-pane=available]")?.click();
+        ui("#rt-available input, #rt-available button")?.focus();
         return;
       }
+      const keeping = !managed && !connected(agent);
       const manual = !managed && app.native?.providers.some((row) => row.route === "turbo");
-      const action = managed ? "开启 Turbo 接管" : "切回原生直连";
+      const action = managed ? "开启 Turbo 接管" : keeping ? "保留原配置" : "切回原生直连";
       const note = managed
         ? "将已识别的 AI Cove 地址切到本机通道，保留现有模型和默认项。"
-        : "恢复接管前的配置，移除 Turbo 追加的模型。" +
-          (manual ? "原先手动填写的 Turbo 本机地址将恢复为 AI Cove 直连地址。" : "") +
-          "下次启动仍使用原生直连。";
+        : keeping
+          ? "下次启动和重新检测时跳过自动接管。之后可以在这里手动开启。"
+          : "恢复接管前的配置，移除 Turbo 追加的模型。" +
+            (manual ? "原先手动填写的 Turbo 本机地址将恢复为 AI Cove 直连地址。" : "") +
+            "下次启动仍使用原生直连。";
       show(
         app.name + " · " + action,
         note,
-        `<div class="rt-fields">${app.paths.map((path) => `<code>${esc(path)}</code>`).join("")}</div>`,
+        `<div class="rt-fields">${configPaths(app)}</div>`,
         submit(action),
         async () => {
-          await call("set_agent_mode", { agent, managed });
+          try {
+            await call("set_agent_mode", { agent, managed });
+          } catch (error) {
+            if (agent !== "mcode" || !managed) throw error;
+            manageAgent(agent, String(error));
+            return;
+          }
           close();
-          await reload(`${app.name} 已${managed ? "切换到 Turbo 接管" : "切回原生直连"}。请重新加载客户端。`);
+          await reload(
+            keeping
+              ? `已保留 ${app.name} 的原配置`
+              : `${app.name} 已${managed ? "切换到 Turbo 接管" : "切回原生直连"}。请重新加载客户端。`,
+          );
         },
       );
     }
-    function viewProviders(agent) {
-      const app = client(agent);
-      const providers = app.native?.providers || [];
+    function configPaths(app) {
+      return app.paths.map((path) => `<code>${esc(path)}</code>`).join("");
+    }
+    function configSources(app) {
       const profiles = { web: "Web", desktop: "Desktop", headless: "Headless", acp: "ACP" };
-      const models = nativeModels(app);
-      const additions = models.filter((item) => !state.catalog.models.some((row) => list.same(row, item)));
-      const rows = providers
+      const rows = (app.native?.providers || [])
         .map((provider) => {
-          const scopes = provider.profiles.map((key) => profiles[key] || key).join(" · ");
-          const route = provider.route === "turbo" ? "Turbo 接管" : "原生直连";
+          const scopes = (provider.profiles || []).map((key) => profiles[key] || key).join(" · ");
+          const route = provider.route === "turbo" ? "Turbo 本机地址" : "AI Cove 地址";
           const items = provider.models
             .map((id) => {
-              const format = list.formats[provider.formats?.[id]];
-              const primary = id === app.native.defaultModel ? tag("默认", "ready") : "";
-              return `<div class="rt-model-detail"><code>${esc(id)}</code>${primary}<small>${esc(format || "由客户端决定")}</small></div>`;
+              const format = list.formats[provider.formats?.[id]] || "由客户端决定";
+              return `<div class="rt-model-detail"><code>${esc(id)}</code><small>${esc(format)}</small></div>`;
             })
             .join("");
           return `<article class="rt-provider"><header><b>${esc(provider.name)}</b><small>${esc([scopes, route].filter(Boolean).join(" · "))}</small></header>
           ${items || "<small>模型由客户端动态获取</small>"}</article>`;
         })
         .join("");
-      const paths = app.paths.map((path) => `<code>${esc(path)}</code>`).join("");
+      if (!rows && !app.paths.length) return "";
+      return `<details class="rt-paths"><summary>配置来源与位置</summary>${configPaths(app)}${rows}</details>`;
+    }
+    function connectionProblem(app, issue, groups) {
+      if (!issue) return "";
+      const yaml = app.id === "mcode" && /YAML|无法无损修改/.test(issue);
+      const keep =
+        !app.error && !connected(app.id) && !groups.assignments.length && app.native?.providers.length;
+      const exportModels =
+        yaml && !app.error && app.native?.providers.some((row) => row.models.length) && state.endpoint;
+      const message = yaml
+        ? app.error
+          ? "无法读取 MiniMax 的 YAML 文件。请先在 MiniMax Code 中检查配置格式，再重新检测。"
+          : `自动修改 YAML 可能影响其他设置。${exportModels ? "可导出片段手动合并，或保留原配置。" : "原文件已保留。"}`
+        : problem(issue);
+      const copyPath = app.paths.length ? button("copy-path", "复制配置路径", "plain", app.id) : "";
+      return `<section class="rt-recovery" aria-label="配置处理方式">
+        <strong>${app.error ? "配置读取失败" : "自动接管未完成"}</strong>
+        <div>${message}</div>
+        <div class="rt-actions">
+          ${keep ? button("managed", "重试接管", "", app.id) : button("rescan-agent", "重新检测", "", app.id)}
+          ${exportModels ? button("export-existing", "仅导出", "", app.id) : ""}
+          ${keep ? button("direct", "保留原配置", "plain", app.id) : copyPath}
+        </div>
+        ${yaml ? `<details><summary>技术详情</summary><code>${esc(issue)}</code>${keep ? copyPath : ""}</details>` : ""}
+      </section>`;
+    }
+    function exportContent(results) {
+      return results
+        .map(
+          ({ request, value, error }) =>
+            `<section class="rt-choice">${appTitle(client(request.agent))}${
+              error
+                ? `<div class="rt-error">${problem(error)}</div>`
+                : value
+                    .map(
+                      (v) =>
+                        `<p>${esc(v.path)}</p><pre>${esc(v.content)}</pre>${button("copy-text", "复制片段", "plain")}`,
+                    )
+                    .join("")
+            }</section>`,
+        )
+        .join("");
+    }
+    async function exportExisting() {
+      const request = { agent: "mcode", upstreamId: "ai-cove" };
+      const value = await call("export_application", { request, fromClient: true });
       show(
-        app.name + " 的模型",
-        app.native?.defaultModel
-          ? "默认模型　" + app.native.defaultModel
-          : "显示客户端配置中已声明的 AI Cove 模型。",
-        rows + `<details class="rt-paths"><summary>配置位置</summary>${paths}</details>`,
-        (additions.length ? submit(`加入 ${additions.length} 个新候选`, "") : "") +
-          button("select-agent", "选择模型", "primary", agent),
-        () =>
-          save(
-            list.add(state.catalog.models, additions),
-            `已加入 ${additions.length} 个模型，已有候选保持不变。`,
-          ),
+        "导出 MiniMax 配置",
+        "已保留原文件。先备份配置，把片段中的供应商合并到已有的 custom_provider 下，再用 AI Cove 密钥替换 YOUR_API_KEY。重新加载 MiniMax Code 后选择对应模型。",
+        exportContent([{ request, value }]),
+        button("close", "完成", "primary"),
       );
     }
     function manageAgents() {
@@ -654,31 +778,19 @@
       return `<button type="button" class="rt-button plain rt-key" data-rt="key" data-id="${esc(app.id)}" aria-label="${text}" title="${text}" aria-haspopup="dialog">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="8" r="5"/><path d="m12 12 9 9m-5-5 3-3m-1 5 3-3"/></svg><span>${label}</span></button>`;
     }
-    function modelSummary(app, targets) {
-      if (app.error || app.modeProblem)
-        return `<div class="rt-error">${problem(app.error || app.modeProblem)}</div>`;
-      const models = nativeModels(app);
-      const count = models.length;
-      const defaultModel = app.native?.defaultModel;
-      if (app.native?.providers.length) {
-        const detail = defaultModel
-          ? "默认 " + defaultModel
-          : models
-              .slice(0, 2)
-              .map((item) => item.rawModelId)
-              .join("、");
-        const label = count ? `AI Cove · ${count} 个模型` : "AI Cove · 客户端选模";
-        return `<button class="rt-model-summary" type="button" data-rt="providers" data-id="${esc(app.id)}" aria-haspopup="dialog" aria-label="查看 ${esc(app.name)} 的模型与配置位置"><span>${esc(label)}</span>
-          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg>${detail ? `<small title="${esc(detail)}">${esc(detail)}</small>` : ""}</button>`;
+    function modelSummary(app, groups) {
+      if (!editable(app)) {
+        if (app.error) return "已检测到客户端，配置由 Antigravity 管理";
+        if (app.detected) return "已识别，配置由 Antigravity 管理";
+        return app.installed ? "已检测到客户端" : "未检测到客户端";
       }
-      if (targets.length) {
-        const models = targets.flatMap((t) => t.selection.models);
-        const first =
-          models.find((m) => targets.some((t) => t.selection.defaultId === m.candidateId)) || models[0];
-        return `<small>AI Cove · ${models.length} 个模型　${esc(first?.rawModelId)}</small>`;
-      }
-      if (app.native?.officialLogin) return "<small>Google 官方登录 · 模型由客户端选择</small>";
-      return `<small title="${esc(app.paths.join(" · "))}">${app.detected ? "使用智能体原有配置" : app.installed ? "已安装，尚未配置模型" : "未检测到客户端"}</small>`;
+      const count = groups.configured.length;
+      if (count)
+        return `AI Cove · ${count} 个模型${groups.defaultModel ? "　默认 " + groups.defaultModel : ""}`;
+      if (app.error) return "无法读取配置，请检查配置文件";
+      if (app.native?.providers.length) return "已检测到 AI Cove 地址，模型由客户端选择";
+      if (app.detected) return "已检测到配置，未发现 AI Cove 模型";
+      return app.installed ? "已安装，尚未配置模型" : "未检测到客户端";
     }
     function targetRow(target) {
       const models = target.selection.models.map(appliedLabel).join("，");
@@ -687,7 +799,7 @@
         (target.selection.upstreamId === "ai-cove" ? button("configure", "调整", "", target.id) : "") +
         button("release", "解除接入", "plain", target.id);
       return `<div class="rt-target"><div class="rt-name">
-        <small title="${esc(models)}">${esc(models)}</small>
+        <details><summary>${target.attached || target.active ? "手动分配" : "待恢复的分配"} · ${target.selection.models.length} 个模型</summary><small>${esc(models)}</small></details>
         ${target.selection.project ? `<small>${esc(target.selection.project)}</small>` : ""}
         <small data-verify="${esc(target.id)}">${esc(verificationLabel(target))}</small>
         ${target.problem ? `<div class="rt-error">${problem(target.problem)}</div>` : ""}</div>
@@ -702,13 +814,32 @@
         button("reload", "重新检测", "plain") + button("manage-agents", "管理智能体"),
       );
       const rows = visible
-        .map((agent) => {
-          const targets = state.targets.filter((t) => t.selection.agent === agent.id);
-          const managed = connected(agent.id);
-          return `<article class="rt-agent" data-client="${esc(agent.id)}"><div class="rt-line">
-          ${icon(agent)}<div class="rt-name"><b>${esc(agent.name)}</b>${modelSummary(agent, targets)}</div>
-          <div class="rt-actions">${modeSwitch(agent, managed)}${agentKey(agent)}${button("select-agent", "选择模型", "", agent.id)}</div>
-          </div>${targets.map(targetRow).join("")}</article>`;
+        .map((app) => {
+          const groups = groupsFor(app);
+          const summary = esc(modelSummary(app, groups));
+          const issue = app.modeProblem || app.error || groups.assignments.some((t) => t.problem);
+          const action = issue ? "查看处理方式" : "管理";
+          const status = issue
+            ? app.error
+              ? "读取失败"
+              : app.modeProblem
+                ? "接管未完成"
+                : "分配需处理"
+            : connected(app.id)
+              ? "已接管"
+              : app.native?.providers.length
+                ? "已检测到配置"
+                : "";
+          const tone = issue ? "warning" : connected(app.id) ? "managed" : "";
+          const controls = editable(app)
+            ? `<div class="rt-actions">
+          ${status ? `<span class="rt-status ${tone}">${status}</span>` : ""}
+          <button class="rt-button rt-manage" type="button" data-rt="manage" data-id="${esc(app.id)}" aria-label="${esc(action + " " + app.name)}" aria-haspopup="dialog">${action}<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg></button>
+        </div>`
+            : "";
+          return `<article class="rt-agent" data-client="${esc(app.id)}"><div class="rt-line">
+          ${icon(app)}<div class="rt-name"><b>${esc(app.name)}</b><small title="${summary}">${summary}</small></div>
+          ${controls}</div></article>`;
         })
         .join("");
       agents.innerHTML =
@@ -717,45 +848,160 @@
         (hiddenActive.length
           ? `<p class="rt-note">${esc(hiddenActive.map((app) => app.name).join("、"))} 的接入仍保留。重新勾选后可以调整。</p>`
           : "") +
-        `<footer class="rt-note"><span>手动接入　<code>${esc(state.endpoint || "本机通道未启动")}</code></span><span>原生直连沿用客户端自己的设置。</span></footer>`;
+        `<footer class="rt-note"><span>手动接入　<code>${esc(state.endpoint || "本机通道未启动")}</code></span><span>检测结果仅反映本机配置。</span></footer>`;
     }
-    function pickForAgent(agent) {
-      const rows = state.catalog.models;
-      if (state.problems?.catalog) {
-        navigate("catalog");
-        return;
-      }
-      if (!rows.length) {
-        navigate("catalog");
-        tell("请先从上游添加模型，或手动输入模型 ID。");
-        return;
-      }
-      const configured = new Set(
-        [
-          ...nativeModels(client(agent)),
-          ...state.targets.filter((t) => t.selection.agent === agent).flatMap((t) => t.selection.models),
-        ].map((model) => model.rawModelId),
-      );
+    function configuredRow(model, groups) {
+      const id = esc(model.rawModelId);
+      const primary = model.rawModelId === groups.defaultModel ? tag("默认", "ready") : "";
+      const status =
+        groups.additions.includes(model) && !state.problems?.catalog
+          ? `<button type="button" class="rt-button plain rt-add-model" data-rt="add-configured" data-id="${id}" aria-label="将 ${id} 加入候选">加入候选</button>`
+          : `<small class="rt-added">${state.problems?.catalog ? "清单只读" : "已在候选"}</small>`;
+      return `<li class="rt-configured" data-configured-model="${id}">
+        <div class="rt-model-id"><code>${id}</code>${primary}</div>
+        <small>${esc(list.formats[model.apiFormat] || "待确认端点")}</small>${status}</li>`;
+    }
+    function manageAgent(agent, issue) {
+      const app = client(agent);
+      if (!editable(app)) return;
+      const groups = groupsFor(app);
+      const managed = connected(agent);
+      const { configured, available, additions, assignments } = groups;
+      const problemText = issue || app.error || app.modeProblem;
+      const hasModels = configured.length || assignments.length || app.native?.providers.length;
+      const selectedPane = hasModels || problemText ? "configured" : "available";
+      const tabs = [
+        ["configured", "已配置", configured.length],
+        ["available", "可选模型", available.length],
+      ];
+      const tabList = tabs
+        .map(
+          ([id, label, count]) =>
+            `<button type="button" role="tab" data-model-pane="${id}" id="rt-${id}-tab" aria-controls="rt-${id}">${label}<span>${count}</span></button>`,
+        )
+        .join("");
+      const addAll =
+        additions.length > 1 && !state.problems?.catalog
+          ? button("add-all-configured", `加入 ${additions.length} 个新候选`, "plain rt-add-model")
+          : "";
+      const empty = app.error
+        ? "配置恢复后，可在这里查看已配置的模型。"
+        : app.native?.providers.length
+          ? "已检测到 AI Cove 地址，模型由客户端动态获取。"
+          : "还没有配置 AI Cove 模型。";
+      const choices = available
+        .map(
+          (model) => `<label class="rt-pick">
+        <input type="checkbox" name="chosen" value="${esc(model.candidateId)}">
+        <code>${esc(model.rawModelId)}</code><small>${esc(list.formats[model.apiFormat] || "待选择端点")}</small></label>`,
+        )
+        .join("");
+      const hint = state.problems?.catalog
+        ? "候选清单暂时不可用，请先修复。"
+        : state.catalog.models.length
+          ? "所有候选都已配置。"
+          : "添加模型候选后，就能在这里选择。";
+      const body = `<div data-manager="${esc(agent)}">
+        ${connectionProblem(app, problemText, groups)}
+        <div class="rt-connection"><div>${
+          problemText && !managed ? "AI Cove 密钥" : `<span>连接方式</span>${modeSwitch(app, managed)}`
+        }</div>${agentKey(app)}</div>
+        <div class="rt-model-tabs"><div role="tablist" aria-label="${esc(app.name)} 的模型">${tabList}</div>${addAll}</div>
+        <div class="rt-model-panes">
+        <div id="rt-configured" role="tabpanel" aria-labelledby="rt-configured-tab" tabindex="0">
+          ${assignments
+            .filter((target) => target.problem)
+            .map(targetRow)
+            .join("")}
+          ${configured.length ? `<ul class="rt-configured-list">${configured.map((model) => configuredRow(model, groups)).join("")}</ul>` : `<p class="rt-model-empty">${empty}</p>`}
+          ${assignments
+            .filter((target) => !target.problem)
+            .map(targetRow)
+            .join("")}${configSources(app)}
+        </div>
+        <div id="rt-available" role="tabpanel" aria-labelledby="rt-available-tab" tabindex="0">
+          ${
+            choices
+              ? `<p class="rt-select-note">勾选要添加的候选。预览并确认后，由 Turbo 接管。</p>${choices}`
+              : `<div class="rt-model-empty"><p>${hint}</p>${button("catalog", "前往模型候选")}</div>`
+          }
+        </div>
+        </div>
+        <span role="status" class="sr-only" data-managed-feedback></span>
+      </div>`;
       show(
-        `为 ${names[agent]} 选择模型`,
-        client(agent)?.native?.officialLogin
-          ? "当前使用 Google 官方登录。确认应用后才会切换到 AI Cove，切回原生直连可恢复原设置。"
-          : "确认应用后由 Turbo 接管。未勾选的模型保留原有配置。",
-        rows
-          .map(
-            (m) =>
-              `<label class="rt-pick"><input type="checkbox" name="chosen" value="${esc(m.candidateId)}"><code>${esc(m.rawModelId)}</code>${configured.has(m.rawModelId) ? tag("已配置", "ready") : ""}${tag(list.formats[m.apiFormat] || "待选择")}</label>`,
-          )
-          .join(""),
+        "管理 " + app.name,
+        groups.defaultModel ? "默认模型　" + groups.defaultModel : "",
+        body,
         submit("下一步"),
         (form) => {
+          if (ui("#rt-available").inert) return;
           const ids = new Set(new FormData(form).getAll("chosen"));
           assign(
-            rows.filter((m) => ids.has(m.candidateId)),
+            available.filter((model) => ids.has(model.candidateId)),
             agent,
           );
         },
+        app,
       );
+      const controls = fields("[data-model-pane]");
+      const next = ui('[type="submit"]');
+      const finish = ui('footer [data-rt="close"]');
+      const sync = () => {
+        const count = fields('[name="chosen"]:checked').length;
+        next.disabled = !count;
+        next.textContent = count ? `下一步（${count}）` : "下一步";
+      };
+      const selectPane = (id) => {
+        const adding = id === "available";
+        for (const control of controls) {
+          const active = control.dataset.modelPane === id;
+          control.setAttribute("aria-selected", String(active));
+          control.tabIndex = active ? 0 : -1;
+          ui("#" + control.getAttribute("aria-controls")).inert = !active;
+        }
+        const bulk = ui('[data-rt="add-all-configured"]');
+        if (bulk) bulk.hidden = adding;
+        finish.textContent = adding ? "取消" : "完成";
+        next.hidden = !adding || !available.length;
+        sync();
+      };
+      controls.forEach((control, index) => {
+        control.onclick = () => selectPane(control.dataset.modelPane);
+        control.onkeydown = (event) => {
+          const nextIndex = { ArrowRight: 1 - index, ArrowLeft: 1 - index, Home: 0, End: 1 }[event.key];
+          if (!Number.isInteger(nextIndex)) return;
+          event.preventDefault();
+          controls[nextIndex].click();
+          controls[nextIndex].focus();
+        };
+      });
+      for (const box of fields('[name="chosen"]')) box.onchange = sync;
+      selectPane(selectedPane);
+    }
+    async function addConfigured(control) {
+      const agent = ui("[data-manager]").dataset.manager;
+      const groups = groupsFor(client(agent));
+      const items =
+        control.dataset.rt === "add-configured"
+          ? groups.additions.filter((model) => model.rawModelId === control.dataset.id)
+          : groups.additions;
+      if (!items.length) return;
+      const models = list.add(state.catalog.models, items);
+      await call("save_candidates", { revision: state.catalog.revision, models });
+      await reload();
+      const pane = ui("#rt-configured");
+      const selectedIds = new Set(fields('[name="chosen"]:checked').map((box) => box.value));
+      const top = pane.scrollTop;
+      manageAgent(agent);
+      for (const box of fields('[name="chosen"]')) box.checked = selectedIds.has(box.value);
+      ui("#rt-configured").scrollTop = top;
+      ui("[data-managed-feedback]").textContent = `已加入 ${items.length} 个模型候选`;
+      const row = fields("[data-configured-model]").find(
+        (el) => el.dataset.configuredModel === control.dataset.id,
+      );
+      if (row) row.tabIndex = -1;
+      (row || ui('[data-model-pane="configured"]')).focus({ preventScroll: true });
     }
     function codexOptions(model, selection) {
       const option = selection?.catalogOptions?.find((row) => row.id === model.candidateId);
@@ -823,7 +1069,16 @@
 
     function assign(rows, agentId, binding) {
       const [base] = requestsFor(rows, state.catalog.revision, [{}]);
-      const apps = visibleAgents().filter((agent) => !agentId || agent.id === agentId);
+      const apps = visibleAgents().filter((agent) => editable(agent) && (!agentId || agent.id === agentId));
+      if (!apps.length) {
+        show(
+          "没有可分配的智能体",
+          "Antigravity 的模型由客户端管理。请先勾选其他智能体。",
+          "",
+          button("manage-agents", "管理智能体", "primary"),
+        );
+        return;
+      }
       const refreshIds = new Set(binding ? [] : base.modelIds);
       const forms = apps
         .map(({ id }) => {
@@ -915,16 +1170,10 @@
           }
         }
         if (exportOnly) {
-          const content = results
-            .map(
-              ({ request, value, error }) =>
-                `<section class="rt-choice">${appTitle(client(request.agent))}${error ? `<div class="rt-error">${problem(error)}</div>` : value.map((v) => `<p>${esc(v.path)}</p><pre>${esc(v.content)}</pre>${button("copy-text", "复制片段", "plain")}`).join("")}</section>`,
-            )
-            .join("");
           show(
             "导出配置",
             "仅合并所需字段。请在目标工具填写自己的密钥，撤销时恢复原值。",
-            content,
+            exportContent(results),
             button("close", "完成", "primary"),
           );
           return;
@@ -1036,8 +1285,23 @@
         case "close":
           close();
           break;
-        case "providers":
-          viewProviders(id);
+        case "manage":
+          manageAgent(id);
+          break;
+        case "add-configured":
+        case "add-all-configured":
+          await addConfigured(control);
+          break;
+        case "rescan-agent":
+          await reload("", true);
+          manageAgent(id);
+          break;
+        case "export-existing":
+          await exportExisting();
+          break;
+        case "catalog":
+          close();
+          navigate("catalog");
           break;
         case "manage-agents":
           manageAgents();
@@ -1054,9 +1318,23 @@
         case "copy":
           editor(item, true);
           break;
+        case "copy-path":
         case "copy-text":
-          await navigator.clipboard.writeText(control.previousElementSibling.textContent);
-          control.textContent = "已复制";
+          try {
+            const content =
+              action === "copy-path"
+                ? client(id).paths.join("\n")
+                : control.previousElementSibling.textContent;
+            await navigator.clipboard.writeText(content);
+            control.textContent = "已复制";
+          } catch {
+            tell(
+              action === "copy-path"
+                ? "无法访问剪贴板。展开配置来源与位置，可手动复制路径。"
+                : "无法访问剪贴板，请选中上方的配置片段并手动复制。",
+              true,
+            );
+          }
           break;
         case "remove":
           confirmAction(
@@ -1085,10 +1363,6 @@
         case "assign":
           assign(selected());
           break;
-        case "select-agent":
-          if (dialog.open) close();
-          pickForAgent(id);
-          break;
         case "configure":
           assign(
             target.selection.models.map((m) => find(m.candidateId) || m),
@@ -1110,6 +1384,7 @@
           break;
         case "retry":
           await call("retry_target", { id });
+          close();
           await reload("已重试，请重载对应客户端。");
           break;
         case "key":
@@ -1197,7 +1472,7 @@
         recent = events || [];
         if (state)
           for (const target of state.targets) {
-            const node = fields("[data-verify]", agents).find((n) => n.dataset.verify === target.id);
+            const node = fields("[data-verify]").find((n) => n.dataset.verify === target.id);
             if (node) node.textContent = verificationLabel(target);
           }
       },

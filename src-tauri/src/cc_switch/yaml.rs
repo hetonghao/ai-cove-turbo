@@ -15,6 +15,7 @@ pub(crate) fn edit_provider(
     text: &str,
     section: &str,
     id: &str,
+    previous: Option<&Value>,
     replacement: Option<&Value>,
     empty: bool,
 ) -> Result<String> {
@@ -70,7 +71,11 @@ pub(crate) fn edit_provider(
             if line.trim().is_empty() || line.trim_start().starts_with('#') {
                 continue;
             }
-            reject_yaml_tokens(line)?;
+            // MiniMax can share lists inside models. Only its edited block needs
+            // a reference check, and a connection edit need not emit the block.
+            if section != "custom_provider" {
+                reject_yaml_tokens(line)?;
+            }
             let spaces = line.len() - line.trim_start_matches(' ').len();
             let child_indent = *indent.get_or_insert(spaces);
             if spaces < child_indent {
@@ -110,6 +115,18 @@ pub(crate) fn edit_provider(
                     .is_some_and(|l| l.trim().is_empty() || l.trim_start().starts_with('#'))
             {
                 stop -= 1;
+            }
+            if section == "custom_provider" {
+                let block = lines.get(start..stop).ok_or_else(manual_edit)?;
+                if let (Some(old), Some(new)) = (previous, replacement)
+                    && let Some(next) = edit_mcode_options(block, old, new)
+                {
+                    output.replace_range(offset_at(start)?..offset_at(stop)?, &next);
+                    return Ok(output);
+                }
+                for line in block {
+                    reject_yaml_tokens(line)?;
+                }
             }
         }
         if !tail.is_empty() {
@@ -155,6 +172,75 @@ pub(crate) fn edit_provider(
     }
     output.replace_range(start..end, &emitted);
     Ok(output)
+}
+
+// Patch only direct, single-line options. Keep the user's quotes, comments,
+// model anchors and all other bytes. YamlFile::render re-parses the result and
+// checks both the complete provider map and the rest of the document.
+fn edit_mcode_options(block: &[&str], previous: &Value, next: &Value) -> Option<String> {
+    let options = next.get("options")?.as_object()?;
+    let (header, body) = block.split_first()?;
+    if has_yaml_reference_tokens(header) {
+        return None;
+    }
+    let mut result = (*header).to_string();
+    let mut field_indent = None;
+    let mut option_indent = None;
+    let mut in_options = false;
+    let mut patched = previous.clone();
+    for &line in body {
+        let content = line.trim_start();
+        if !content.is_empty() && !content.starts_with('#') {
+            let indent = line.len() - content.len();
+            if indent == *field_indent.get_or_insert(indent) {
+                in_options = content.split('#').next()?.trim_end() == "options:";
+            } else if in_options
+                && indent == *option_indent.get_or_insert(indent)
+                && let Some((key, raw)) = content.split_once(':')
+                && matches!(key, "baseURL" | "apiKey")
+            {
+                let old = patched.get_mut("options")?.get_mut(key)?;
+                let new = options.get(key)?;
+                if old != new {
+                    result.push_str(&replace_scalar(
+                        line,
+                        raw.trim_start(),
+                        old.as_str()?,
+                        new.as_str()?,
+                    )?);
+                    old.clone_from(new);
+                    continue;
+                }
+            }
+        }
+        result.push_str(line);
+    }
+    // Model assignments can replace a whole Turbo-owned provider, including its
+    // models. In that case use the regular block editor and its reference guard.
+    (patched == *next).then_some(result)
+}
+
+fn replace_scalar(line: &str, raw: &str, old: &str, new: &str) -> Option<String> {
+    let (tail, token) = if raw.starts_with('"') {
+        (
+            raw.strip_prefix(&serde_json::to_string(old).ok()?)?,
+            serde_json::to_string(new).ok()?,
+        )
+    } else if raw.starts_with('\'') {
+        let quote = |text: &str| format!("'{}'", text.replace('\'', "''"));
+        (raw.strip_prefix(&quote(old))?, quote(new))
+    } else {
+        (
+            raw.strip_prefix(old)?,
+            yaml_serde::to_string(new).ok()?.trim_end().to_owned(),
+        )
+    };
+    if token.contains(['\n', '\r'])
+        || (!tail.trim().is_empty() && !tail.trim_start().starts_with('#'))
+    {
+        return None;
+    }
+    Some(format!("{}{token}{tail}", line.strip_suffix(raw)?))
 }
 
 fn emit_provider(id: &str, value: Option<&Value>, indent: usize) -> Result<String> {
@@ -459,15 +545,29 @@ mod tests {
     fn surgical_edits_preserve_every_untouched_byte() -> Result<()> {
         let before = "# before\nother: 'quoted' # keep\nproviders: # catalog\n    first:\n        baseUrl: https://first.example\n\n    # comment for target\n    target:\n        apiKey: old # replaced\n\n    # comment for last\n    last:\n        headers: {X-Test: 'verbatim'}\n\n# after\nother2: [1, 2]\n";
         let replacement = json!({"baseUrl":"https://example.com/v1","apiKey":"LITERAL_KEY","api":"openai-completions","models":[{"id":"model-a"}]});
-        let after = edit_provider(before, "providers", "target", Some(&replacement), false)?;
+        let after = edit_provider(
+            before,
+            "providers",
+            "target",
+            None,
+            Some(&replacement),
+            false,
+        )?;
         let prefix = before.split("    target:").next().ok_or("prefix")?;
         let (_, suffix) = before.split_once("# comment for last").ok_or("suffix")?;
         assert!(after.starts_with(prefix) && after.ends_with(suffix));
         let read: Value = yaml_serde::from_str(&after).map_err(|e| e.to_string())?;
         assert_eq!(read["providers"]["target"], replacement);
-        let removed = edit_provider(&after, "providers", "target", None, false)?;
+        let removed = edit_provider(&after, "providers", "target", None, None, false)?;
         assert!(removed.starts_with(prefix) && removed.ends_with(suffix));
-        let added = edit_provider(&removed, "providers", "new", Some(&replacement), false)?;
+        let added = edit_provider(
+            &removed,
+            "providers",
+            "new",
+            None,
+            Some(&replacement),
+            false,
+        )?;
         assert!(added.ends_with("# after\nother2: [1, 2]\n"));
         Ok(())
     }

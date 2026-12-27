@@ -2,7 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
-const { requestsFor, verification, nativeModels, isManaged } = require("../src/agent-settings.js");
+const {
+  requestsFor,
+  verification,
+  nativeModels,
+  isManaged,
+  modelGroups,
+  detectionOnly,
+} = require("../src/agent-settings.js");
 const rows = [
   { candidateId: "writer", upstreamId: "ai-cove" },
   { candidateId: "reviewer", upstreamId: "ai-cove" },
@@ -110,4 +117,79 @@ test("密钥暂停后仍可切回原生直连，恢复文件后才显示直连",
   const route = { selection: { agent: "pi" }, active: false, attached: true };
   assert.equal(isManaged({ id: "pi" }, [route]), true);
   assert.equal(isManaged({ id: "pi" }, [{ ...route, attached: false }]), false);
+});
+
+test("Pi 管理表单按模型 ID 合并原配置和手动分配，已配置与可选互斥", () => {
+  const app = {
+    id: "pi",
+    native: {
+      providers: [
+        { models: ["external", "shared"], formats: { external: "openai_chat", shared: "openai_chat" } },
+        { models: ["shared"], formats: { shared: "openai_chat" } },
+      ],
+      defaultModel: "external",
+    },
+  };
+  const model = (rawModelId) => ({
+    upstreamId: "ai-cove",
+    rawModelId,
+    candidateId: "id-" + rawModelId,
+    apiFormat: "openai_responses",
+  });
+  const binding = (agent, ...models) => ({
+    active: true,
+    selection: { agent, upstreamId: "ai-cove", models: models.map(model), defaultId: "id-" + models[0] },
+  });
+  const targets = [
+    binding("pi", "added", "shared"),
+    binding("codex", "optional"),
+    { ...binding("pi", "paused"), active: false, attached: false },
+  ];
+  const catalog = ["shared", "optional", "paused", "added"].map(model);
+  const { configured, available, additions, defaultModel, assignments } = modelGroups(app, targets, catalog);
+  const ids = (items) => items.map((m) => m.rawModelId);
+  assert.deepEqual(ids(configured), ["added", "external", "shared"]);
+  assert.equal(defaultModel, "added");
+  assert.equal(configured.find((m) => m.rawModelId === "shared").apiFormat, null);
+  assert.deepEqual(ids(available), ["optional", "paused"]);
+  assert.deepEqual(ids(additions), ["external"]);
+  assert.equal(additions[0].apiFormat, "openai_chat");
+  assert.equal(assignments.length, 2);
+  assert.equal(targets[0].selection.models[1].apiFormat, "openai_responses");
+});
+
+test("没有候选时仍展示识别出的模型，可恢复已从候选移除的已应用版本", () => {
+  const app = { id: "pi", native: { providers: [{ models: ["native"] }] } };
+  const saved = {
+    rawModelId: "saved",
+    upstreamId: "ai-cove",
+    contextWindow: 256000,
+    apiFormat: "openai_chat",
+  };
+  const target = {
+    active: false,
+    attached: true,
+    selection: { agent: "pi", upstreamId: "ai-cove", models: [saved] },
+  };
+  const groups = modelGroups(app, [target], []);
+  assert.deepEqual(groups.available, []);
+  assert.equal(groups.configured.length, 2);
+  assert.equal(groups.additions[1].contextWindow, 256000);
+});
+
+test("原生模式的 Antigravity 只显示检测结果，检测到应用、网关或密钥均不代表已登录", () => {
+  const app = { id: "agy", detected: true, keySource: "agent" };
+  for (const native of [
+    undefined,
+    { officialLogin: true, providers: [] },
+    { providers: [{ route: "direct", models: ["a"] }] },
+  ]) {
+    assert.equal(detectionOnly({ ...app, native }, []), true);
+  }
+  assert.equal(
+    detectionOnly({ ...app, native: { providers: [{ route: "turbo", models: ["a"] }] } }, []),
+    false,
+  );
+  assert.equal(detectionOnly(app, [{ active: true, selection: { agent: "agy" } }]), false);
+  assert.equal(detectionOnly({ id: "mcode", detected: true }, []), false);
 });

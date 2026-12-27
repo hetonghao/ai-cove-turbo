@@ -723,6 +723,9 @@ impl Manager {
     }
     pub(crate) fn export(&self, request: &Request) -> Result<Vec<Value>> {
         let s = self.selection(request)?;
+        self.export_selection(&s)
+    }
+    fn export_selection(&self, s: &Selection) -> Result<Vec<Value>> {
         let source = self.sources.get(&s.upstream_id)?;
         let base = if source.is_preset() {
             self.endpoint.as_deref().unwrap_or("http://127.0.0.1:44175")

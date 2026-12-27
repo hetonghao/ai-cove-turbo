@@ -95,6 +95,105 @@ fn recognizes_selected_model_catalog_and_mixed_routes_without_writing_clients() 
 }
 
 #[test]
+fn minimax_keeps_model_anchors_when_redirecting_adding_and_restoring() -> Result<()> {
+    let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let home = temp.path();
+    let file = ".minimax/config.yaml";
+    let original = r#"defaultModel: custom_provider:mine/chat
+custom_provider:
+  mine:
+    api: openai-completions
+    options: # Keep my options
+      baseURL: 'https://api.ai-cove.com/v1'  # Chat
+      apiKey: sk-fixture-only
+    models:
+      chat:
+        modalities:
+          input: &inputs
+            - text
+            - image
+      vision:
+        modalities: {input: *inputs}
+  another:
+    api: openai-responses
+    options:
+      baseURL: https://api.ai-cove.com/v1
+      apiKey: "sk-fixture-only" # Keep the quotes
+    models: { writer: {} }
+  unrelated:
+    options: {baseURL: 'https://other.example', apiKey: untouched}
+    models: { foreign: {input: *inputs} }
+other: [one, two] # keep
+"#;
+    let original = format!("\u{feff}{}", original.replace('\n', "\r\n"));
+    write(home, file, &original)?;
+    let read = || fs::read_to_string(home.join(file)).map_err(|e| e.to_string());
+    let mut app = prepared(home)?;
+    app.auto_connect(false, false);
+    let local = "http://127.0.0.1:34910/t/mcode-native/v1";
+    let redirected = original.replace("https://api.ai-cove.com/v1", local);
+    let state = json!(app.refresh());
+    let client = agent(&state, "mcode")?;
+    assert_eq!(client["modeProblem"], Value::Null);
+    assert_eq!(client["error"], Value::Null);
+    assert_eq!(read()?, redirected);
+    assert_eq!(field(client, "/native/defaultModel")?, "chat");
+    assert_eq!(field(client, "/native/providers/0/route")?, "turbo");
+    assert!(!state.to_string().contains("sk-fixture-only"));
+
+    let preview = app.preview(&choose(&app, Agent::Mcode)?)?;
+    let id = app.apply(&preview.ticket)?;
+    assert!(read()?.contains("input: &inputs"));
+    app.release(&id)?;
+    assert_eq!(read()?, redirected);
+    app.set_key(Some(Agent::Mcode), Some("sk-changed-fixture"))?;
+    let changed = read()?;
+    assert!(changed.contains(super::super::LOCAL_PREFIX));
+    assert!(changed.contains("# Keep the quotes") && changed.contains("*inputs"));
+    assert!(!changed.contains("sk-fixture-only") && !changed.contains("sk-changed-fixture"));
+    app.disconnect(Agent::Mcode)?;
+    assert_eq!(read()?, original);
+    Ok(())
+}
+
+#[test]
+fn minimax_shared_connection_is_left_intact_and_can_still_export() -> Result<()> {
+    let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let home = temp.path();
+    let file = ".minimax/config.yaml";
+    let original = "custom_provider:\n  mine:\n    api: openai-completions\n    options: &shared\n      baseURL: https://api.ai-cove.com/v1\n      apiKey: sk-fixture-only\n      headers: { X-Test: private-value }\n    models: { chat: {} }\nother: *shared\n";
+    write(home, file, original)?;
+    let mut app = prepared(home)?;
+    app.auto_connect(false, false);
+    let state = json!(app.refresh());
+    let client = agent(&state, "mcode")?;
+    assert!(client["modeProblem"].is_string());
+    assert_eq!(field(client, "/native/providers/0/route")?, "direct");
+    assert!(!state.to_string().contains("sk-fixture-only"));
+    let before = app.state().catalog;
+    let content = json!(app.export_mcode_models()?).to_string();
+    assert!(content.contains("YOUR_API_KEY") && content.contains("chat"));
+    assert!(content.contains("http://127.0.0.1:34910/v1"));
+    assert!(!content.contains("sk-fixture-only") && !content.contains("private-value"));
+    assert_eq!(before, app.refresh().catalog);
+    assert!(
+        !app.state()
+            .catalog
+            .models
+            .iter()
+            .any(|m| m.raw_model_id == "chat")
+    );
+    app.disconnect(Agent::Mcode)?;
+    app.rescan();
+    assert!(agent(&json!(app.refresh()), "mcode")?["modeProblem"].is_null());
+    assert_eq!(
+        fs::read_to_string(home.join(file)).map_err(|e| e.to_string())?,
+        original
+    );
+    Ok(())
+}
+
+#[test]
 fn recognition_excludes_unrelated_hosts_disabled_profiles_and_local_tokens() -> Result<()> {
     let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
     let home = temp.path();

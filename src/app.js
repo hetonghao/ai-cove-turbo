@@ -24,6 +24,7 @@
   const MODEL_CONTEXT_MIN = 125_000;
   const MODEL_CONTEXT_DEFAULT = 275_000;
   const MODEL_REASONING_OPTIONS = ["low", "medium", "high", "xhigh", "max", "ultra"];
+  const MODEL_INPUT_LABELS = new Map([["text", "文本"], ["image", "图片"], ["audio", "音频"]]);
   const DEFAULT_MODEL_CAPABILITIES = Object.freeze({
     inputModalities: ["text", "image"],
     supportsSearchTool: false,
@@ -1680,7 +1681,7 @@
     editorTouchedFields.add(field);
     clearEditorError();
     const source = modelEditorElement(`[data-model-source-for="${field}"]`);
-    if (source) {
+    if (source && !candidateSave) {
       source.textContent = "来源：用户";
       source.dataset.source = "用户";
     }
@@ -1868,7 +1869,7 @@
     select.innerHTML = values.length
       ? values.map((effort) => '<option value="' + escapeHtml(effort) + '">' + escapeHtml(effort) + "</option>").join("")
       : '<option value="">待确认</option>';
-    if (candidateSave && values.length) select.innerHTML = '<option value="">跟随智能体</option>' + select.innerHTML;
+    if (candidateSave) select.innerHTML = '<option value="">跟随智能体</option>' + (values.length ? select.innerHTML : "");
     select.value = values.includes(current) ? current : candidateSave ? "" : values[0] || "";
   }
 
@@ -1880,6 +1881,19 @@
     const options = MODEL_REASONING_OPTIONS.map((effort) => '<label><input type="checkbox" data-model-field="model-effort" data-model-effort="' + escapeHtml(effort) + '"' + (selected.has(effort) ? " checked" : "") + ' /> <span>' + escapeHtml(effort) + "</span></label>").join("");
     const preserved = custom.length ? '<small class="b-model-editor__preserved-efforts">同时保留上游提供的 ' + escapeHtml(custom.join("、")) + "</small>" : "";
     container.innerHTML = options + preserved;
+  }
+
+  function renderEditorInputs() {
+    const container = modelEditorElement("[data-model-inputs]");
+    const current = editorDraft.inputModalities;
+    const selected = new Set(current?.length ? current : DEFAULT_MODEL_CAPABILITIES.inputModalities);
+    // Older candidates and upstream catalogs may declare additional modalities.
+    const types = new Set([...MODEL_INPUT_LABELS.keys(), ...selected]);
+    container.innerHTML = Array.from(types, (type) => {
+      const value = escapeHtml(type);
+      const label = escapeHtml(MODEL_INPUT_LABELS.get(type) || type);
+      return `<label title="${value}"><input type="checkbox" name="inputs" value="${value}" data-model-field="inputModalities" ${selected.has(type) ? "checked" : ""} /><span>${label}</span></label>`;
+    }).join("");
   }
 
   function renderModelEditor() {
@@ -1895,7 +1909,7 @@
     setEditorField("context-window", editorDraft.contextWindow);
     if (candidateSave) {
       setEditorField("apiFormat", editorDraft.apiFormat);
-      setEditorField("inputs", (editorDraft.inputModalities || []).join(", "));
+      renderEditorInputs();
     }
     renderEditorEffortOptions();
     syncEditorReasoningOptions();
@@ -1906,7 +1920,7 @@
       const levels = editorDraft.supportedReasoningLevels || [];
       reasoning.value = levels.some((level) => level.effort === editorDraft.defaultReasoningLevel)
         ? editorDraft.defaultReasoningLevel
-        : reasoning.value;
+        : candidateSave ? "" : reasoning.value;
     }
     ["slug", "displayName", "description", "contextWindow", "supportedReasoningLevels", "defaultReasoningLevel"].forEach((field) => {
       const source = modelEditorElement('[data-model-source-for="' + field + '"]');
@@ -1969,7 +1983,7 @@
   function openModelEditor(model, mode, sourceSlug = "", onCandidateSave = null) {
     candidateSave = onCandidateSave;
     const draftKey = `${candidateSave ? "candidate" : "model"}:${mode}:${sourceSlug || model?.slug || "new"}`;
-    const reuseDraft = editorDraftKey === draftKey && editorDraftDirty();
+    const reuseDraft = !candidateSave && editorDraftKey === draftKey && editorDraftDirty();
     editorMode = mode;
     if (!reuseDraft) {
       editorCappedAt = null;
@@ -1986,7 +2000,9 @@
       : mode === "edit" ? "模型 ID 固定。需要更换 ID 时，可以复制模型。" : "只需填写上游的模型 ID，其他设置可稍后调整。";
     const dialog = $("[data-model-editor]");
     dialog.dataset.mode = mode;
-    if (candidateSave && summary) summary.textContent = mode === "copy" ? "输入新的模型 ID，其余设置沿用原候选。" : "端点决定模型的请求协议。保存后可应用到不同智能体。";
+    if (candidateSave && summary) summary.textContent = mode === "copy" ? "输入新模型 ID，其余设置沿用原候选。" : "保存后，智能体的现有设置保持不变。";
+    const candidateFields = modelEditorElement("[data-candidate-fields]");
+    if (candidateFields) candidateFields.hidden = !candidateSave;
     if (!reuseDraft) {
       renderModelEditor();
       clearEditorError();
@@ -2027,7 +2043,11 @@
     };
     if (candidateSave) {
       result.apiFormat = read("apiFormat")?.value || null;
-      result.inputModalities = [...new Set(String(read("inputs")?.value || "").split(/[,，]/).map(v => v.trim()).filter(Boolean))];
+      const inputs = modelEditorElement("[data-model-inputs]").querySelectorAll("input:checked");
+      const modalities = Array.from(inputs, (input) => input.value);
+      const original = editorDraft.inputModalities || [];
+      result.inputModalities = original.length === modalities.length && original.every((type) => modalities.includes(type))
+        ? original : modalities;
       return result;
     }
     result.fieldSources = { ...(editorDraft.fieldSources || {}) };
@@ -2051,6 +2071,7 @@
     if (!model.slug) return { field: "slug", message: "请填写上游提供的模型 ID。" };
     if (editorMode !== "edit" && /\s/.test(model.slug)) return { field: "slug", message: "请去掉模型 ID 中的空格。" };
     if (candidateSave) {
+      if (!model.inputModalities.length) return { field: "inputModalities", message: "请至少勾选一种输入类型。" };
       const field = modelEditorElement('[data-model-field="context-window"]');
       if (field?.validity?.badInput || (model.contextWindow !== null && (!Number.isSafeInteger(model.contextWindow) || model.contextWindow < 1)))
         return { field: "context-window", message: "请填写正整数，或留空使用默认窗口。" };

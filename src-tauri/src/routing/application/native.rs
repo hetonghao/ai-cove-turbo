@@ -299,6 +299,38 @@ impl Manager {
         Ok(())
     }
 
+    // A read-only fallback for MiniMax users who cannot safely patch their YAML.
+    // Rebuild from recognized model IDs and formats only. Never export the source
+    // provider, its headers or credentials, and never add these models to the catalog.
+    pub(crate) fn export_mcode_models(&self) -> Result<Vec<serde_json::Value>> {
+        let app = Agent::Mcode;
+        let local = self.endpoint.as_deref().ok_or("请先启动本机通道")?;
+        let info = app.inspection(&self.home, local, false)?;
+        let mut selection = Selection::native(app);
+        selection.native = false;
+        let mut seen = std::collections::BTreeMap::new();
+        for row in info.providers {
+            for id in row.models {
+                let api = row
+                    .formats
+                    .get(&id)
+                    .copied()
+                    .ok_or("部分模型未声明端点，请从模型候选中指定端点后仅导出")?;
+                if let Some(previous) = seen.insert(id.clone(), api) {
+                    if previous != api {
+                        return Err("同一模型有多个端点，请从模型候选中指定端点后仅导出".into());
+                    }
+                    continue;
+                }
+                let mut model = Candidate::from_entry(PRESET, &id, &json!({}), "client");
+                model.api_format = Some(api);
+                selection.models.push(model);
+            }
+        }
+        selection.validate()?;
+        self.export_selection(&selection)
+    }
+
     pub(crate) fn disconnect(&mut self, agent: Agent) -> Result<()> {
         if agent == Agent::Codex {
             self.legacy_codex = false;

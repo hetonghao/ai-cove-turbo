@@ -93,11 +93,20 @@ pub(crate) async fn apply_application(runtime: Runtime<'_>, ticket: String) -> R
 pub(crate) async fn export_application(
     runtime: Runtime<'_>,
     request: Request,
+    from_client: Option<bool>,
 ) -> Result<Vec<Value>> {
     if request.upstream_id != PRESET {
         return Err("仅支持 AI Cove".into());
     }
-    runtime.with_routing(move |m| m.export(&request)).await
+    runtime
+        .with_routing(move |m| {
+            if from_client == Some(true) && request.agent == Agent::Mcode {
+                m.export_mcode_models()
+            } else {
+                m.export(&request)
+            }
+        })
+        .await
 }
 #[tauri::command]
 pub(crate) async fn release_target(runtime: Runtime<'_>, id: String) -> Result<()> {

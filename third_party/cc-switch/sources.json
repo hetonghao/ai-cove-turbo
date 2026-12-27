@@ -550,7 +550,7 @@
       ],
       "local": "src-tauri/src/cc_switch/yaml.rs",
       "anchor": "fn edit_provider",
-      "changes": "保留块编辑器与引用检查，扩展到 MiniMax 和 DeepSeek 凭据分段，原生校验见 providers.rs。",
+      "changes": "保留块编辑器与引用检查，扩展到 MiniMax 和 DeepSeek 凭据分段。MiniMax 优先原位替换 options 中的连接字段，保留模型区的锚点与引用，结果经全文校验。原生校验见 providers.rs。",
       "testFile": "src-tauri/src/cc_switch/yaml.rs",
       "tests": {
         "surgical_edits_preserve_every_untouched_byte": "surgical_edits_preserve_every_untouched_byte"

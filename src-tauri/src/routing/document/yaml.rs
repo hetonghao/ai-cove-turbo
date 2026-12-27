@@ -151,11 +151,12 @@ impl YamlFile {
                 .filter(|k| !next.contains_key(*k))
             {
                 count -= 1;
-                text = edit_provider(&text, field, key, None, count == 0)?;
+                text = edit_provider(&text, field, key, None, None, count == 0)?;
             }
             for (key, val) in next {
-                if previous.and_then(|m| m.get(key)) != Some(val) {
-                    text = edit_provider(&text, field, key, Some(val), false)?;
+                let old = previous.and_then(|m| m.get(key));
+                if old != Some(val) {
+                    text = edit_provider(&text, field, key, old, Some(val), false)?;
                 }
             }
         }
@@ -179,7 +180,7 @@ impl YamlFile {
                 Ok(doc)
             };
             if !(self == Self::DshCredentials && raw.trim().is_empty())
-                && rest(raw)? != rest(&text)?
+                && rest(raw.trim_start_matches('\u{feff}'))? != rest(&text)?
             {
                 return Err(INVALID.into());
             }

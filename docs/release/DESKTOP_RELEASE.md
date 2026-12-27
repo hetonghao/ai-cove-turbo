@@ -30,6 +30,7 @@ node scripts/agent-ui-qa.mjs conflict
 node scripts/agent-ui-qa.mjs shell
 node scripts/agent-ui-qa.mjs setup
 node scripts/agent-ui-qa.mjs modes
+node scripts/agent-ui-qa.mjs states
 node scripts/agent-ui-qa.mjs shell-conflict
 node scripts/agent-client-qa.mjs isolation-faults
 npm run desktop:build -- --no-bundle
@@ -56,7 +57,9 @@ TURBO_QA_UPGRADE=1 E="$E/upgrade" node scripts/agent-client-qa.mjs native-matrix
 TURBO_QA_UPGRADE=1 E="$E/upgrade" node scripts/agent-client-qa.mjs local-agents
 ```
 
-`inspect_local_cove_models` 是可选的只读检查，仅读取 `TURBO_INVENTORY_HOME` 下可见应用的连接与模型摘要，打印计数和登录方式。测试不初始化真实桌面进程或写入凭据库。
+`inspect_local_cove_models` 是可选的只读检查，仅读取 `TURBO_INVENTORY_HOME` 下可见应用的连接与模型摘要。登录相关标记仅反映客户端配置，无法确认登录会话。测试不初始化真实桌面进程或写入凭据库。
+
+升级模式下的 MiniMax Code 样本在模型参数中使用 YAML 锚点与别名。测试检查接管后的三种端点请求和退出后保留的引用。浏览器的 `states` 场景使用桌面窗口的默认和最小尺寸，检查长模型名、空候选清单、仅检测的 Antigravity 及保存提示。
 
 ### 本机智能体补充验证
 

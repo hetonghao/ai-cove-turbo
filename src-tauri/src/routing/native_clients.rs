@@ -133,6 +133,16 @@ async fn native_client_matrix() -> Result<()> {
                         "https://api.ai-cove.com",
                     )
                     .replace("YOUR_API_KEY", "fake-upstream-secret");
+                // MiniMax can write shared model parameters as YAML anchors.
+                // Exercise that shape with the real CLI in the isolated home.
+                let text = if agent == Agent::Mcode {
+                    let anchored = text.replacen("context: 128000", "context: &window 128000", 1);
+                    let shared = anchored.replace("context: 128000", "context: *window");
+                    assert!(shared.contains("&window") && shared.contains("*window"));
+                    shared
+                } else {
+                    text
+                };
                 fs::create_dir_all(path.parent().ok_or("fixture parent")?)
                     .map_err(|e| e.to_string())?;
                 // Client credentials require owner-only permissions, incl. DSH refs.
@@ -211,6 +221,10 @@ async fn native_client_matrix() -> Result<()> {
         }
         for (path, kind) in agent.files(home)? {
             if path.exists() {
+                if agent == Agent::Mcode && upgrade {
+                    let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+                    assert!(raw.contains("&window") && raw.contains("*window"));
+                }
                 let restored = super::super::document::Document::load(&path, kind)?;
                 let contents = restored.value.to_string();
                 let keys = restored
