@@ -64,10 +64,26 @@ impl YamlFile {
             return Err("DeepSeek Harness 凭据文件版本无法识别".into());
         }
         let mut result = serde_json::Map::new();
-        if self == Self::Mcode
-            && let Some(value) = native.get("defaultModel").and_then(Yaml::as_str)
-        {
-            result.insert("defaultModel".into(), json!(value));
+        // These settings are read-only. Model removal must see references even
+        // when the provider editor owns only one section of the file.
+        if self != Self::DshCredentials {
+            for key in [
+                "defaultModel",
+                "defaultProvider",
+                "default_model",
+                "model",
+                "roles",
+                "agents",
+                "aliases",
+                "fallbacks",
+            ] {
+                if let Some(value) = native.get(key) {
+                    result.insert(
+                        key.into(),
+                        serde_json::to_value(value).map_err(|_| INVALID)?,
+                    );
+                }
+            }
         }
         let field = self.section();
         if let Some(section) = native.get(field).filter(|v| !v.is_null()) {

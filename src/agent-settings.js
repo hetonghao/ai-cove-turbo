@@ -147,7 +147,7 @@
   const title = (name, note, actions = "") =>
     `<header class="rt-header"><div><h2>${name}</h2><p>${note}</p></div><div class="rt-actions">${actions}</div></header>`;
   const tag = (label, style = "") => `<span class="rt-tag ${style}">${esc(label)}</span>`;
-  function bind({ invoke, candidateRow, openModelEditor, navigate, onAgentsReady }) {
+  function bind({ invoke, candidateRow, openModelEditor, renderCodexAction, navigate, onAgentsReady }) {
     const catalog = document.querySelector("[data-routing-catalog]");
     if (!catalog) return;
     const agents = document.querySelector("[data-routing-agents]");
@@ -159,9 +159,10 @@
     const modelEditor = document.querySelector("[data-model-editor]");
     modelEditor.querySelector('[name="apiFormat"]').innerHTML = formatOptions(null);
     const checked = new Set();
+    const filters = { query: "", endpoint: "", agent: "" };
     let state,
       recent = [],
-      query = "",
+      usageIndex,
       busy = false,
       selecting = false,
       onSubmit,
@@ -297,6 +298,9 @@
       }
       document.querySelector("[data-candidate-count]").textContent = data.catalog.models.length;
       for (const key of checked) if (!find(key)) checked.delete(key);
+      const apps = visibleAgents().filter(editable);
+      if (filters.agent !== "unused" && !apps.some((app) => app.id === filters.agent)) filters.agent = "";
+      usageIndex = list.usage(apps.map((app) => ({ app, configured: groupsFor(app).configured })));
       renderCandidates();
       renderAgents();
       renderSetup();
@@ -309,19 +313,25 @@
         .map(([, value]) => value);
       tell(message || alerts.join(" · "), !message && alerts.length > 0);
     }
-    function usageLabel(item) {
-      return list
-        .usage(item, state.targets)
-        .map((u) => names[u.agent] + (u.changed ? " · 有差异" : ""))
-        .join("、");
+    function usageIcons(item) {
+      const used = usageIndex.get(item.rawModelId) || [];
+      if (!used.length) return '<span class="rt-used-by"><span class="sr-only">未应用</span></span>';
+      const labels = used.map(({ app, model }) => {
+        const changed = model.candidateId
+          ? list.differs(item, model)
+          : model.apiFormat && model.apiFormat !== item.apiFormat;
+        return app.name + (changed ? " · 与候选有差异" : "");
+      });
+      const tooltip = "rt-used-" + esc(item.candidateId);
+      const images = used.slice(0, 4).map(({ app }) => icon(app, app.name)).join("");
+      const extra = (max) => used.length > max ? `<span class="rt-more-${max}">+${used.length - max}</span>` : "";
+      return `<span class="rt-used-by c-transport__detail" tabindex="0" role="img" aria-label="已配置的智能体" aria-describedby="${tooltip}">${images}${extra(4)}${extra(2)}
+        <span class="c-transport__tooltip rt-usage-tooltip" role="tooltip" id="${tooltip}">${esc(labels.join("、"))}</span></span>`;
     }
     function modelRows() {
       const rows = state.catalog.models;
-      const term = query.toLowerCase();
       const body = ui("[data-rows]", catalog);
-      const visible = rows.filter((m) =>
-        [m.rawModelId, m.displayName].join(" ").toLowerCase().includes(term),
-      );
+      const visible = list.filter(rows, usageIndex, filters);
       const scroll = body.scrollTop;
       body.innerHTML =
         visible
@@ -329,18 +339,19 @@
             candidateRow({
               item,
               position,
-              source: sourceName(item.upstreamId),
-              usage: usageLabel(item),
+              endpoint: list.formats[item.apiFormat] || "待设置",
+              usage: usageIcons(item),
               pick: selecting
                 ? `<input type="checkbox" data-pick="${esc(item.candidateId)}" aria-label="选择 ${esc(item.rawModelId)}" ${checked.has(item.candidateId) ? "checked" : ""}>`
                 : "",
             }),
           )
           .join("") ||
-        `<p class="b-model-catalog__message">${rows.length ? "没有匹配的候选。" : "从 AI Cove 获取模型，或手动输入模型 ID。"}</p>`;
+        `<p class="b-model-catalog__message">${rows.length ? "没有匹配的候选。" + button("clear-filters", "清除筛选", "plain") : "从上游发现模型，或手动输入模型 ID。"}</p>`;
       body.scrollTop = scroll;
       const count = ui("[data-count]", catalog);
-      count.textContent = selecting ? `已选 ${checked.size} 个` : `${rows.length} 个候选`;
+      count.textContent = selecting ? `已选 ${checked.size} 个` : visible.length === rows.length
+        ? `${rows.length} 个候选` : `${visible.length} / ${rows.length} 个`;
       if (!selecting) return;
       ui('[data-rt="assign"]', catalog).disabled = !checked.size;
       const all = ui('[data-rt="pick-all"]', catalog);
@@ -357,7 +368,7 @@
       }
       const scroll = ui("[data-rows]", catalog)?.scrollTop || 0;
       catalog.innerHTML = `<header class="b-config-heading b-config-heading--catalog">
-        <div><h2>模型候选</h2><p>${selecting ? "勾选模型，再选择要应用的智能体。" : "拖动调整优先级，在编辑中设置 API 端点。"}</p></div>
+        <div><h2>模型候选</h2><p>${selecting ? "勾选模型，再选择要应用的智能体。" : "拖动调整优先级，编辑时选择端点。"}</p></div>
         <div class="b-catalog-review-actions">${
           selecting
             ? '<button type="button" class="b-catalog-review-open" data-rt="cancel-pick">取消</button><button type="button" class="b-catalog-review-open" data-rt="assign">下一步</button>'
@@ -365,7 +376,9 @@
         }
         </div></header>
         <div class="b-model-catalog__toolbar">
-          <span data-count></span><input type="search" data-search placeholder="搜索模型" aria-label="搜索模型" value="${esc(query)}">
+          <span data-count></span><input type="search" data-search placeholder="搜索模型" aria-label="搜索模型" value="${esc(filters.query)}">
+          <select data-candidate-filter="endpoint" aria-label="按端点类型筛选">${formatOptions(filters.endpoint, "全部端点")}${option("unset", "待设置", filters.endpoint)}</select>
+          <select data-candidate-filter="agent" aria-label="按智能体筛选">${option("", "全部智能体", filters.agent)}${option("unused", "未应用", filters.agent)}${visibleAgents().filter(editable).map((app) => option(app.id, app.name, filters.agent)).join("")}</select>
           <div class="b-model-catalog__toolbar-actions">${
             selecting
               ? '<button type="button" data-rt="pick-all">全选</button>'
@@ -422,19 +435,22 @@
       });
     }
 
+    function savedKeys() {
+      return state.agents.filter((app) => editable(app) && app.keySource === "agent");
+    }
     function discovery() {
       let results = [];
-      const keys = visibleAgents().filter((app) => editable(app) && app.keySource === "agent");
+      const keys = savedKeys().filter((app) => app.visible !== false);
       if (!state.globalKey && !keys.length) {
         keyEditor(null, true);
         return;
       }
       const choices =
-        (state.globalKey ? option("", "全局密钥", "") : "") +
+        (state.globalKey ? option("", "全局密钥", "") : '<option value="" disabled selected>选择专属密钥</option>') +
         keys.map((app) => option(app.id, app.name + " 专属密钥")).join("");
       show(
         "从上游发现",
-        "使用所选密钥获取 AI Cove 可用的模型。只加入勾选的模型。",
+        state.globalKey ? "默认使用全局密钥。只加入勾选的模型。" : "先设置全局密钥，或选择一把专属密钥获取模型。",
         `<div class="rt-toolbar"><select name="credential" aria-label="获取模型使用的密钥">${choices}</select>${button("fetch", "获取列表")}<input type="search" placeholder="搜索模型" aria-label="筛选发现结果" data-find></div><div data-found></div>`,
         submit("加入候选"),
         async (form) => {
@@ -452,21 +468,29 @@
       const fetch = ui('[data-rt="fetch"]');
       const select = ui('[name="credential"]');
       const found = ui("[data-found]");
+      const search = ui("[data-find]");
+      if (!state.globalKey) {
+        fetch.disabled = true;
+        found.innerHTML = button("setup-global", "设置全局密钥", "plain");
+      }
       select.onchange = () => {
         ++requestVersion;
         results = [];
+        search.value = "";
+        fetch.disabled = false;
         found.replaceChildren();
         tell("");
       };
-      ui("[data-find]").oninput = (event) => {
-        const term = event.target.value.trim().toLowerCase();
+      function filterResults() {
+        const term = search.value.trim().toLowerCase();
         for (const label of fields("label", found))
           label.hidden = !label.textContent.toLowerCase().includes(term);
-      };
-      fetch.onclick = async (event) => {
-        event.stopPropagation();
+      }
+      search.oninput = filterResults;
+      async function loadModels() {
         const version = ++requestVersion;
         fetch.disabled = true;
+        results = [];
         found.replaceChildren();
         tell("正在读取模型列表…");
         try {
@@ -479,31 +503,70 @@
               return `<label class="rt-pick"><input type="checkbox" name="incoming" value="${esc(m.candidateId)}" ${exists ? "disabled" : ""}><code>${esc(m.rawModelId)}</code>${tag(exists ? "已在清单" : list.formats[m.apiFormat] || "待选择")}</label>`;
             })
             .join("");
+          filterResults();
           tell(
             `找到 ${results.length} 个模型。${data.truncated ? "上游还有下一页，未显示的模型可手动添加。" : ""}`,
           );
         } catch (error) {
           if (version === requestVersion) tell(String(error), true);
         } finally {
-          fetch.disabled = false;
+          if (version === requestVersion) fetch.disabled = false;
         }
+      }
+      fetch.onclick = (event) => {
+        event.stopPropagation();
+        void loadModels();
       };
+      if (state.globalKey) void loadModels();
+    }
+    function keyFields(agent, saved, setupForm = false) {
+      const keys = agent ? [] : savedKeys();
+      const picker = keys.length
+        ? `<label>全局密钥来源<select name="keySource">${option("", "手动填写", "")}<optgroup label="已保存的专属密钥">${keys
+            .map((app) => option(app.id, app.name + (app.keyImported ? " · 自动识别" : " · 已保存")))
+            .join("")}</optgroup></select></label>`
+        : "";
+      return `${picker}<label>${saved ? "新密钥" : "AI Cove API 密钥"}<input ${!keys.length && !setupForm ? "autofocus" : ""} required name="apiKey" type="password" autocomplete="new-password" spellcheck="false" placeholder="粘贴 AI Cove 密钥" ${setupForm ? 'aria-describedby="setup-key-note"' : ""}></label>
+        <small data-key-copy hidden>保存时会复制所选密钥。以后修改专属密钥，已保存的全局密钥保持不变。</small>`;
+    }
+    function bindKeySource(form) {
+      const source = form.elements.keySource;
+      const field = form.elements.apiKey;
+      if (!source) return field;
+      source.onchange = () => {
+        const copy = Boolean(source.value);
+        field.value = "";
+        field.disabled = copy;
+        field.closest("label").hidden = copy;
+        ui("[data-key-copy]", form).hidden = !copy;
+      };
+      return source;
     }
     function renderSetup() {
       const badge = document.querySelector("[data-global-key-status]");
       badge.textContent = state.globalKey ? "全局密钥 · 已设置" : "设置全局密钥";
       if (!state.setupRequired || !setup.hidden || dialog.open || modelEditor.open) return;
       const installed = visibleAgents().filter(detected);
+      const managed = state.agents.some((app) => connected(app.id));
+      ui("[data-setup-fields]", setup).innerHTML = keyFields(null, false, true);
+      const firstField = bindKeySource(ui("form", setup));
+      ui('[data-rt="skip-setup"]', setup).textContent = managed ? "稍后设置" : "先用原生直连";
       const preview = ui("[data-setup-clients]", setup);
       preview.innerHTML = installed.length
-        ? `<div>${installed.slice(0, 6).map(icon).join("")}</div><span>检测到 ${installed.length} 个智能体。应用模型前保留原生直连。</span>`
+        ? `<div>${installed.slice(0, 6).map((app) => icon(app, app.name)).join("")}</div><span>检测到 ${installed.length} 个智能体。保留现有连接方式。</span>`
         : "稍后可在「智能体」中选择要接入的应用。";
       setup.hidden = false;
       navigate("settings");
-      ui("[name=apiKey]", setup).focus();
+      firstField.focus();
     }
     async function saveSecret(form, agent) {
       const field = form.elements.apiKey;
+      const source = form.elements.keySource?.value;
+      if (!agent && source) {
+        field.value = "";
+        await call("use_agent_key_as_global", { agent: source });
+        return;
+      }
       const input = { agent, apiKey: field.value.trim() };
       field.value = "";
       try {
@@ -520,17 +583,19 @@
       for (const button of fields("button", form)) button.disabled = true;
       try {
         if (useKey) await saveSecret(form, null);
-        else form.elements.apiKey.value = "";
-        await call("finish_setup");
+        else {
+          form.elements.apiKey.value = "";
+          await call("finish_setup");
+        }
         setup.hidden = true;
         navigate(useKey ? "catalog" : "settings");
-        await reload(useKey ? "全局密钥已保存。选择模型后，可应用到智能体。" : "已保留原生直连。");
+        await reload(useKey ? "全局密钥已保存。选择模型后，可应用到智能体。" : "已保留现有连接方式。");
         if (useKey) discovery();
       } catch (e) {
         if (setup.hidden) throw e;
         error.innerHTML = problem(e);
         error.hidden = false;
-        form.elements.apiKey.focus();
+        (form.elements.apiKey.disabled ? form.elements.keySource : form.elements.apiKey).focus();
       } finally {
         form.removeAttribute("aria-busy");
         for (const button of fields("button", form)) button.disabled = false;
@@ -568,7 +633,7 @@
       show(
         app ? app.name + " 专属密钥" : "AI Cove 全局密钥",
         note + keyEffect(agent),
-        `<div class="rt-fields"><label>${saved ? "新密钥" : "API 密钥"}<input autofocus required name="apiKey" type="password" autocomplete="new-password" spellcheck="false" placeholder="粘贴 AI Cove 密钥"></label>
+        `<div class="rt-fields">${keyFields(agent, saved)}
         <small>密钥保存在系统凭据库中。${app && !connected(agent) ? "使用原生直连时，仍由客户端认证。" : ""}</small></div>`,
         (canReset ? button("clear-key", reset, "plain", agent) : "") +
           submit(discoverAfter ? "保存并选择模型" : "保存密钥"),
@@ -579,6 +644,7 @@
           if (discoverAfter) discovery();
         },
       );
+      bindKeySource(ui("form")).focus();
     }
     function clearKey(agent) {
       const fallback = agent && state.globalKey;
@@ -844,14 +910,19 @@
                 ? "已检测到配置"
                 : "";
           const tone = issue ? "warning" : connected(app.id) ? "managed" : "";
+          const desktop = app.id === "codex" && !issue;
+          const actionStatus = desktop
+            ? `<span data-codex-status class="rt-status ${tone}" data-fallback="${esc(status)}"></span>
+              <button type="button" class="rt-button plain rt-restart" data-action="restart-codex" data-managed="${connected(app.id)}" hidden>重启</button>`
+            : status ? `<span class="rt-status ${tone}">${status}</span>` : "";
           const controls = editable(app)
             ? `<div class="rt-actions">
-          ${status ? `<span class="rt-status ${tone}">${status}</span>` : ""}
+          ${actionStatus}
           <button class="rt-button rt-manage" type="button" data-rt="manage" data-id="${esc(app.id)}" aria-label="${esc(action + " " + app.name)}" aria-haspopup="dialog">${action}<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg></button>
         </div>`
             : "";
           return `<article class="rt-agent" data-client="${esc(app.id)}"><div class="rt-line">
-          ${icon(app)}<div class="rt-name"><b>${esc(app.name)}</b><small title="${summary}">${summary}</small></div>
+          ${icon(app)}<div class="rt-name"><b>${esc(app.name)}</b><small title="${summary}">${summary}</small>${desktop ? '<small data-codex-advice hidden></small>' : ""}</div>
           ${controls}</div></article>`;
         })
         .join("");
@@ -862,8 +933,10 @@
           ? `<p class="rt-note">${esc(hiddenActive.map((app) => app.name).join("、"))} 的接入仍保留。重新勾选后可以调整。</p>`
           : "") +
         `<footer class="rt-note"><span>手动接入　<code>${esc(state.endpoint || "本机通道未启动")}</code></span><span>检测结果仅反映本机配置。</span></footer>`;
+      const restart = ui('[data-action="restart-codex"]', agents);
+      if (restart) renderCodexAction(restart);
     }
-    function configuredRow(model, groups) {
+    function configuredRow(model, groups, app) {
       const id = esc(model.rawModelId);
       const primary = model.rawModelId === groups.defaultModel ? tag("默认", "ready") : "";
       const status =
@@ -872,7 +945,86 @@
           : `<small class="rt-added">${state.problems?.catalog ? "清单只读" : "已在候选"}</small>`;
       return `<li class="rt-configured" data-configured-model="${id}">
         <div class="rt-model-id"><code>${id}</code>${primary}</div>
-        <small>${esc(list.formats[model.apiFormat] || "待确认端点")}</small>${status}</li>`;
+        <small>${esc(list.formats[model.apiFormat] || "待确认端点")}</small>${status}
+        <button type="button" class="rt-button plain rt-remove-model" data-rt="remove-configured" data-id="${id}" aria-label="从 ${esc(app.name)} 移除 ${id}" aria-haspopup="dialog">移除</button></li>`;
+    }
+    function removeConfigured(modelId) {
+      const agent = ui("[data-manager]").dataset.manager;
+      const app = client(agent);
+      const { assignments } = groupsFor(app);
+      const sources = assignments
+        .filter((t) => (t.active || t.attached) && t.selection.upstreamId === "ai-cove" &&
+          t.selection.models.some((m) => m.rawModelId === modelId))
+        .map((t) => ({ id: t.id, label: t.selection.project ? "项目 · " + t.selection.project : "Turbo 手动分配" }));
+      if (nativeModels(app).some((m) => m.rawModelId === modelId))
+        sources.push({ id: null, label: "客户端原有的 AI Cove 配置" });
+      if (!sources.length) throw new Error("配置已变化，请重新检测后再试。");
+      const selected = new Set(fields('[name="chosen"]:checked').map((box) => box.value));
+      const top = ui("#rt-configured").scrollTop;
+      const multiple = sources.length > 1;
+      const scope = multiple
+        ? `<label>选择要移除的配置<select name="scope">${sources.map((s, i) => option(String(i), s.label, "0")).join("")}</select></label>
+          <small>这个模型有多处配置。移除一处后，其他配置仍会显示。</small>`
+        : `<p>${esc(sources[0].label)}</p>`;
+      let preview;
+      show(
+        "从 " + app.name + " 移除模型",
+        "只修改选定的配置。保留模型候选和其他智能体的设置。",
+        `<div class="rt-fields rt-removal">${scope}<strong>${esc(modelId)}</strong><div data-removal-preview role="status"></div></div>`,
+        submit("确认移除", "danger"),
+        async () => {
+          if (!preview) return;
+          const { ticket } = preview;
+          preview = null;
+          confirm.disabled = true;
+          try {
+            await call("apply_model_removal", { ticket });
+          } catch (error) {
+            feedback.innerHTML = button("preview-removal", "重新预览");
+            throw error;
+          }
+          await reload();
+          manageAgent(agent, undefined, selected);
+          ui("#rt-configured").scrollTop = top;
+          tell(`已从 ${app.name} 的所选配置移除 ${modelId}。请重新加载客户端。`);
+          ui('[role="tab"][aria-selected="true"]').focus({ preventScroll: true });
+        },
+      );
+      const picker = ui('[name="scope"]');
+      const confirm = ui('[type="submit"]');
+      const feedback = ui("[data-removal-preview]");
+      async function prepare() {
+        const source = sources[Number(picker?.value || 0)];
+        const version = ++requestVersion;
+        confirm.disabled = true;
+        preview = null;
+        tell("");
+        feedback.textContent = "正在核对模型引用和配置文件…";
+        try {
+          const data = await call("preview_model_removal", { agent, modelId, targetId: source.id });
+          if (version !== requestVersion) return;
+          const note = data.release
+            ? "这是本次分配的最后一个模型。移除后将解除这项分配，恢复之前的配置。"
+            : !source.id && agent === "codex"
+              ? "从 Codex 可选列表移除，保留目录中的模型定义。"
+              : data.entries > 1 ? `将一并移除 ${data.entries} 处同名的 AI Cove 模型。` : "";
+          feedback.innerHTML = `${note ? `<p>${esc(note)}</p>` : ""}<b>将修改的文件</b>${data.files.map((path) => `<code>${esc(path)}</code>`).join("")}`;
+          preview = data;
+          confirm.disabled = false;
+        } catch (error) {
+          if (version !== requestVersion) return;
+          feedback.innerHTML = `<div class="rt-error">${problem(error)}</div>${source.id
+            ? button("configure", "调整分配", "", source.id)
+            : configPaths(app) + (app.paths.length ? button("copy-path", "复制配置路径", "", agent) : "")}`;
+        }
+      }
+      if (picker) picker.onchange = prepare;
+      feedback.onclick = (event) => {
+        if (event.target.dataset.rt !== "preview-removal") return;
+        event.stopPropagation();
+        void prepare();
+      };
+      void prepare();
     }
     function manageAgent(agent, issue, selectedIds = new Set()) {
       const app = client(agent);
@@ -926,7 +1078,7 @@
             .filter((target) => target.problem)
             .map(targetRow)
             .join("")}
-          ${configured.length ? `<ul class="rt-configured-list">${configured.map((model) => configuredRow(model, groups)).join("")}</ul>` : `<p class="rt-model-empty">${empty}</p>`}
+          ${configured.length ? `<ul class="rt-configured-list">${configured.map((model) => configuredRow(model, groups, app)).join("")}</ul>` : `<p class="rt-model-empty">${empty}</p>`}
           ${assignments
             .filter((target) => !target.problem)
             .map(targetRow)
@@ -1316,6 +1468,9 @@
         case "manage":
           manageAgent(id);
           break;
+        case "remove-configured":
+          removeConfigured(id);
+          break;
         case "add-configured":
         case "add-all-configured":
           await addConfigured(control);
@@ -1372,6 +1527,11 @@
             () => save(list.remove(state.catalog.models, id), "已移除候选。"),
           );
           break;
+        case "clear-filters":
+          Object.assign(filters, { query: "", endpoint: "", agent: "" });
+          renderCandidates();
+          ui("[data-search]", catalog).focus();
+          break;
         case "start-pick":
         case "cancel-pick":
           checked.clear();
@@ -1420,6 +1580,9 @@
         case "key":
           keyEditor(id || null);
           break;
+        case "setup-global":
+          keyEditor(null, true);
+          break;
         case "clear-key":
           clearKey(id || null);
           break;
@@ -1449,13 +1612,20 @@
     });
     catalog.addEventListener("input", (event) => {
       if (event.target.hasAttribute("data-search")) {
-        query = event.target.value;
+        filters.query = event.target.value;
+        ui("[data-rows]", catalog).scrollTop = 0;
         modelRows();
       }
     });
     catalog.addEventListener("change", (event) => {
       const field = event.target;
-      const { pick } = field.dataset;
+      const { pick, candidateFilter } = field.dataset;
+      if (candidateFilter) {
+        filters[candidateFilter] = field.value;
+        ui("[data-rows]", catalog).scrollTop = 0;
+        modelRows();
+        return;
+      }
       if (!pick) return;
       if (field.checked) checked.add(pick);
       else checked.delete(pick);

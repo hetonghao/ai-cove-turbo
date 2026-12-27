@@ -3,6 +3,7 @@
 use super::{Agent, ApiFormat, BTreeMap, Document, Kind, Path, PathBuf, Result, Serialize, Value};
 use crate::routing::{LOCAL_PREFIX, document::YamlFile};
 use std::collections::BTreeSet;
+mod removal;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,6 +24,8 @@ pub(crate) struct ProviderSummary {
     pub(in crate::routing) formats: BTreeMap<String, ApiFormat>,
     #[serde(skip)]
     id: String,
+    #[serde(skip)]
+    locations: Vec<(PathBuf, Vec<String>)>,
 }
 
 #[derive(Default, Serialize)]
@@ -360,6 +363,7 @@ impl Reader<'_> {
                 formats,
                 route,
                 profiles: vec![],
+                locations: vec![(file.to_path_buf(), path(prefix, ""))],
             },
         );
     }
@@ -382,6 +386,7 @@ impl Reader<'_> {
                 && r.route == row.route
         }) {
             existing.profiles.extend(row.profiles);
+            existing.locations.extend(row.locations);
         } else {
             self.output.providers.push(row);
         }

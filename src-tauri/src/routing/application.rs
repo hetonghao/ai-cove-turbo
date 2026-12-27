@@ -129,6 +129,7 @@ pub(crate) struct Manager {
     evidence: BTreeMap<String, DiscoveryEvidence>,
     targets: BTreeMap<String, Receipt>,
     previews: BTreeMap<String, PendingPreview>,
+    removal: Option<removal::PendingRemoval>,
     key_notes: BTreeMap<Agent, String>,
     problems: BTreeMap<String, String>,
 }
@@ -182,6 +183,7 @@ impl Manager {
             evidence: BTreeMap::new(),
             targets: BTreeMap::new(),
             previews: BTreeMap::new(),
+            removal: None,
             key_notes: BTreeMap::new(),
             problems,
         }
@@ -333,9 +335,6 @@ impl Manager {
             .sources
             .get(PRESET)
             .is_ok_and(|source| source.credential_version.is_some());
-        let mut configured = global_key
-            || !self.sources.agent_keys.is_empty()
-            || self.targets.values().any(|r| !r.selection.native);
         for row in &mut agents {
             let Ok(agent) = serde_json::from_value::<Agent>(row["id"].clone()) else {
                 continue;
@@ -366,10 +365,7 @@ impl Manager {
                     self.endpoint.as_deref().unwrap_or("http://127.0.0.1:44175"),
                     false,
                 ) {
-                    Ok(info) => {
-                        configured |= !info.providers.is_empty();
-                        row["native"] = json!(info);
-                    }
+                    Ok(info) => row["native"] = json!(info),
                     Err(error) => row["error"] = json!(error),
                 }
             }
@@ -381,7 +377,7 @@ impl Manager {
         State {
             catalog,
             global_key,
-            setup_required: !configured
+            setup_required: !global_key
                 && self.endpoint.is_some()
                 && !self.root.join("setup-complete.json").exists(),
             agents,
@@ -419,6 +415,15 @@ impl Manager {
     pub(crate) fn finish_setup(&self) -> Result<()> {
         save_json(&self.root.join("setup-complete.json"), &true)
     }
+    pub(crate) fn use_agent_key_as_global(&mut self, agent: Agent) -> Result<()> {
+        let source = self.sources.effective(PRESET, Some(agent))?;
+        // A removed agent key must never silently resolve to the current global key.
+        if source.owner != Some(agent) {
+            return Err("这把专属密钥已移除，请重新选择或手动填写。".into());
+        }
+        let key = source.secret(&self.vault)?;
+        self.set_key(None, Some(&key))
+    }
     pub(crate) fn set_key(&mut self, agent: Option<Agent>, key: Option<&str>) -> Result<()> {
         self.sources.set_key(
             &self.root.join("upstreams.json"),
@@ -455,7 +460,7 @@ impl Manager {
             self.key_notes.remove(&agent);
         }
         self.refresh_key_routes(agent)?;
-        if key.is_some() {
+        if agent.is_none() && key.is_some() {
             self.finish_setup()?;
         }
         Ok(())
@@ -910,6 +915,8 @@ impl Manager {
 mod lifecycle;
 mod native;
 mod native_locks;
+mod removal;
+pub(crate) use removal::RemovalPreview;
 
 #[cfg(test)]
 impl Manager {

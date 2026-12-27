@@ -1,12 +1,6 @@
 use super::*;
 use std::path::Path;
 
-fn field<'a>(value: &'a Value, path: &str) -> Result<&'a Value> {
-    value
-        .pointer(path)
-        .ok_or_else(|| format!("missing field {path}"))
-}
-
 fn write(home: &Path, path: &str, contents: &str) -> Result<()> {
     let path = home.join(path);
     fs::create_dir_all(path.parent().ok_or("directory")?).map_err(|e| e.to_string())?;
@@ -318,7 +312,7 @@ fn verify_imported_key(manager: &mut Manager) -> Result<()> {
         "turbo"
     );
     assert_eq!(field(&state, "/globalKey")?, &json!(false));
-    assert_eq!(field(&state, "/setupRequired")?, &json!(false));
+    assert_eq!(field(&state, "/setupRequired")?, &json!(true));
     assert!(!state.to_string().contains("sk-"));
     assert_eq!(
         manager
@@ -497,6 +491,51 @@ async fn global_and_agent_keys_are_isolated_across_previews_bindings_and_revocat
         "Bearer sk-new-global"
     );
     app.shutdown()
+}
+
+#[test]
+fn first_run_can_copy_a_selected_key_without_sharing_future_edits() -> Result<()> {
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let home = tmp.path();
+    let data = home.join("data");
+    let mut app = Manager::new(home.into(), &data);
+    app.listen("http://127.0.0.1:44175/v1");
+    app.set_key(Some(Agent::Pi), Some("sk-a-fixture"))?;
+    app.set_key(Some(Agent::Codex), Some("sk-b-fixture"))?;
+    assert_eq!(field(&json!(app.state()), "/setupRequired")?, true);
+    app.set_store_locked(true);
+    assert!(app.use_agent_key_as_global(Agent::Pi).is_err());
+    app.set_store_locked(false);
+    assert_eq!(field(&json!(app.state()), "/globalKey")?, false);
+    app.use_agent_key_as_global(Agent::Codex)?;
+    let state = json!(app.state());
+    assert_eq!(field(&state, "/globalKey")?, true);
+    assert_eq!(field(&state, "/setupRequired")?, false);
+    assert_eq!(field(agent(&state, "codex")?, "/keySource")?, "agent");
+    assert!(!state.to_string().contains("-fixture"));
+    assert!(app.use_agent_key_as_global(Agent::Mcode).is_err());
+    app.set_key(Some(Agent::Codex), None)?;
+    assert!(app.use_agent_key_as_global(Agent::Codex).is_err());
+    assert_eq!(
+        app.discover_for(None)?
+            .1
+            .get("authorization")
+            .ok_or("auth header")?,
+        "Bearer sk-b-fixture"
+    );
+    assert_eq!(
+        app.discover_for(Some(Agent::Pi))?
+            .1
+            .get("authorization")
+            .ok_or("auth header")?,
+        "Bearer sk-a-fixture"
+    );
+    assert!(
+        !fs::read_to_string(data.join("routing/upstreams.json"))
+            .map_err(|e| e.to_string())?
+            .contains("-fixture")
+    );
+    Ok(())
 }
 
 #[test]

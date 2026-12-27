@@ -64,6 +64,12 @@ fn damaged_legacy_catalog_keeps_target_recovery_available() -> Result<()> {
     Ok(())
 }
 
+fn field<'a>(value: &'a Value, path: &str) -> Result<&'a Value> {
+    value
+        .pointer(path)
+        .ok_or_else(|| format!("missing field {path}"))
+}
+
 fn prepared(root: &std::path::Path) -> Result<Manager> {
     let mut app = Manager::new(root.to_path_buf(), &root.join("data"));
     app.migrate(PRESET)?;
@@ -918,6 +924,8 @@ mod isolation_tests;
 
 #[path = "recognition_tests.rs"]
 mod recognition_tests;
+#[path = "removal_tests.rs"]
+mod removal_tests;
 
 #[path = "client_matrix_tests.rs"]
 mod client_matrix_tests;

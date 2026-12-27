@@ -382,6 +382,39 @@ impl AppRuntime {
             .map_err(|_| "无法完成配置操作".to_owned())?
     }
 
+    pub(crate) async fn apply_model_removal(
+        self: &Arc<Self>,
+        ticket: String,
+    ) -> Result<(), String> {
+        let runtime = self.clone();
+        self.with_routing(move |m| {
+            let agent = m.apply_model_removal(&ticket)?;
+            if agent == crate::routing::Agent::Codex
+                && !m.codex_bound()
+                && lock_mutex(&runtime.catalog).state == "owned"
+            {
+                // Update the legacy catalog's revision under the same write lock.
+                // Otherwise its next sync mistakes our own edit for an external one.
+                match catalog::read_catalog(
+                    runtime.paths.catalog_home(),
+                    &runtime.paths.config_path,
+                    &runtime.paths.catalog_recovery_path(),
+                    true,
+                    false,
+                    false,
+                ) {
+                    Ok(next) => {
+                        runtime.set_pending_verification_models(std::iter::empty());
+                        runtime.publish_catalog(next);
+                    }
+                    Err(error) => runtime.report_catalog_error(&error),
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
     pub(crate) fn tray_text(&self) -> &'static str {
         let status = read_lock(&self.status);
         if status.config_state == "starting" {
@@ -711,18 +744,22 @@ impl AppRuntime {
             return;
         };
         status.ai_cove_upstream_fix_available = false;
-        status.restart_required = false;
         status.codex_config_present = true;
         match binding {
             Ok(binding) => {
                 status.config_state = "managed".into();
-                status.codex_state = "assigned".into();
                 status.provider.clone_from(&binding.source.name);
                 status.upstream.clone_from(&binding.source.root);
                 status.ai_cove_upstream = binding.source.is_preset();
+                if matches!(status.codex_state.as_str(), "restarting" | "restart_failed") {
+                    return;
+                }
+                status.restart_required = false;
+                status.codex_state = "assigned".into();
                 status.config_message = "Codex 由智能体配置管理，请在智能体页检查实际请求".into();
             }
             Err(reason) => {
+                status.restart_required = false;
                 status.config_state = "blocked".into();
                 status.codex_state = "unavailable".into();
                 status.config_message = reason;
@@ -2759,6 +2796,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn removing_legacy_codex_model_updates_catalog_revision_and_restart_state()
+    -> Result<(), Box<dyn Error>> {
+        let root = tempdir()?;
+        let home = root.path().join("home");
+        let config_path = home.join(".codex/config.toml");
+        fs::create_dir_all(home.join(".codex/model-catalogs"))?;
+        fs::write(
+            &config_path,
+            "model_provider='relay'\nmodel='writer'\nreview_model='reviewer'\n[model_providers.relay]\nbase_url='https://api.ai-cove.com/v1'\n",
+        )?;
+        let path = catalog::fixed_catalog_path(&home);
+        let rows = ["writer", "reviewer", "remove-me"]
+            .map(|slug| catalog::client_model(CatalogModel::basic(slug.into())));
+        fs::write(&path, serde_json::json!({"models": rows}).to_string())?;
+        let runtime = AppRuntime::new(RuntimePaths {
+            config_path,
+            data_dir: root.path().join("data"),
+        });
+        runtime.initialize().await;
+        let initial = runtime.status().await.catalog;
+        let preview = runtime
+            .with_routing(|m| {
+                let agent = crate::routing::Agent::Codex;
+                assert!(m.preview_model_removal(agent, "writer", None).is_err());
+                assert!(m.preview_model_removal(agent, "reviewer", None).is_err());
+                m.preview_model_removal(agent, "remove-me", None)
+            })
+            .await?;
+        runtime.apply_model_removal(preview.ticket).await?;
+        let next = runtime.status().await.catalog;
+        assert!(next.restart_required && !next.loaded);
+        assert_ne!(initial.revision, next.revision);
+        assert_eq!(next.revision, catalog::revision(&fs::read(&path)?));
+        assert!(
+            next.models
+                .iter()
+                .any(|m| m.slug == "remove-me" && m.visibility == "hide")
+        );
+        runtime.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn legacy_codex_and_explicit_target_release_in_order() -> Result<(), Box<dyn Error>> {
         use crate::routing::{Candidate, PRESET, application::Request};
         use serde_json::json;
@@ -2808,6 +2888,13 @@ command="keep"
                 .is_err()
         );
         assert_eq!(runtime.status().await.codex_state, "assigned");
+        runtime.mark_desktop_restarting();
+        assert_eq!(runtime.status().await.codex_state, "restarting");
+        runtime.mark_desktop_restart_failed("模拟失败");
+        let failed = runtime.status().await;
+        assert_eq!(failed.codex_state, "restart_failed");
+        assert_eq!(failed.config_message, "模拟失败");
+        runtime.mark_desktop_restarted(None);
         runtime.with_routing(|m| m.revoke(PRESET)).await?;
         let paused = runtime.status().await;
         assert_eq!(paused.codex_state, "unavailable");

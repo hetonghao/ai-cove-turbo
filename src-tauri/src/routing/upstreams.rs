@@ -154,8 +154,11 @@ impl Upstream {
             .as_bytes(),
         ))
     }
+    pub(super) fn secret(&self, vault: &Vault) -> Result<String> {
+        vault.get(&self.credential_id()?)
+    }
     pub(super) fn headers(&self, vault: &Vault) -> Result<HeaderMap> {
-        let key = vault.get(&self.credential_id()?)?;
+        let key = self.secret(vault)?;
         let (header_name, value) = match self.auth {
             Auth::Bearer => (header::AUTHORIZATION, format!("Bearer {key}")),
             Auth::Anthropic => (header::HeaderName::from_static("x-api-key"), key),

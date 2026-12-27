@@ -12,7 +12,7 @@ use crate::routing::{
 use std::collections::BTreeSet;
 
 impl Selection {
-    fn native(agent: Agent) -> Self {
+    pub(super) fn native(agent: Agent) -> Self {
         Self {
             native: true,
             custom_order: false,
@@ -173,20 +173,18 @@ impl Manager {
                 continue;
             };
             let id = agent.native_id();
+            let journal = self.client_journal(agent);
+            if journal.is_file()
+                && let Err(error) = agent.native_files(&self.home).and_then(|files| {
+                    let paths = files.into_iter().map(|(path, _)| path).collect::<Vec<_>>();
+                    let _locks = super::native_locks::acquire(agent, paths.iter())?;
+                    transaction::recover(&journal, &paths)
+                })
+            {
+                self.problems.insert(id, error);
+                continue;
+            }
             if direct.contains(&agent) {
-                let journal = self
-                    .root
-                    .join("direct")
-                    .join(format!("{}.json", agent.id()));
-                if journal.is_file()
-                    && let Err(error) = agent.native_files(&self.home).and_then(|files| {
-                        let paths = files.into_iter().map(|(path, _)| path).collect::<Vec<_>>();
-                        let _locks = super::native_locks::acquire(agent, paths.iter())?;
-                        transaction::recover(&journal, &paths)
-                    })
-                {
-                    self.problems.insert(id, error);
-                }
                 continue;
             }
             if app.get("detected").and_then(serde_json::Value::as_bool) != Some(true)
@@ -271,10 +269,9 @@ impl Manager {
         {
             return Err("请先在已分配模型中调整或解除接入".into());
         }
-        let mut selection = Selection::native(agent);
-        let id = selection.id();
+        let selection = Selection::native(agent);
         let local = self.endpoint.clone().ok_or("本机通道未启动")?;
-        let (mut docs, conflict) = self.docs(&selection, false)?;
+        let (docs, conflict) = self.docs(&selection, false)?;
         if conflict {
             return Err("连接已在外部修改，保留客户端设置".into());
         }
@@ -295,6 +292,21 @@ impl Manager {
         if agent == Agent::Codex && legacy_codex && !replace {
             return Ok(true);
         }
+        self.install_native(agent, docs, info, replace)?;
+        Ok(true)
+    }
+
+    pub(super) fn install_native(
+        &mut self,
+        agent: Agent,
+        mut docs: Vec<super::Document>,
+        info: Inspection,
+        replace: bool,
+    ) -> Result<()> {
+        let mut selection = Selection::native(agent);
+        let id = selection.id();
+        let local = self.endpoint.as_deref().ok_or("本机通道未启动")?;
+        let source = self.sources.effective(PRESET, Some(agent))?;
         let token = if replace {
             format!("{LOCAL_PREFIX}{}", random_id()?)
         } else {
@@ -332,8 +344,7 @@ impl Manager {
             &auth,
             &token,
         );
-        self.commit_documents(selection, docs, version, credential_version, Some(binding))?;
-        Ok(true)
+        self.commit_documents(selection, docs, version, credential_version, Some(binding))
     }
 
     pub(crate) fn connect_existing(&mut self, agent: Agent, legacy_codex: bool) -> Result<()> {
@@ -424,22 +435,32 @@ impl Manager {
                 json!(format!("https://api.ai-cove.com{}", link.suffix)),
             )?;
         }
+        self.commit_client_edits(agent, docs)
+    }
+
+    fn client_journal(&self, agent: Agent) -> std::path::PathBuf {
+        self.root
+            .join("direct")
+            .join(format!("{}.json", agent.id()))
+    }
+
+    pub(super) fn commit_client_edits(
+        &self,
+        agent: Agent,
+        docs: Vec<super::Document>,
+    ) -> Result<()> {
         let plans = docs
             .into_iter()
-            .filter(|doc| !doc.changes().is_empty())
             .map(|doc| doc.prepare(&self.vault, false).map(|p| p.0))
             .collect::<Result<Vec<_>>>()?;
         if plans.is_empty() {
             return Ok(());
         }
-        let _locks = super::native_locks::acquire(agent, plans.iter().map(|p| &p.path))?;
-        transaction::commit(
-            &self
-                .root
-                .join("direct")
-                .join(format!("{}.json", agent.id())),
-            &plans,
-        )
+        let _locks = super::native_locks::acquire(
+            agent,
+            plans.iter().filter(|p| !p.is_noop()).map(|p| &p.path),
+        )?;
+        transaction::commit(&self.client_journal(agent), &plans)
     }
 }
 

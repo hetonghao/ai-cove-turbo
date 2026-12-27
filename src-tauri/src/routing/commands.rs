@@ -1,6 +1,6 @@
 use super::{
     Agent, Candidate, Discovery, PRESET, Result,
-    application::{Preview, Request, State},
+    application::{Preview, RemovalPreview, Request, State},
 };
 use crate::runtime::AppRuntime;
 use serde_json::Value;
@@ -48,6 +48,12 @@ pub(crate) async fn set_cove_key(
 ) -> Result<()> {
     runtime
         .with_routing(move |m| m.set_key(agent, api_key.as_deref()))
+        .await
+}
+#[tauri::command]
+pub(crate) async fn use_agent_key_as_global(runtime: Runtime<'_>, agent: Agent) -> Result<()> {
+    runtime
+        .with_routing(move |m| m.use_agent_key_as_global(agent))
         .await
 }
 #[tauri::command]
@@ -107,6 +113,21 @@ pub(crate) async fn export_application(
             }
         })
         .await
+}
+#[tauri::command]
+pub(crate) async fn preview_model_removal(
+    runtime: Runtime<'_>,
+    agent: Agent,
+    model_id: String,
+    target_id: Option<String>,
+) -> Result<RemovalPreview> {
+    runtime
+        .with_routing(move |m| m.preview_model_removal(agent, &model_id, target_id.as_deref()))
+        .await
+}
+#[tauri::command]
+pub(crate) async fn apply_model_removal(runtime: Runtime<'_>, ticket: String) -> Result<()> {
+    runtime.apply_model_removal(ticket).await
 }
 #[tauri::command]
 pub(crate) async fn release_target(runtime: Runtime<'_>, id: String) -> Result<()> {

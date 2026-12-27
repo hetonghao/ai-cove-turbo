@@ -118,7 +118,7 @@ fn project_catalog(s: &Selection, catalog: &mut Document) -> Result<()> {
             .get("slug")
             .and_then(Value::as_str)
             .ok_or("原有模型缺少 slug")?;
-        if !positions.contains_key(slug) && row.get("visibility").is_some_and(|v| v == "list") {
+        if !positions.contains_key(slug) && row.get("visibility").is_none_or(|v| v == "list") {
             row["visibility"] = json!("hide");
         }
     }

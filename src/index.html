@@ -118,7 +118,6 @@
                   <header class="c-health-heading"><div><span class="c-overline">HEALTH</span><h2 id="live-health-title">实时状态</h2></div><button class="c-health-strands-button" type="button" data-action="toggle-connections" aria-controls="connection-inspector" aria-expanded="false" aria-haspopup="dialog" title="查看当前 WebSocket 连接"><canvas class="c-health-strands" data-strands data-count="0" aria-hidden="true"></canvas><span class="sr-only">查看当前 WebSocket 连接</span></button></header>
                   <ul class="c-health-list">
                     <li><span>服务</span><strong class="c-state state-indicator" data-state="service-runtime" data-status="waiting">正在读取</strong></li>
-                    <li><span>Codex</span><span class="c-health-list__value"><strong class="c-state state-indicator" data-state="restart-runtime" data-status="waiting">待确认</strong><button class="c-health-list__action" type="button" data-action="restart-codex" data-required="false" data-restart-hint>重启</button></span></li>
                     <li><span>HTTP 压缩</span><strong class="c-state state-indicator" data-state="http-zstd-runtime" data-status="waiting">待验证</strong></li>
                     <li><span>WebSocket 连接</span><strong class="c-state state-indicator" data-state="websocket-runtime" data-status="waiting">待验证</strong></li>
                     <li><span>WebSocket 压缩</span><strong class="c-state state-indicator" data-state="websocket-zstd-runtime" data-status="waiting">待验证</strong></li>
@@ -250,9 +249,8 @@
                 <form class="rt-setup-form">
                   <img class="turbo-icon" src="./assets/turbo-icon.png" alt="" width="48" height="48" />
                   <h2 id="setup-title" tabindex="-1">连接 AI Cove</h2>
-                  <p>全局密钥可供多个智能体使用，也能为单个智能体设置专属密钥。</p>
-                  <label for="cove-first-key">AI Cove API 密钥</label>
-                  <input id="cove-first-key" name="apiKey" type="password" required autocomplete="new-password" spellcheck="false" placeholder="粘贴密钥" aria-describedby="setup-key-note" />
+                  <p>用全局密钥发现模型。已有专属密钥的智能体会继续使用自己的密钥。</p>
+                  <div class="rt-setup-fields" data-setup-fields></div>
                   <small id="setup-key-note">密钥保存在此设备的系统凭据库中。</small>
                   <div class="rt-setup-clients" data-setup-clients></div>
                   <p role="alert" class="rt-error" data-setup-error hidden></p>
@@ -272,12 +270,10 @@
                   <section class="b-activation" aria-labelledby="b-activation-title">
                     <header class="b-activation__header">
                       <div class="b-activation__summary"><p class="eyebrow">生效链路</p><h2 id="b-activation-title" data-state="activation-summary">正在读取真实状态</h2></div>
-                      <button class="b-restart b-restart--inline" type="button" data-action="restart-codex" data-required="false"><span data-state="restart">重启 Codex</span><span aria-hidden="true">↗</span></button>
                     </header>
                     <ol class="b-prerequisites" aria-label="共同前置条件">
                       <li class="b-prerequisite"><span>服务</span><strong class="state-indicator" data-state="service-prerequisite" data-status="waiting">检查中</strong></li>
                       <li class="b-prerequisite"><span>配置</span><strong class="state-indicator" data-state="config-prerequisite" data-status="waiting">检查中</strong></li>
-                      <li class="b-prerequisite"><span>Codex 重启</span><strong class="state-indicator" data-state="restart-prerequisite" data-status="waiting">待确认</strong></li>
                     </ol>
                     <dl class="b-capabilities">
                       <div class="b-capability"><dt>HTTP</dt><dd class="b-capability__states"><span class="state-indicator" data-state="http-status" data-status="waiting">检查中</span><span class="state-indicator" data-state="http-zstd-status" data-status="waiting">待验证</span></dd></div>
@@ -300,7 +296,7 @@
 
                 <div class="b-config-column b-config-column--controls">
                   <div class="b-config-heading b-key-heading">
-                    <div><h2>运行偏好</h2><p>切换后立即保存，需要重启时会提示。</p></div>
+                    <div><h2>运行偏好</h2><p>切换后立即保存。</p></div>
                     <button class="rt-button rt-key" type="button" data-rt="key" aria-haspopup="dialog" aria-label="设置 AI Cove 全局密钥" title="设置 AI Cove 全局密钥">
                       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="8" r="5"/><path d="m12 12 9 9m-5-5 3-3m-1 5 3-3"/></svg>
                       <span data-global-key-status>全局密钥</span>
@@ -500,7 +496,6 @@
                   <div class="b-model-catalog__actions" data-model-catalog-actions hidden>
                     <button class="turbo-bubble-action turbo-bubble-action--primary" type="button" data-action="repair-model-catalog" aria-describedby="model-catalog-status" hidden>修复模型目录</button>
                     <details data-model-catalog-error hidden><summary>技术详情</summary><code data-model-catalog-error-detail></code></details>
-                    <span class="b-model-catalog__restart is-conditional" data-model-catalog-restart hidden><span data-model-catalog-restart-message>配置已保存，需重启 Codex 桌面端</span><button type="button" data-action="restart-codex" data-catalog-restart data-restart-hint>重启</button></span>
                   </div>
                 </details>
               </div>

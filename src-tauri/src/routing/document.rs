@@ -342,6 +342,13 @@ fn apply(doc: &mut Value, path: &Path, keys: &[String], value: Option<Value>) ->
         .map_err(|_| "配置层级不匹配，已保留原文件".to_owned())
 }
 impl Document {
+    // Explicit client edits form the new baseline. A later detach must restore
+    // the connection fields only, without resurrecting a removed model.
+    pub(super) fn keep_client_edits(&mut self) {
+        self.original.clone_from(&self.value);
+        self.managed.clear();
+        self.parents.clear();
+    }
     pub(super) fn owns(&self, key: &[String]) -> bool {
         self.managed.contains(key)
     }

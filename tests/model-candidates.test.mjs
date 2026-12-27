@@ -35,10 +35,28 @@ test("候选删除、重新排序和重复 ID 不会改写已应用版本", () =
 
 test("discovery_must_not_apply_or_erase_draft", () => {
   const draft = { ...base, apiFormat: null, contextWindow: 88000 };
-  const apps = [{ selection: { agent: "pi", models: [base] } }];
+  const apps = [{ app: { id: "pi" }, configured: [base] }];
   const added = candidates.add([draft], [{ ...base, apiFormat: "openai_chat" }]);
   assert.equal(added[0], draft);
   assert.equal(added[0].contextWindow, 88000);
-  assert.deepEqual(candidates.usage(draft, apps), [{ agent: "pi", changed: true }]);
-  assert.equal(apps[0].selection.models[0].apiFormat, "openai_responses");
+  const applied = candidates.usage(apps).get(draft.rawModelId)[0];
+  assert.equal(applied.app.id, "pi");
+  assert.equal(candidates.differs(draft, applied.model), true);
+  assert.equal(applied.model.apiFormat, "openai_responses");
+});
+
+test("候选按模型 ID 关联已配置的智能体，端点、智能体与搜索条件取交集", () => {
+  const chat = { ...base, rawModelId: "chat-a", displayName: "New Name", apiFormat: "openai_chat" };
+  const pending = { ...base, rawModelId: "pending", apiFormat: null };
+  const rows = [pending, base, chat];
+  const index = candidates.usage([
+    { app: { id: "pi" }, configured: [{ rawModelId: "chat-a" }, base] },
+    { app: { id: "codex" }, configured: [base] },
+  ]);
+  const filter = (agent, endpoint, query = "") => candidates.filter(rows, index, { query, agent, endpoint });
+  assert.deepEqual(filter("pi", ""), [base, chat]);
+  assert.deepEqual(filter("pi", "openai_chat", "  NAME "), [chat]);
+  assert.deepEqual(filter("codex", "openai_chat"), []);
+  assert.deepEqual(filter("unused", "unset"), [pending]);
+  assert.deepEqual(filter("", ""), rows);
 });

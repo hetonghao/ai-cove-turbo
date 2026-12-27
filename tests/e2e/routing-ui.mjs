@@ -43,7 +43,7 @@ export function install(mode) {
     paths: paths[id],
     installed: installed.includes(id),
     detected: installed.includes(id),
-    visible: !["shell", "modes", "setup", "states"].includes(mode) || installed.includes(id),
+    visible: !["shell", "modes", "setup", "states", "actions"].includes(mode) || installed.includes(id),
     icon: (id === "claude-desktop" ? "claude" : id) + (["hermes", "zcode"].includes(id) ? ".png" : ".svg"),
     formats: ["codex", "grokbuild"].includes(id)
       ? ["openai_responses"]
@@ -93,7 +93,7 @@ export function install(mode) {
       route,
     });
     if (app.id === "agy") app.native = { officialLogin: true, providers: [] };
-    if (!["shell", "modes", "states", "traffic"].includes(mode)) continue;
+    if (!["shell", "modes", "states", "traffic", "actions"].includes(mode)) continue;
     if (app.id === "codex")
       app.native = {
         defaultModel: "gpt-6.3-astra",
@@ -165,7 +165,23 @@ export function install(mode) {
   const tickets = new Map();
   const calls = [];
   window.agentTest = { calls, routing };
+  if (mode === "setup" && location.search.includes("saved=1")) {
+    for (const id of ["pi", "codex", "agy"]) {
+      const client = agents.find((app) => app.id === id);
+      client.keySource = "agent";
+      client.keyImported = id === "pi";
+    }
+    agents.find((app) => app.id === "pi").native = { providers: [{ route: "turbo", models: ["writer"] }] };
+  }
   const status = {};
+  if (mode === "actions") {
+    routing.targets.push({
+      id: "pi-user", version: "1", active: true,
+      selection: { agent: "pi", upstreamId: "ai-cove", models: structuredClone(catalog.models), roles: {} },
+    });
+    Object.assign(status, { configState: "managed", codexState: "restart_required", restartRequired: true });
+    window.agentTest.status = status;
+  }
   let inventory;
   if (mode === "traffic") {
     // Hold the inventory until after the first traffic snapshot.
@@ -245,6 +261,14 @@ export function install(mode) {
             upstream: "https://api.ai-cove.com/v1",
             ...structuredClone(status),
           };
+        if (command === "restart_codex") {
+          if (window.agentTest.restartFails) {
+            Object.assign(status, { codexState: "restart_failed", configMessage: "请手动启动桌面端后重试" });
+            throw Error("模拟启动失败");
+          }
+          Object.assign(status, { codexState: "waiting_request", restartRequired: false });
+          return { ...status, serviceHealthy: true };
+        }
         if (command === "get_skills") return { skills: [] };
         if (command === "get_routing_state") {
           if (inventory) await inventory;
@@ -272,6 +296,13 @@ export function install(mode) {
           routing.setupRequired = false;
           return;
         }
+        if (command === "use_agent_key_as_global") {
+          window.agentTest.copied = args;
+          if (window.agentTest.locked) throw Error("系统凭据库不可用，请解锁后重试");
+          routing.globalKey = true;
+          routing.setupRequired = false;
+          return;
+        }
         if (command === "set_cove_key") {
           if (mode === "conflict") throw Error("系统凭据库不可用");
           if (args.agent) {
@@ -280,6 +311,7 @@ export function install(mode) {
             app.keyImported = false;
           } else {
             routing.globalKey = Boolean(args.apiKey);
+            if (routing.globalKey) routing.setupRequired = false;
             for (const app of agents.filter((a) => a.keySource !== "agent"))
               app.keySource = routing.globalKey ? "global" : "none";
           }
@@ -290,11 +322,37 @@ export function install(mode) {
           for (const app of agents) app.visible = args.visible[app.id];
           return;
         }
-        if (command === "discover_models")
+        if (command === "discover_models") {
+          window.agentTest.discovery = args;
           return { models: [row("editor", "openai_chat"), row("writer", "openai_chat")], truncated: false };
+        }
         if (command === "save_candidates") {
           catalog.revision++;
           catalog.models = args.models.map((m) => ({ ...m, candidateId: m.candidateId || m.rawModelId }));
+          return;
+        }
+        if (command === "preview_model_removal") {
+          const { agent, modelId, targetId } = args;
+          const client = agents.find((a) => a.id === agent);
+          const selection = routing.targets.find((t) => t.id === targetId)?.selection;
+          if (!selection && client.native.defaultModel === modelId)
+            throw Error("默认模型或角色仍在使用这个模型。请先在客户端更换引用，再重新检测。");
+          const ticket = String(calls.length);
+          tickets.set(ticket, args);
+          return { ticket, files: paths[agent], entries: 1, release: selection?.models.length === 1 };
+        }
+        if (command === "apply_model_removal") {
+          const { agent, modelId, targetId } = tickets.get(args.ticket);
+          tickets.delete(args.ticket);
+          if (window.agentTest.stale) throw Error("预览后配置已变化，请重新预览。");
+          if (targetId) {
+            const selection = routing.targets.find((t) => t.id === targetId).selection;
+            selection.models = selection.models.filter((m) => m.rawModelId !== modelId);
+            routing.targets = routing.targets.filter((t) => t.selection.models.length);
+          } else {
+            for (const p of agents.find((a) => a.id === agent).native.providers)
+              p.models = p.models.filter((id) => id !== modelId);
+          }
           return;
         }
         if (command === "preview_application") {
@@ -358,11 +416,11 @@ export async function exercise(page, mode, snap) {
       [
         document.documentElement,
         ...document.querySelectorAll(
-          "dialog[open], dialog[open] .rt-body, dialog[open] [role=tabpanel], dialog[open] .b-model-editor__body, [data-routing-agents], [data-routing-notice]",
+          "dialog[open], dialog[open] .rt-body, dialog[open] [role=tabpanel], dialog[open] .b-model-editor__body, [data-routing-agents], [data-routing-notice], [data-routing-catalog] .b-model-catalog__toolbar, [data-candidate]",
         ),
       ]
         .filter((el) => el.clientWidth && el.scrollWidth > el.clientWidth + 1)
-        .map((el) => el.className || el.tagName),
+        .map((el) => [el.dataset.candidate || el.className || el.tagName, el.scrollWidth, el.clientWidth]),
     );
     assert.deepEqual(overflow, []);
   };
@@ -399,23 +457,61 @@ export async function exercise(page, mode, snap) {
     await page.keyboard.press("Escape");
     await page.locator('[data-tab="config"]').click();
     await page.locator('[data-config-view="catalog"][role=tab]').click();
-    const badges = page.locator("[data-candidate] .b-model-capability");
-    const labels = () => badges.evaluateAll((items) => items.map((el) => el.firstChild.textContent));
-    await badges.first().waitFor();
-    const expected = [...Array(10).fill("压缩 HTTP"), "待设置", "不可用"];
-    expected[7] = "WS 可用";
-    assert.deepEqual(await labels(), expected);
+    const rowsInCatalog = page.locator("[data-candidate]");
+    const endpoint = page.locator('[data-candidate-filter="endpoint"]');
+    const agent = page.locator('[data-candidate-filter="agent"]');
+    const search = page.locator("[data-search]");
+    const ids = () => rowsInCatalog.evaluateAll((rows) => rows.map((row) => row.dataset.candidate));
+    await rowsInCatalog.first().waitFor();
+    assert.equal(await rowsInCatalog.count(), 12);
+    assert.equal(await rowsInCatalog.locator("[data-model-source]").count(), 0);
+    assert.doesNotMatch((await rowsInCatalog.allInnerTexts()).join(" "), /AI Cove|HTTP/);
+    assert.deepEqual(await rowsInCatalog.locator(".b-model-capability").evaluateAll((els) => els.map((el) => el.firstChild.textContent)), ["WS 可用", "不可用"]);
+    assert.deepEqual(await rowsInCatalog.first().locator(".rt-used-by img").evaluateAll((els) => els.map((el) => el.alt)), ["Codex", "Pi"]);
+    assert.equal(await rowsInCatalog.nth(1).locator(".rt-used-by img").count(), 2);
+    await noOverflow();
     await snap("catalog");
+    await rowsInCatalog.first().locator(".rt-used-by").focus();
+    const usage = page.locator(".rt-usage-tooltip.is-visible");
+    await usage.waitFor();
+    assert.match(await usage.innerText(), /Codex、Pi/);
+    await page.keyboard.press("Escape");
+    await agent.selectOption("pi");
+    await endpoint.selectOption("openai_responses");
+    assert.deepEqual(await ids(), ["gpt-6-luna", "gpt-6.2-sol", "gpt-6.3-astra"]);
+    await search.fill("6.2");
+    assert.deepEqual(await ids(), ["gpt-6.2-sol"]);
+    await noOverflow();
+    await snap("filters");
+    await button("应用到智能体").click();
+    await button("全选").click();
+    assert.equal(await page.locator("[data-pick]:checked").count(), 1);
+    await button("取消").click();
+    await endpoint.selectOption("gemini_native");
+    assert.deepEqual(await ids(), []);
+    await button("清除筛选").click();
+    assert.equal(await rowsInCatalog.count(), 12);
+    await agent.selectOption("unused");
+    await endpoint.selectOption("unset");
+    assert.deepEqual(await ids(), ["no-endpoint"]);
+    await endpoint.selectOption("");
+    await agent.selectOption("");
     await page.evaluate(() => {
-      window.agentTest.status.compressionEnabled = false;
+      for (const app of window.agentTest.routing.agents.filter((a) => ["opencode", "openclaw", "grokbuild", "qoder"].includes(a.id))) {
+        app.native = { providers: [{ models: ["gpt-6-luna"], route: "turbo" }] };
+      }
     });
-    await page.waitForFunction(
-      () => document.querySelector("[data-candidate] .b-model-capability").firstChild.textContent === "HTTP",
-    );
-    assert.deepEqual(
-      await labels(),
-      expected.map((s) => (s === "压缩 HTTP" ? "HTTP" : s)),
-    );
+    await page.locator('[data-config-view="agents"][role=tab]').click();
+    await page.locator('[data-config-view="catalog"][role=tab]').click();
+    await rowsInCatalog.first().locator(".rt-more-4").waitFor({ state: "attached" });
+    const iconCount = await rowsInCatalog.first().locator(".rt-used-by img:visible").count();
+    assert.equal(await rowsInCatalog.first().locator('[class^="rt-more-"]:visible').innerText(), "+" + (6 - iconCount));
+    await rowsInCatalog.first().locator(".rt-used-by").focus();
+    await usage.waitFor();
+    assert.match(await usage.innerText(), /OpenCode.*OpenClaw/);
+    await noOverflow();
+    await snap("usage");
+    await page.keyboard.press("Escape");
     await page.locator('[data-config-view="agents"][role=tab]').click();
     await manage("codex");
     const rows = (selector) => dialog.locator(selector + " code").allTextContents();
@@ -490,7 +586,7 @@ export async function exercise(page, mode, snap) {
     assert.equal(await rows.count(), 14);
     await noOverflow();
     await snap("minimax-14");
-    await rows.last().locator("button").click();
+    await rows.last().locator('[data-rt="add-configured"]').click();
     assert.match(await rows.first().innerText(), /long-.*已在候选/s);
     await noOverflow();
     await dialog.getByText("配置来源与位置").click();
@@ -532,6 +628,67 @@ export async function exercise(page, mode, snap) {
     );
     return;
   }
+  if (mode === "actions") {
+    await page.locator('[data-config-view="settings"][role=tab]').click();
+    assert.doesNotMatch(await page.locator('[data-config-view-panel="settings"]').innerText(), /重启|启动 Codex/);
+    await page.locator('[data-tab="live"]').click();
+    assert.doesNotMatch(await page.locator("#panel-live").innerText(), /重启|启动 Codex/);
+    await page.locator('[data-tab="config"]').click();
+    await page.locator('[data-config-view="agents"][role=tab]').click();
+    await page.locator('[data-client="codex"]').getByText("待重启").waitFor();
+    assert.equal(await page.locator('[data-action="restart-codex"]').count(), 1);
+    await noOverflow();
+    await snap("restart");
+    await page.evaluate(() => { window.agentTest.restartFails = true; });
+    await button("重启 Codex").click();
+    await page.locator('[data-client="codex"]').getByText("请手动启动桌面端后重试").waitFor();
+    assert.doesNotMatch(await page.locator('[data-config-view-panel="settings"]').textContent(), /请手动启动桌面端后重试/);
+    await snap("retry");
+    await page.evaluate(() => { window.agentTest.restartFails = false; });
+    await button("重试启动 Codex").click();
+    await page.locator('[data-client="codex"]').getByText("等待请求").waitFor();
+    assert.equal(await page.evaluate(() => window.agentTest.calls.filter((c) => c === "restart_codex").length), 2);
+    await manage("pi");
+    await button("从 Pi 移除 gpt-6.2-sol").click();
+    await dialog.getByText(/默认模型或角色仍在/).waitFor();
+    assert.ok(await button("确认移除").isDisabled());
+    await snap("protected");
+    await button("返回").click();
+    await button("从 Pi 移除 writer").click();
+    await dialog.locator("[data-removal-preview] code").waitFor();
+    assert.equal(await dialog.locator('[name=scope] option').count(), 2);
+    await noOverflow();
+    await snap("scope");
+    await button("返回").click();
+    assert.equal(await page.evaluate(() => window.agentTest.calls.includes("apply_model_removal")), false);
+    await button("从 Pi 移除 writer").click();
+    await dialog.locator("[name=scope]").selectOption("1");
+    await page.evaluate(() => { window.agentTest.stale = true; });
+    await button("确认移除").click();
+    await dialog.getByText(/预览后配置已变化/).waitFor();
+    assert.ok(await button("确认移除").isDisabled());
+    await page.evaluate(() => { window.agentTest.stale = false; });
+    await button("重新预览").click();
+    await button("确认移除").click();
+    await button("从 Pi 移除 writer").waitFor();
+    assert.equal(await page.evaluate(() => window.agentTest.routing.targets[0].selection.models.length), 2);
+    await button("从 Pi 移除 writer").click();
+    await dialog.getByText("Turbo 手动分配", { exact: true }).waitFor();
+    await button("确认移除").click();
+    await button("从 Pi 移除 reviewer").waitFor();
+    assert.equal(await button("从 Pi 移除 writer").count(), 0);
+    await button("从 Pi 移除 reviewer").click();
+    await dialog.getByText(/最后一个模型/).waitFor();
+    await noOverflow();
+    await snap("last-assignment");
+    await button("确认移除").click();
+    await dialog.locator("#rt-available-tab").click();
+    assert.deepEqual(await dialog.locator("#rt-available code").allTextContents(), ["writer", "reviewer"]);
+    assert.equal(await page.evaluate(() => window.agentTest.routing.targets.length), 0);
+    assert.equal(await page.evaluate(() => window.agentTest.calls.includes("save_candidates")), false);
+    await noOverflow();
+    return;
+  }
   if (mode === "setup") {
     const setup = page.locator("[data-cove-setup]");
     await setup.waitFor();
@@ -552,10 +709,36 @@ export async function exercise(page, mode, snap) {
     assert.equal(await setup.locator("input").inputValue(), "");
     assert.equal(await page.evaluate(() => window.agentTest.routing.globalKey), true);
     assert.equal(await page.evaluate(() => window.agentTest.calls.includes("apply_application")), false);
-    await button("获取列表").click();
     await dialog.locator("[name=incoming][value=editor]").check();
+    assert.deepEqual(await page.evaluate(() => window.agentTest.discovery), { agent: null });
     await button("加入候选").click();
     await page.locator('[data-candidate="editor"]').waitFor();
+    await page.goto(new URL("/?tab=config&saved=1", page.url()).href);
+    const source = setup.locator("[name=keySource]");
+    await source.waitFor();
+    assert.deepEqual(await source.locator("option").allTextContents(), ["手动填写", "Codex · 已保存", "Pi · 自动识别"]);
+    await button("稍后设置").waitFor();
+    await setup.locator("input").fill("mock-do-not-submit");
+    await source.selectOption("pi");
+    assert.equal(await setup.locator("input").inputValue(), "");
+    assert.equal(await setup.locator("input").isDisabled(), true);
+    await noOverflow();
+    await snap("saved-keys");
+    await page.evaluate(() => { window.agentTest.locked = true; });
+    await button("保存并选择模型").click();
+    await setup.getByText(/解锁后重试/).waitFor();
+    assert.equal(await page.evaluate(() => window.agentTest.routing.globalKey), false);
+    await page.evaluate(() => { window.agentTest.locked = false; });
+    await button("保存并选择模型").click();
+    await dialog.locator("[name=incoming]").first().waitFor();
+    assert.deepEqual(await page.evaluate(() => window.agentTest.copied), { agent: "pi" });
+    assert.equal(await page.evaluate(() => window.agentTest.calls.includes("set_cove_key")), false);
+    assert.deepEqual(await page.evaluate(() => window.agentTest.discovery), { agent: null });
+    await snap("global-discovery");
+    await dialog.locator("[name=credential]").selectOption("codex");
+    assert.equal(await dialog.locator("[name=incoming]").count(), 0);
+    await button("获取列表").click();
+    assert.deepEqual(await page.evaluate(() => window.agentTest.discovery), { agent: "codex" });
     return;
   }
   if (mode === "modes") {
@@ -701,7 +884,8 @@ export async function exercise(page, mode, snap) {
   const catalog = page.locator("[data-routing-catalog]");
   const writer = catalog.locator('[data-candidate="writer"]');
   assert.ok(await writer.evaluate((row) => row.matches(".b-model-catalog__list > .b-model-row")));
-  assert.equal(await catalog.locator("select, [data-model-visibility-toggle], [data-pick]").count(), 0);
+  assert.equal(await catalog.locator("[data-candidate] select, [data-model-visibility-toggle], [data-pick]").count(), 0);
+  assert.equal(await catalog.locator("[data-candidate-filter]").count(), 2);
   assert.ok(await writer.locator(".b-model-row__drag svg").isVisible());
   assert.ok(await writer.locator(".b-model-row__copy-action").isVisible());
   assert.ok(await writer.locator(".b-model-row__delete svg").isVisible());

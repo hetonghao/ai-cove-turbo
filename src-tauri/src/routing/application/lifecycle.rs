@@ -159,6 +159,16 @@ impl Manager {
             self.registry.publish(id, None);
             self.problems.insert(id.to_owned(), e.clone());
         })?;
+        self.commit_detach(saved, docs, keep, conflict)
+    }
+    pub(super) fn commit_detach(
+        &mut self,
+        saved: Receipt,
+        docs: Vec<Document>,
+        keep: bool,
+        conflict: bool,
+    ) -> Result<()> {
+        let id = &saved.selection.id();
         let mut plans = vec![];
         let mut restored = BTreeMap::new();
         for doc in docs {
@@ -186,7 +196,7 @@ impl Manager {
         self.registry.publish(id, None);
         if conflict {
             self.problems
-                .insert(id.to_owned(), "部分字段由外部修改，已保留外部值".into());
+                .insert(id.clone(), "部分字段由外部修改，已保留外部值".into());
         }
         if !keep {
             fs::remove_file(self.target_path(id)).map_err(|e| e.to_string())?;
@@ -228,6 +238,7 @@ impl Manager {
         }
         self.endpoint = None;
         self.previews.clear();
+        self.removal = None;
         Ok(())
     }
     fn unpublish_partial(&self, receipt: &Receipt, paths: &[PathBuf]) -> Result<()> {

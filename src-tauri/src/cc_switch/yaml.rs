@@ -215,9 +215,55 @@ fn edit_mcode_options(block: &[&str], previous: &Value, next: &Value) -> Option<
         }
         result.push_str(line);
     }
-    // Model assignments can replace a whole Turbo-owned provider, including its
-    // models. In that case use the regular block editor and its reference guard.
-    (patched == *next).then_some(result)
+    if patched == *next {
+        return Some(result);
+    }
+    // A single removed model may refer to an anchor in a different model.
+    // Preserve the rest of the block byte for byte. The caller reparses the
+    // entire YAML, so deleting an anchor still used elsewhere is rejected.
+    let models = patched.get_mut("models")?.as_object_mut()?;
+    let kept = next.get("models")?.as_object()?;
+    if kept.is_empty() || models.len() != kept.len() + 1 {
+        return None;
+    }
+    let id = models.keys().find(|k| !kept.contains_key(*k))?.clone();
+    models.shift_remove(&id);
+    if patched != *next {
+        return None;
+    }
+    remove_mcode_model(&result, field_indent?, &id)
+}
+
+fn remove_mcode_model(block: &str, field_indent: usize, id: &str) -> Option<String> {
+    let mut in_models = false;
+    let mut model_indent = None;
+    let mut remove: Option<std::ops::Range<usize>> = None;
+    let mut offset = 0;
+    for line in block.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        let content = line.trim_start();
+        if content.trim_end().is_empty() || content.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - content.len();
+        if let Some(range) = &mut remove {
+            if indent <= model_indent? {
+                break;
+            }
+            range.end = offset;
+        } else if indent == field_indent {
+            in_models = content.split('#').next()?.trim_end() == "models:";
+        } else if in_models
+            && indent == *model_indent.get_or_insert(indent)
+            && mapping_key(content).ok()? == id
+        {
+            remove = Some(start..offset);
+        }
+    }
+    let mut output = block.to_owned();
+    output.replace_range(remove?, "");
+    Some(output)
 }
 
 fn replace_scalar(line: &str, raw: &str, old: &str, new: &str) -> Option<String> {

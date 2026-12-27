@@ -39,15 +39,26 @@
       "tools",
     ].some((key) => JSON.stringify(a[key]) !== JSON.stringify(b[key]));
   }
-  function usage(row, targets) {
-    return targets.flatMap((target) => {
-      const applied = target.selection.models.find((m) => m.candidateId === row.candidateId);
-      if (!applied) return [];
-      const changed = differs(row, applied);
-      return [{ agent: target.selection.agent, changed }];
+  function usage(groups) {
+    const index = new Map();
+    for (const { app, configured } of groups) {
+      for (const model of configured) {
+        if (!index.has(model.rawModelId)) index.set(model.rawModelId, []);
+        index.get(model.rawModelId).push({ app, model });
+      }
+    }
+    return index;
+  }
+  function filter(rows, usageIndex, { query, endpoint, agent }) {
+    const term = query.trim().toLowerCase();
+    return rows.filter((row) => {
+      if (endpoint && (row.apiFormat || "unset") !== endpoint) return false;
+      const apps = usageIndex.get(row.rawModelId) || [];
+      if (agent === "unused" ? apps.length > 0 : agent && !apps.some(({ app }) => app.id === agent)) return false;
+      return [row.rawModelId, row.displayName].join(" ").toLowerCase().includes(term);
     });
   }
-  const api = { formats, add, edit, remove, move, same, differs, usage };
+  const api = { formats, add, edit, remove, move, same, differs, usage, filter };
   if (typeof module !== "undefined") module.exports = api;
   else window.TurboCandidates = api;
 })();

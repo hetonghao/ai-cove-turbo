@@ -501,7 +501,7 @@
   }
 
   function formatConfigState() {
-    if (standalone()) return "Codex 未接入";
+    if (standalone()) return "按智能体管理";
     if (state.codexState === "assigned") return "已写入";
     const labels = {
       active: "已生效",
@@ -594,18 +594,6 @@
     if (String(state.configState).toLowerCase() === "needs_https") return "请先将上游改为 HTTPS";
     if (!state.serviceHealthy) return "本地通道尚未就绪";
     if (!configReady()) return "等待 Turbo 完成配置";
-    const codex = String(state.codexState).toLowerCase();
-    const pending = {
-      direct: "Codex 正在使用原生直连",
-      checking: "正在检查 Codex 状态",
-      assigned: "请在智能体中查看 Codex 的验证状态",
-      restart_required: "需要重启 Codex 才会生效",
-      waiting_start: "等待启动 Codex",
-      restarting: "正在重启 Codex",
-      waiting_request: "Codex 已启动，等待真实请求验证",
-      restart_failed: "Codex 重启失败，可重试",
-    };
-    if (pending[codex]) return pending[codex];
     const httpReady = !state.compressionEnabled || state.compressionVerified;
     if (httpReady && noWebsocketModels) return "HTTP 已生效";
     const websocketReady = !state.websocketEnabled || (state.websocketVerified && state.websocketZstdVerified);
@@ -878,31 +866,6 @@
       });
   }
 
-  function formatCodexState() {
-    const labels = {
-      unavailable: "未接入",
-      assigned: "已配置 · 待验证",
-      checking: "检查中",
-      restart_required: "需要重启",
-      waiting_start: "等待启动",
-      restarting: "正在重启",
-      waiting_request: "等待请求",
-      active: "已生效",
-      direct: "原生直连",
-      restart_failed: "重启失败",
-    };
-    return labels[String(state.codexState).toLowerCase()] ?? "待确认";
-  }
-
-  function codexStatus() {
-    const codex = String(state.codexState).toLowerCase();
-    if (codex === "direct") return "disabled";
-    if (codex === "active") return "verified";
-    if (codex === "restart_required") return "required";
-    if (codex === "restart_failed") return "blocked";
-    return "waiting";
-  }
-
   function formatState(key, noWebsocketModels) {
     if (key === "activation-summary") return activationSummary(noWebsocketModels);
     const configState = String(state.configState ?? "unknown").toUpperCase();
@@ -916,7 +879,8 @@
       "service-title": starting ? "正在读取状态" : state.serviceHealthy ? "本地通道可用" : "通道未就绪",
       endpoint: state.endpoint || "—",
       "config-state": formatConfigState(),
-      "config-message": state.configMessage || "—",
+      "config-message": ["restart_required", "waiting_start", "restarting", "restart_failed", "waiting_request"].includes(state.codexState) && configReady()
+        ? activationSummary(noWebsocketModels) : state.configMessage || "—",
       provider: state.provider || "—",
       upstream: state.upstream || "—",
       "compression-verified": formatVerification(),
@@ -934,10 +898,6 @@
       "direct-http": numberFormatter.format((Number(state.directHttp) || 0) + (Number(state.hybridCapabilityHttp) || 0) + (Number(state.hybridPolicyHttp) || 0)),
       autostart: state.autostartEnabled ? "开" : "关",
       dock: state.dockVisible ? "关" : "开",
-      restart: pendingAction === "restart-codex" || state.codexState === "restarting"
-        ? "正在重启…"
-        : state.codexState === "waiting_start" ? "启动 Codex"
-          : state.codexState === "restart_failed" ? "重试启动 Codex" : "重启 Codex",
       requests: numberFormatter.format(totalRequests()),
       "raw-bytes": telemetry.formatBytes((Number(state.rawBytes) || 0) + (Number(state.websocketRawBytes) || 0)),
       "sent-bytes": telemetry.formatBytes((Number(state.sentBytes) || 0) + (Number(state.websocketSentBytes) || 0)),
@@ -949,13 +909,11 @@
       "update-message": preparingUpdate ? "正在准备更新，请稍候…" : state.updateMessage || "—",
       "update-progress": `${Math.max(0, Math.min(100, Number(state.updateProgress) || 0))}%`,
       "service-runtime": starting ? "正在读取" : needsHttps ? "需要调整" : state.serviceHealthy ? "正常" : "离线",
-      "restart-runtime": formatCodexState(),
       "http-zstd-runtime": !state.compressionEnabled ? "已关闭" : state.compressionVerified ? "已验证" : "待验证",
       "websocket-runtime": !state.websocketEnabled ? "已关闭" : state.websocketVerified ? "已验证" : String(state.websocketState).toLowerCase() === "failed" ? "连接失败" : "待验证",
       "websocket-zstd-runtime": !state.websocketEnabled ? "已关闭" : state.websocketZstdVerified ? "已验证" : "待验证",
       "service-prerequisite": starting ? "检查中" : needsHttps ? "待调整" : state.serviceHealthy ? "正常" : "异常",
       "config-prerequisite": starting ? "检查中" : formatConfigState(),
-      "restart-prerequisite": formatCodexState(),
       "http-status": needsHttps ? "等待配置" : state.serviceHealthy ? "通道可用" : "通道不可用",
       "http-zstd-status": !state.compressionEnabled ? "已关闭" : state.compressionVerified ? "压缩已验证" : "等待验证",
       "websocket-handshake-status": !state.websocketEnabled ? "已关闭" : needsHttps ? "等待配置" : state.websocketVerified ? "连接已验证" : "等待连接",
@@ -1016,7 +974,6 @@
       const configState = String(state.configState).toLowerCase();
       return configReady() ? "verified" : configState === "starting" ? "waiting" : configState === "needs_https" ? "required" : "blocked";
     }
-    if (key.startsWith("restart")) return codexStatus();
     if (key.startsWith("http-zstd")) return !state.compressionEnabled ? "disabled" : state.compressionVerified ? "verified" : "waiting";
     if (key === "http-status") return state.serviceHealthy ? "verified" : String(state.configState).toLowerCase() === "needs_https" ? "required" : "blocked";
     if (key.startsWith("websocket-zstd")) return !state.websocketEnabled ? "disabled" : state.websocketZstdVerified ? "verified" : "waiting";
@@ -1028,9 +985,9 @@
     return [
       statusFor("service-prerequisite") === "verified",
       statusFor("config-prerequisite") === "verified",
-      statusFor("restart-prerequisite") === "verified",
       statusFor("http-status") === "verified" && statusFor("http-zstd-status") === "verified",
-      statusFor("websocket-handshake-status") === "verified" && statusFor("websocket-zstd-status") === "verified",
+      statusFor("websocket-handshake-status") === "verified",
+      statusFor("websocket-zstd-status") === "verified",
     ].filter(Boolean).length;
   }
 
@@ -1073,15 +1030,6 @@
         detail: state.technicalDetail,
       };
     }
-    if (state.codexState === "restart_failed") {
-      return {
-        title: "Codex 重启失败",
-        message: state.configMessage || "Codex 未能重新启动，请手动打开 Codex 后重试。",
-        action: "restart-codex",
-        label: "重试启动 Codex",
-        detail: state.technicalDetail,
-      };
-    }
     if (state.websocketEnabled && String(state.websocketState).toLowerCase() === "failed") {
       return {
         title: "WebSocket 连接失败",
@@ -1091,10 +1039,17 @@
         detail: state.technicalDetail,
       };
     }
+    return null;
+  }
+
+  function codexRestartAdvice() {
+    if (state.codexState === "restart_failed") {
+      return state.configMessage || "Codex 未能重新启动，请手动打开或重试。";
+    }
     if (state.websocketEnabled && state.codexState === "active") {
       const cutoff = Date.now() - HTTP_DEGRADATION_WINDOW_MS;
       const responses = (Array.isArray(state.recentRequests) ? state.recentRequests : [])
-        .filter((request) => request.path === "/v1/responses" && Number(request.timestampMs) >= cutoff);
+        .filter((request) => requestAgent(request) === "codex" && request.path === "/v1/responses" && Number(request.timestampMs) >= cutoff);
       const latestResponse = responses.at(-1);
       const directHttp = responses.filter((request) => request.route === "directHttp" && !isNetworkIssue(request));
       const timestamps = directHttp.map((request) => Number(request.timestampMs));
@@ -1105,17 +1060,42 @@
         && Math.max(...timestamps) - Math.min(...timestamps) >= HTTP_DEGRADATION_MIN_SPAN_MS;
       if (sustained) {
         const websocketRecovered = responses.some((request) => request.route === "hybridWs" && request.result === "success");
-        return {
-          title: websocketRecovered ? "部分旧任务仍在使用 HTTP" : "Codex 可能仍在使用 HTTP",
-          message: websocketRecovered
-            ? "Turbo 的 WebSocket 已恢复，但部分旧任务仍停留在 HTTP。建议完成当前操作后重启 Codex。"
-            : "Turbo 配置正常，但部分任务近期持续未建立 WebSocket。建议完成当前任务后重启 Codex。",
-          action: "restart-codex",
-          label: "重启 Codex",
-        };
+        return websocketRecovered
+          ? "部分旧任务仍在使用 HTTP。建议任务结束后重启 Codex。"
+          : "近期请求持续使用 HTTP。建议任务结束后重启 Codex。";
       }
     }
-    return null;
+    return "";
+  }
+
+  function renderCodexAction(control) {
+    const codex = String(state.codexState).toLowerCase();
+    const advice = codexRestartAdvice();
+    const pending = pendingAction === "restart-codex" || codex === "restarting";
+    const required = Boolean(advice || pending || state.catalog?.restartRequired || ["restart_required", "waiting_start"].includes(codex));
+    const title = advice || (codex === "waiting_start"
+      ? "Codex 尚未运行，启动后会加载 Turbo 配置。"
+      : required ? "配置已写入，重启后会重新验证传输通道。" : "请先完成当前任务，再重启 Codex 桌面端。");
+    control.hidden = !required && control.dataset.managed !== "true";
+    control.disabled = Boolean(pendingAction) || pending;
+    control.dataset.required = String(required);
+    control.textContent = pending ? "重启中…" : codex === "waiting_start" ? "启动" : codex === "restart_failed" ? "重试启动" : "重启";
+    control.setAttribute("title", title);
+    control.setAttribute("aria-label", pending ? "正在重启 Codex" : control.textContent + " Codex");
+    const status = $("[data-codex-status]");
+    if (status) {
+      const labels = { active: "已生效", assigned: "已配置 · 待验证", waiting_request: "等待请求" };
+      const attention = { waiting_start: "等待启动", restart_failed: "重启失败" };
+      status.textContent = pending ? "正在重启"
+        : required ? attention[codex] || "待重启" : labels[codex] || status.dataset.fallback || "";
+      status.classList.toggle("warning", required);
+      status.hidden = !status.textContent;
+    }
+    const hint = $("[data-codex-advice]");
+    if (hint) {
+      hint.hidden = !advice;
+      hint.textContent = advice;
+    }
   }
 
   function reduceMotion() {
@@ -1232,21 +1212,7 @@
           ? "更新中"
           : updateState === "error" ? "重新下载" : "安装更新";
       }
-      if (action === "restart-codex") {
-        const codex = String(state.codexState).toLowerCase();
-        const codexRestartRequired = ["restart_required", "waiting_start", "restart_failed"].includes(codex);
-        const catalogRestartRequired = Object.hasOwn(control.dataset, "catalogRestart") && Boolean(state.catalog?.restartRequired);
-        control.dataset.required = String(codexRestartRequired || catalogRestartRequired);
-        if (Object.hasOwn(control.dataset, "restartHint")) {
-          const title = codex === "waiting_start"
-            ? "Codex 尚未运行，启动后会加载 Turbo 配置。"
-            : codex === "restart_failed"
-              ? "上次启动未完成，可以重试或手动打开 Codex。"
-              : "配置已写入，重启后会重新验证传输通道。";
-          control.setAttribute("title", title);
-          control.setAttribute("aria-label", `${formatState("restart")}：${title}`);
-        }
-      }
+      if (action === "restart-codex") renderCodexAction(control);
       if (Object.hasOwn(pressed, action)) {
         control.dataset.enabled = String(pressed[action]);
         control.setAttribute("aria-pressed", String(pressed[action]));
@@ -1257,7 +1223,7 @@
     const draftActions = $("[data-model-catalog-draft-actions]");
     if (draftActions) draftActions.hidden = !showDraftActions;
     const catalogActions = $("[data-model-catalog-actions]");
-    if (catalogActions) catalogActions.hidden = !showDraftActions && !state.catalog?.restartRequired && !catalogProblem;
+    if (catalogActions) catalogActions.hidden = !showDraftActions && !catalogProblem;
   }
 
   function catalogListSignature(models) {
@@ -1332,8 +1298,8 @@
     return catalogDraft;
   }
 
-  function capabilityBadge(slug, prefix = "model", responses = true) {
-    const capability = responses ? state.transportCapabilities?.[slug] : null;
+  function capabilityBadge(slug, prefix = "model") {
+    const capability = state.transportCapabilities?.[slug];
     const wsTooltip = "此模型支持 Hybrid WebSocket 加速。";
     const httpLabel = state.compressionEnabled ? "压缩 HTTP" : "HTTP";
     const httpTooltip = state.compressionEnabled
@@ -1343,8 +1309,9 @@
     const unavailable = modelCapabilityUnavailable(capability);
     const pending = !capability || capability.reasonCode === "capability_expired";
     const isWs = !pending && state.websocketEnabled && capability?.transport === "websocket";
+    if (prefix === "candidate" && !unavailable && !isWs) return "";
     const label = unavailable ? "不可用" : isWs ? "WS 可用" : httpLabel;
-    const tooltip = responses && pending
+    const tooltip = pending
       ? `WebSocket 能力${!capability ? "尚未确认" : "已过期"}，暂用 HTTP。${httpTooltip}`
       : unavailable
       ? capability.reasonCode === "model_not_allowed" ? unavailableTooltip : (capability.reasonCode || "")
@@ -1449,19 +1416,16 @@
     return `<article class="b-model-row" draggable="false" ${rowData}><button class="b-model-row__drag" type="button" ${handleData} aria-label="拖动 ${label} 调整优先级" title="拖动调整优先级"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="6" r="1.5"/><circle cx="16" cy="6" r="1.5"/><circle cx="8" cy="12" r="1.5"/><circle cx="16" cy="12" r="1.5"/><circle cx="8" cy="18" r="1.5"/><circle cx="16" cy="18" r="1.5"/></svg></button><span class="b-model-row__copy"><span class="b-model-row__identity">${status}<strong>${label}</strong>${modelSlugMarkup(model, modelLabel)}</span><span class="b-model-row__details${confirmationClass}"><span>${escapeHtml(context)}</span>${sourceMarkup}</span>${badge}</span><span class="b-model-row__actions">${beforeEdit}<button class="b-model-row__edit" type="button" ${editData} aria-label="编辑 ${label}">编辑</button><button class="b-model-row__copy-action" type="button" ${copyData} aria-label="复制 ${label}">复制</button>${afterCopy}</span></article>`;
   }
 
-  function candidateRow({ item, position, source, usage, pick }) {
+  function candidateRow({ item, position, endpoint, usage, pick }) {
     const modelLabel = item.displayName || item.rawModelId;
     const model = { slug: item.rawModelId };
     const id = escapeHtml(item.candidateId);
     const label = escapeHtml(modelLabel);
     const context = item.contextWindow ? "上下文 " + windowSize(item.contextWindow) : "上下文待确认";
-    const preset = item.upstreamId === "ai-cove";
-    const badge = preset && item.apiFormat
-      ? capabilityBadge(model.slug, "candidate", item.apiFormat === "openai_responses")
-      : `<span class="state-indicator b-model-capability" data-status="pending">${item.apiFormat ? "HTTP" : "待设置"}</span>`;
+    const capability = item.apiFormat === "openai_responses" ? capabilityBadge(model.slug, "candidate") : "";
     return modelListRow({
-      model, modelLabel, context, badge,
-      sourceMarkup: `<span data-model-source title="${escapeHtml([source, usage].filter(Boolean).join(" · "))}">${escapeHtml(source)}</span>`,
+      model, modelLabel, context, badge: usage,
+      sourceMarkup: `<span class="rt-endpoint" title="${escapeHtml(endpoint)}">${item.apiFormat === "openai_chat" ? "Chat" : escapeHtml(endpoint)}</span>${capability}`,
       rowData: `data-candidate="${id}"`,
       handleData: `data-move="${id}" data-index="${position}" aria-keyshortcuts="ArrowUp ArrowDown"`,
       beforeEdit: pick,
@@ -1582,7 +1546,6 @@
     const info = $("[data-model-catalog-info]");
     const list = $("[data-model-catalog-list]");
     const message = $("[data-model-catalog-message]");
-    const restart = $("[data-model-catalog-restart]");
     const models = catalogModels();
     const visibleCount = models.filter((model) => model.visibility === "list").length;
     const totalCount = models.length;
@@ -1622,9 +1585,6 @@
     if (message && message.textContent !== nextMessage) message.textContent = nextMessage;
     if (detailPanel) detailPanel.hidden = !detail;
     if (detailText && detailText.textContent !== detail) detailText.textContent = detail;
-    if (restart) {
-      restart.hidden = !catalog.restartRequired;
-    }
     if (!list) return;
     const catalogReadOnly = Boolean(catalog.problem);
     if (catalogReadOnly && !catalogPointerDrag?.candidate && (catalogPointerDrag || draggedCatalogSlug)) {
@@ -3796,7 +3756,7 @@
         technicalDetail: "",
       };
       if (state.tab === "config" && state.configView === "catalog" && (
-        state.compressionEnabled !== previous.compressionEnabled || state.websocketEnabled !== previous.websocketEnabled
+        state.websocketEnabled !== previous.websocketEnabled
         || JSON.stringify(state.transportCapabilities) !== JSON.stringify(previous.transportCapabilities)
       )) routing?.refreshTransport();
       if (status.catalog && JSON.stringify(status.catalog.models || []) !== previousModels && !preserveCatalogDraft) catalogDraft = null;
@@ -4023,7 +3983,7 @@
         renderState();
         if (hadFocus && (document.activeElement === control || document.activeElement === document.body)) {
           const next = state.catalog?.problem ? control
-            : state.catalog?.restartRequired ? $("[data-model-catalog-restart] button")
+            : state.catalog?.restartRequired ? $("[data-action='restart-codex']")
             : $("[data-action='discover-models']");
           next?.focus?.();
         }
@@ -4083,6 +4043,7 @@
         try {
           applyStatus(await invoke("get_app_status"));
         } catch {
+          state.codexState = "restart_failed";
           state.configMessage = "Codex 重启未完成，请重试。";
         }
       } else if (command === "install_update") {
@@ -4495,7 +4456,7 @@
         renderState();
       },
     });
-    routing = window.TurboAgents?.bind({ invoke, candidateRow, openModelEditor, onAgentsReady() {
+    routing = window.TurboAgents?.bind({ invoke, candidateRow, openModelEditor, renderCodexAction, onAgentsReady() {
       // The traffic snapshot and app inventory arrive independently at startup.
       if (!liveStreamHydrated) return;
       liveStreamHydrated = false;

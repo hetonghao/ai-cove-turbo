@@ -67,7 +67,7 @@ test("桌面壳按实时、统计、配置三页承载观测与控制", async ()
   assert.match(livePanel, /class="turbo-bubble-action turbo-bubble-action--primary"[^>]*data-action="confirm-route-reset"/);
   assert.match(html, /data-action="toggle-autostart"/);
   assert.match(html, /data-action="toggle-dock"/);
-  assert.match(html, /data-action="restart-codex"/);
+  assert.doesNotMatch(html, /data-action="restart-codex"/);
   assert.match(html, /data-action="retry-takeover"/);
   assert.match(html, /data-action="set-ai-cove-upstream"/);
   assert.match(html, /data-visible="ai-cove-upstream"/);
@@ -145,7 +145,7 @@ test("桌面壳按实时、统计、配置三页承载观测与控制", async ()
   assert.doesNotMatch(livePanel, /data-action="toggle-(compression|websocket|autostart|dock)"/);
   assert.doesNotMatch(statisticsPanel, /data-action=/);
   assert.match(livePanel, /data-live-recovery/);
-  assert.match(livePanel, /data-restart-hint/);
+  assert.doesNotMatch(livePanel, /restart-codex|restart-runtime|data-restart-hint/);
   assert.match(app, /handleChartKeydown/);
   assert.doesNotMatch(livePanel, /c-topbar|AI COVE TURBO/);
   assert.doesNotMatch(statisticsPanel, /c-topbar|AI COVE TURBO/);
@@ -291,9 +291,10 @@ test("模型候选共用一份清单和编辑表单，保留紧凑行、拖拽�
   assert.doesNotMatch(configPanel + routing,/data-codex-catalog|Codex 目录设置|data-model-catalog-list/);
   assert.doesNotMatch(globalSettings, /data-routing-catalog/);
   assert.match(configPanel, /b-model-catalog b-model-catalog--wide/);
-  assert.match(configPanel, /data-model-catalog-restart/);
+  assert.doesNotMatch(globalSettings, /restart-codex|restart-prerequisite|重启 Codex/);
   assert.match(configPanel, /data-model-catalog-actions[^>]*hidden/);
-  assert.match(configPanel, /data-action="restart-codex"[^>]*data-catalog-restart/);
+  assert.equal((routing.match(/data-action="restart-codex" data-managed/g) || []).length, 1);
+  assert.match(routing, /data-codex-status/);
   assert.match(routing, /data-rt="start-pick"/);
   assert.match(routing, /拖动调整优先级/);
   assert.match(routing, /list.move\(state.catalog.models/);

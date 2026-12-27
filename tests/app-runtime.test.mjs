@@ -137,7 +137,6 @@ async function catalogHarness({ context, failSave = false, failDiscovery = false
     },
   });
   const message = element({ modelCatalogMessage: "" });
-  const restart = element({ modelCatalogRestart: "" });
   const catalogActions = element({ modelCatalogActions: "" });
   catalogActions.hidden = true;
   const draftActions = element({ modelCatalogDraftActions: "" });
@@ -210,7 +209,7 @@ async function catalogHarness({ context, failSave = false, failDiscovery = false
   discoveryFilter.matches = (selector) => selector.includes("[data-model-discovery-filter]");
   const importAllAction = element({ action: "import-all-models" });
   importAllAction.closest = (selector) => selector === "[data-action]" ? importAllAction : null;
-  const restartControl = element({ action: "restart-codex", catalogRestart: "", restartHint: "" });
+  const restartControl = element({ action: "restart-codex" });
   const repairControl = element({ action: "repair-model-catalog" });
   repairControl.hidden = true;
   repairControl.closest = (selector) => selector === "[data-action]" ? repairControl : null;
@@ -252,7 +251,6 @@ async function catalogHarness({ context, failSave = false, failDiscovery = false
     ["[data-model-catalog-message]", message],
     ["[data-action='repair-model-catalog']", repairControl],
     ["[data-action='discover-models']", menuActions[1]],
-    ["[data-model-catalog-restart]", restart],
     ["[data-model-catalog-actions]", catalogActions],
     ["[data-model-catalog-draft-actions]", draftActions],
     ["[data-model-editor]", editorRoot],
@@ -505,7 +503,7 @@ async function catalogHarness({ context, failSave = false, failDiscovery = false
     catalogActionsVisible() { return catalogActions.hidden === false; },
     draftActionsVisible() { return draftActions.hidden === false; },
     restartRequired() { return restartControl.dataset.required === "true"; },
-    restartVisible() { return restart.hidden === false; },
+    restartVisible() { return restartControl.hidden === false; },
     catalogState() { return status.catalog.state; },
     order() { return [...domOrder]; },
     async tick() {
@@ -653,7 +651,7 @@ test("模型候选保存、撤销、拖拽和失败恢复走真实命令边界",
   assert.equal(saved.restartRequired(), true);
   assert.equal(saved.visible("save-model-settings"), false);
   assert.equal(saved.visible("undo-model-settings"), false);
-  assert.equal(saved.catalogActionsVisible(), true);
+  assert.equal(saved.catalogActionsVisible(), false);
   assert.equal(saved.draftActionsVisible(), false);
 
   const cancelled = await catalogHarness();
@@ -1704,13 +1702,18 @@ async function liveTailHarness(overrides = {}) {
 }
 
 async function liveRecoveryHarness(status) {
-  const states = ["service-title", "activation-summary", "config-state", "restart-runtime"].map(state => element({state}));
+  const states = ["service-title", "activation-summary", "config-state"].map(state => element({state}));
   const source = await readFile(new URL("../src/app.js", import.meta.url), "utf8");
   const recovery = motionElement({}, true);
   const title = element();
   const message = element();
   const action = element({ action: "open-config" });
+  const codex = element({ fallback: "" });
+  const hint = element();
+  const restart = element({ action: "restart-codex", managed: "true" });
   const selectors = new Map([
+    ["[data-codex-status]", codex],
+    ["[data-codex-advice]", hint],
     ["[data-live-recovery]", recovery],
     ["[data-live-recovery-title]", title],
     ["[data-live-recovery-message]", message],
@@ -1721,7 +1724,7 @@ async function liveRecoveryHarness(status) {
     body: element(),
     addEventListener() {},
     querySelector(selector) { return selectors.get(selector) ?? null; },
-    querySelectorAll(selector) { return selector === "[data-state]" ? states : []; },
+    querySelectorAll(selector) { return selector === "[data-state]" ? states : selector === "[data-action]" ? [restart] : []; },
   };
   const window = {
     __TAURI__: { core: { invoke: async () => status } },
@@ -1733,7 +1736,7 @@ async function liveRecoveryHarness(status) {
 
   await runApp(source, { document, window, URL, Intl });
   await new Promise((resolve) => setImmediate(resolve));
-  return { action, message, recovery, title, states };
+  return { action, message, recovery, title, states, codex, hint, restart };
 }
 
 test("未配置 Codex 时本地服务可独立运行", async () => {
@@ -1741,7 +1744,7 @@ test("未配置 Codex 时本地服务可独立运行", async () => {
     serviceHealthy: true, configState: "blocked", codexState: "unavailable",
   });
   assert.equal(recovery.hidden, true);
-  assert.deepEqual(states.map(el => el.textContent), ["本地通道可用", "请在智能体中查看各自的接入状态", "Codex 未接入", "未接入"]);
+  assert.deepEqual(states.map(el => el.textContent), ["本地通道可用", "请在智能体中查看各自的接入状态", "按智能体管理"]);
 });
 
 test("Tauri 首帧在真实状态返回前保持未验证", async () => {
@@ -1781,188 +1784,50 @@ test("Tauri 首帧在真实状态返回前保持未验证", async () => {
   assert.deepEqual(invoked, ["get_app_status"]);
 });
 
-test("仅观察到 WebSocket 握手时保持后端的等待请求状态", async () => {
-  const source = await readFile(new URL("../src/app.js", import.meta.url), "utf8");
-  const codex = element({ state: "restart-runtime", status: "waiting" });
-  const document = {
-    readyState: "complete",
-    body: element(),
-    addEventListener() {},
-    querySelector() { return null; },
-    querySelectorAll(selector) { return selector === "[data-state]" ? [codex] : []; },
-  };
-  const window = {
-    __TAURI__: {
-      core: {
-        invoke: async () => ({
-          serviceHealthy: true,
-          configState: "managed",
-          codexState: "waiting_request",
-          restartRequired: false,
-          websocketHandshakes: 1,
-        }),
-      },
-    },
-    location: { href: "tauri://localhost/?tab=live" },
-    history: { replaceState() {} },
-    addEventListener() {},
-    setInterval() {},
-  };
-
-  await runApp(source, { document, window, URL, Intl });
-  await new Promise((resolve) => setImmediate(resolve));
-
-  assert.equal(codex.textContent, "等待请求");
-  assert.equal(codex.dataset.status, "waiting");
+test("Codex 行按桌面状态显示启动、重启和验证，运行偏好不受影响", async () => {
+  for (const [codexState, label, action] of [
+    ["restart_required", "待重启", "重启"], ["waiting_start", "等待启动", "启动"],
+    ["restarting", "正在重启", "重启中…"], ["waiting_request", "等待请求", "重启"],
+    ["active", "已生效", "重启"], ["assigned", "已配置 · 待验证", "重启"],
+  ]) {
+    const { codex, restart, recovery, states } = await liveRecoveryHarness({
+      serviceHealthy: true, configState: "managed", codexState, websocketHandshakes: 1,
+    });
+    assert.equal(codex.textContent, label);
+    assert.equal(restart.textContent, action);
+    assert.equal(restart.disabled, codexState === "restarting");
+    assert.equal(recovery.hidden, true);
+    assert.doesNotMatch(states[1].textContent, /Codex|重启/);
+  }
 });
 
-test("Codex 生效状态完全由后端驱动", async () => {
-  const source = await readFile(new URL("../src/app.js", import.meta.url), "utf8");
-  const codex = element({ state: "restart-runtime", status: "waiting" });
-  const document = {
-    readyState: "complete",
-    body: element(),
-    addEventListener() {},
-    querySelector() { return null; },
-    querySelectorAll(selector) { return selector === "[data-state]" ? [codex] : []; },
-  };
-  const window = {
-    __TAURI__: {
-      core: {
-        invoke: async () => ({
-          serviceHealthy: true,
-          configState: "managed",
-          codexState: "active",
-          requests: 0,
-          websocketHandshakes: 0,
-        }),
-      },
-    },
-    location: { href: "tauri://localhost/?tab=live" },
-    history: { replaceState() {} },
-    addEventListener() {},
-    setInterval() {},
-  };
-
-  await runApp(source, { document, window, URL, Intl });
-  await new Promise((resolve) => setImmediate(resolve));
-
-  assert.equal(codex.textContent, "已生效");
-  assert.equal(codex.dataset.status, "verified");
-});
-
-test("Codex 待重启时只显示行内动作和 hover 提示", async () => {
-  // Given: 后端明确返回需要重启，实时状态行里有一个重启动作。
-  const source = await readFile(new URL("../src/app.js", import.meta.url), "utf8");
-  const restart = element({ action: "restart-codex", required: "false", restartHint: "" });
-  const recovery = motionElement({}, true);
-  const document = {
-    readyState: "complete",
-    body: element(),
-    addEventListener() {},
-    querySelector(selector) {
-      if (selector === "[data-live-recovery]") return recovery;
-      return null;
-    },
-    querySelectorAll(selector) {
-      if (selector === "[data-action]") return [restart];
-      return [];
-    },
-  };
-  const window = {
-    __TAURI__: { core: { invoke: async () => ({ serviceHealthy: true, configState: "managed", codexState: "restart_required", restartRequired: true }) } },
-    location: { href: "tauri://localhost/?tab=live" },
-    history: { replaceState() {} },
-    addEventListener() {},
-    setInterval() {},
-  };
-
-  // When: 首次真实状态完成渲染。
-  await runApp(source, { document, window, URL, Intl });
-  await new Promise((resolve) => setImmediate(resolve));
-
-  // Then: CSS 显示手动重启按钮，说明放在 hover 提示中而非底部恢复卡片。
-  assert.equal(restart.dataset.required, "true");
-  assert.equal(restart.attributes.get("title"), "配置已写入，重启后会重新验证传输通道。");
-  assert.match(restart.attributes.get("aria-label"), /重启 Codex/);
-  assert.equal(recovery.hidden, true);
-});
-
-test("WebSocket 已恢复但 Responses 持续直连 HTTP 时提示旧任务重启 Codex", async () => {
-  // Given: 最近有成功 Hybrid WS，随后五次直连 HTTP 占八成以上并持续超过三十秒。
-  const now = Date.now();
-  const recentRequests = [
-    { id: 1, timestampMs: now - 55_000, path: "/v1/responses", route: "hybridWs", result: "success" },
-    ...[50, 40, 30, 20, 10].map((ageSeconds, index) => ({
-      id: index + 2,
-      timestampMs: now - ageSeconds * 1_000,
-      path: "/v1/responses",
-      route: "directHttp",
-    })),
-  ];
-
-  // When: Turbo 渲染已验证且健康的运行状态。
-  const { action, message, recovery, title } = await liveRecoveryHarness({
-    serviceHealthy: true,
-    configState: "managed",
-    codexState: "active",
-    websocketEnabled: true,
-    websocketVerified: true,
-    websocketState: "connected",
-    recentRequests,
-  });
-
-  // Then: 明确说明 Turbo WebSocket 已恢复，仅旧任务保留 HTTP，并提供现有重启操作。
-  assert.equal(recovery.hidden, false);
-  assert.equal(title.textContent, "部分旧任务仍在使用 HTTP");
-  assert.equal(message.textContent, "Turbo 的 WebSocket 已恢复，但部分旧任务仍停留在 HTTP。建议完成当前操作后重启 Codex。");
-  assert.equal(action.dataset.action, "restart-codex");
-});
-
-test("没有近期 WebSocket 成功证据时保留通用 HTTP 降级提示", async () => {
-  // Given: 最近只有持续超过三十秒的 Responses 直连 HTTP，没有成功 Hybrid WS。
-  const now = Date.now();
-  const recentRequests = [60, 50, 40, 30, 20, 10].map((ageSeconds, index) => ({
-    id: index + 1,
-    timestampMs: now - ageSeconds * 1_000,
-    path: "/v1/responses",
-    route: "directHttp",
-    result: "success",
+test("仅 Codex 自己持续回退时才在智能体行建议重启", async () => {
+  const recentRequests = [60, 50, 40, 30, 20, 10].map((age) => ({
+    timestampMs: Date.now() - age * 1000, path: "/v1/responses", route: "directHttp", result: "success",
   }));
-
-  // When: Turbo 渲染已验证且健康的运行状态。
-  const { action, message, recovery, title } = await liveRecoveryHarness({
-    serviceHealthy: true,
-    configState: "managed",
-    codexState: "active",
-    websocketEnabled: true,
-    websocketState: "connected",
-    recentRequests,
-  });
-
-  // Then: 保留通用提示，不声称 WebSocket 已经恢复。
-  assert.equal(recovery.hidden, false);
-  assert.equal(title.textContent, "Codex 可能仍在使用 HTTP");
-  assert.match(message.textContent, /部分任务近期持续未建立 WebSocket/);
-  assert.equal(action.dataset.action, "restart-codex");
+  for (const agent of [undefined, "pi", "codex"]) {
+    for (const restored of [false, true]) {
+      const events = recentRequests.map((r) => ({ ...r, origin: { agent } }));
+      if (restored) events[0].route = "hybridWs";
+      const { hint, recovery, restart } = await liveRecoveryHarness({ serviceHealthy: true, configState: "managed",
+        codexState: "active", websocketEnabled: true, recentRequests: events });
+      assert.equal(recovery.hidden, true);
+      assert.equal(hint.hidden, agent !== "codex");
+      assert.equal(restart.dataset.required, String(agent === "codex"));
+      if (agent === "codex") assert.match(hint.textContent, restored ? /部分旧任务/ : /近期请求/);
+    }
+  }
 });
 
-test("Codex 重启失败时显示失败原因和重试入口", async () => {
-  // Given: Rust 侧已把 Codex Desktop 重启标记为失败，并给出原因。
-  const { action, message, recovery, title } = await liveRecoveryHarness({
-    serviceHealthy: true,
-    configState: "managed",
-    codexState: "restart_failed",
-    restartRequired: true,
-    configMessage: "未找到 Codex Desktop 安装，请手动打开 Codex 后重试",
+test("Codex 重启失败时只在智能体行显示失败原因和重试入口", async () => {
+  const configMessage = "未找到 Codex Desktop 安装，请手动打开 Codex 后重试";
+  const { hint, restart, recovery, codex } = await liveRecoveryHarness({
+    serviceHealthy: true, configState: "managed", codexState: "restart_failed", restartRequired: true, configMessage,
   });
-
-  // Then: 运行页直接展示原因，而不是只把按钮文案改成重试。
-  assert.equal(recovery.hidden, false);
-  assert.equal(title.textContent, "Codex 重启失败");
-  assert.equal(message.textContent, "未找到 Codex Desktop 安装，请手动打开 Codex 后重试");
-  assert.equal(action.dataset.action, "restart-codex");
-  assert.equal(action.textContent, "重试启动 Codex");
+  assert.equal(recovery.hidden, true);
+  assert.equal(codex.textContent, "重启失败");
+  assert.equal(hint.textContent, configMessage);
+  assert.equal(restart.getAttribute("aria-label"), "重试启动 Codex");
 });
 
 test("HTTP AI Cove 上游显示 HTTPS 修复提示而不是离线故障", async () => {
