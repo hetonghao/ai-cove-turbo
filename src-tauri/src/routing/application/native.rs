@@ -1,8 +1,8 @@
 //! Upgrade existing AI Cove routes in place. A native receipt owns just the
 //! connection fields, never the user's providers, model lists or login accounts.
 use super::{
-    Agent, Binding, CatalogOption, Dialect, Manager, PRESET, Result, Selection, VisibleApps, json,
-    random_id, read_json, save_json,
+    Agent, Binding, CatalogOption, Dialect, FileRevisions, Manager, PRESET, Result, Selection,
+    VisibleApps, json, random_id, read_json, save_json,
 };
 use crate::routing::{
     LOCAL_PREFIX,
@@ -301,7 +301,7 @@ impl Manager {
         mut docs: Vec<super::Document>,
         info: Inspection,
         replace: bool,
-    ) -> Result<()> {
+    ) -> Result<FileRevisions> {
         let mut selection = Selection::native(agent);
         let id = selection.id();
         let local = self.endpoint.as_deref().ok_or("本机通道未启动")?;
@@ -430,7 +430,7 @@ impl Manager {
                 json!(format!("https://api.ai-cove.com{}", link.suffix)),
             )?;
         }
-        self.commit_client_edits(agent, docs)
+        self.commit_client_edits(agent, docs).map(drop)
     }
 
     fn client_journal(&self, agent: Agent) -> std::path::PathBuf {
@@ -443,19 +443,20 @@ impl Manager {
         &self,
         agent: Agent,
         docs: Vec<super::Document>,
-    ) -> Result<()> {
+    ) -> Result<FileRevisions> {
         let plans = docs
             .into_iter()
             .map(|doc| doc.prepare(&self.vault, false).map(|p| p.0))
             .collect::<Result<Vec<_>>>()?;
         if plans.is_empty() {
-            return Ok(());
+            return Ok(FileRevisions::new());
         }
         let _locks = super::native_locks::acquire(
             agent,
             plans.iter().filter(|p| !p.is_noop()).map(|p| &p.path),
         )?;
-        transaction::commit(&self.client_journal(agent), &plans)
+        transaction::commit(&self.client_journal(agent), &plans)?;
+        Ok(super::lifecycle::written_revisions(&plans))
     }
 }
 

@@ -538,6 +538,7 @@
         ? `${rows.length} 个候选` : `${visible.length} / ${rows.length} 个`;
       if (!selecting) return;
       ui('[data-rt="assign"]', catalog).disabled = !checked.size;
+      ui('[data-rt="delete-picked"]', catalog).disabled = !checked.size;
       const all = ui('[data-rt="pick-all"]', catalog);
       all.textContent =
         visible.length && visible.every((row) => checked.has(row.candidateId)) ? "取消全选" : "全选";
@@ -552,11 +553,13 @@
       }
       const scroll = ui("[data-rows]", catalog)?.scrollTop || 0;
       catalog.innerHTML = `<header class="b-config-heading b-config-heading--catalog">
-        <div><h2>模型候选</h2><p>${selecting ? "勾选模型，再选择要应用的智能体。" : "拖动调整优先级，编辑时选择端点。"}</p></div>
+        <div><h2>模型候选</h2><p>${selecting ? "勾选模型后，可以批量应用或删除。" : "拖动调整优先级，编辑时选择端点。"}</p></div>
         <div class="b-catalog-review-actions">${
           selecting
-            ? '<button type="button" class="b-catalog-review-open" data-rt="cancel-pick">取消</button><button type="button" class="b-catalog-review-open" data-rt="assign">下一步</button>'
-            : `<button type="button" class="b-catalog-review-open" data-rt="start-pick" ${!state.catalog.models.length ? "disabled" : ""}>应用到智能体</button>`
+            ? `<button type="button" class="b-catalog-review-open" data-rt="cancel-pick">取消</button>
+              <button type="button" class="b-catalog-review-open" data-rt="assign" aria-haspopup="dialog">应用到智能体</button>
+              <button type="button" class="b-catalog-review-open" data-rt="delete-picked" aria-haspopup="dialog">删除选定模型</button>`
+            : `<button type="button" class="b-catalog-review-open" data-rt="start-pick" ${!state.catalog.models.length ? "disabled" : ""}>批量操作</button>`
         }
         </div></header>
         <div class="b-model-catalog__toolbar">
@@ -582,6 +585,111 @@
       await call("save_candidates", { revision: state.catalog.revision, models: rows });
       if (dialog.open) close();
       await reload(message);
+    }
+    function candidateRemovalRow(app, change, rows) {
+      const { models, blocked, files, client: native, release } = change;
+      const removable = rows.filter((row) => models.includes(row.rawModelId));
+      const selected = removable.map((row) => row.rawModelId).join("、");
+      const protectedModels = Object.entries(blocked).map(([name, reason]) =>
+        `<div class="rt-delete-protected">保留 <code>${esc(name)}</code>。${problem(reason)}</div>`,
+      ).join("");
+      const notes = [];
+      if (app.visible === false) notes.push("已在列表中隐藏");
+      if (native) notes.push(app.id === "codex" ? "从 Codex 可选列表隐藏，保留模型定义" : "包含客户端原有配置");
+      if (release) notes.push("移除最后一个模型后，解除对应分配并恢复原配置");
+      const details = files.length
+        ? `<details><summary>查看 ${files.length} 个配置文件</summary>${files.map((file) => `<code>${esc(file)}</code>`).join("")}</details>`
+        : "";
+      return `<section class="rt-delete-agent">
+        <label>${icon(app)}<b>${esc(app.name)}</b>
+          <small>保留配置</small>
+          <input type="checkbox" name="syncAgent" aria-label="同步从 ${esc(app.name)} 移除" value="${esc(app.id)}" ${selected ? "checked" : "disabled"}>
+        </label>
+        <div>${selected && rows.length > 1 ? `<code>${esc(selected)}</code>` : ""}
+          ${notes.length ? `<p>${esc(notes.join("。"))}。</p>` : ""}${protectedModels}${details}</div>
+      </section>`;
+    }
+    function removeCandidates(rows, batch = false) {
+      if (!rows.length || rows.some((row) => !row)) throw new Error("候选已更新，请重新选择。");
+      const many = rows.length > 1;
+      const summary = many ? `删除 ${rows.length} 个候选模型？` : `删除候选模型 ${rows[0].rawModelId}？`;
+      const candidates = many
+        ? `<details class="rt-delete-list"><summary>查看选定模型（${rows.length}）</summary>${rows.map((m) => `<code>${esc(m.rawModelId)}</code>`).join("")}</details>`
+        : "";
+      let preview;
+      show(
+        summary,
+        "正在检查关联的智能体…",
+        candidates + '<div data-delete-preview></div>',
+        submit("确认删除", "danger"),
+        async (form) => {
+          if (!preview) return;
+          const agents = new FormData(form).getAll("syncAgent");
+          try {
+            await call("apply_candidate_removal", { ticket: preview.ticket, agents });
+          } catch (error) {
+            // A used ticket cannot be retried. Reload the actual state, preserving the selection.
+            close();
+            await reload();
+            throw error;
+          }
+          if (batch) {
+            checked.clear();
+            selecting = false;
+          }
+          close();
+          const synced = agents.length ? `，已同步 ${agents.length} 个智能体，请重载客户端` : "";
+          await reload(`已删除 ${rows.length} 个候选模型${synced}。`);
+          ui('[data-rt="start-pick"]:enabled, [data-rt="cancel-pick"], [data-search]', catalog)?.focus({ preventScroll: true });
+        },
+      );
+      const version = requestVersion;
+      const accept = ui('[type="submit"]');
+      const note = ui("header p");
+      accept.disabled = true;
+      note.setAttribute("role", "status");
+      void call("preview_candidate_removal", {
+        revision: state.catalog.revision,
+        candidateIds: rows.map((row) => row.candidateId),
+      }).then((data) => {
+        if (version !== requestVersion) return;
+        const linked = availableAgents().filter((app) => Object.hasOwn(data.agents, app.id));
+        const content = ui("[data-delete-preview]");
+        if (linked.length) {
+          content.innerHTML = `<div class="rt-delete-heading"><b>同步从智能体移除</b>${button("toggle-sync", "取消全选", "plain")}</div>` +
+            linked.map((app) => candidateRemovalRow(app, data.agents[app.id], rows)).join("");
+          const boxes = fields('[name="syncAgent"]:enabled', content);
+          const toggle = ui('[data-rt="toggle-sync"]', content);
+          toggle.hidden = boxes.length < 2;
+          const sync = () => {
+            const count = boxes.filter((box) => box.checked).length;
+            for (const box of boxes) {
+              const label = ui("small", box.closest("label"));
+              label.textContent = box.checked ? `移除 ${data.agents[box.value].models.length} 个` : "保留配置";
+            }
+            toggle.textContent = count === boxes.length ? "取消全选" : "全选";
+            note.textContent = count
+              ? `将从候选清单删除，并同步修改 ${count} 个智能体。取消勾选可保留对应配置。`
+              : "仅从候选清单删除，智能体配置保持不变。";
+          };
+          for (const box of boxes) box.onchange = sync;
+          toggle.onclick = (event) => {
+            event.stopPropagation();
+            const all = boxes.every((box) => box.checked);
+            for (const box of boxes) box.checked = !all;
+            sync();
+          };
+          sync();
+        } else {
+          note.textContent = "仅从候选清单删除，之后可重新添加。";
+        }
+        preview = data;
+        accept.disabled = false;
+      }).catch((error) => {
+        if (version !== requestVersion) return;
+        note.textContent = "预览未完成，候选和智能体配置均已保留。";
+        tell(error?.message || String(error), true);
+      });
     }
     function editor(item, copy = false) {
       dismissNotice();
@@ -634,8 +742,10 @@
       show(
         "从上游发现",
         "使用全局密钥获取 AI Cove 模型。",
-        `<div class="rt-toolbar rt-discovery-tools"><input type="search" placeholder="搜索模型" aria-label="筛选发现结果" data-find>${button("fetch", "获取列表")}</div><div data-found></div>`,
-        submit("加入候选"),
+        `<div class="rt-toolbar rt-discovery-tools"><input type="search" placeholder="搜索模型" aria-label="筛选发现结果" data-find>${button("fetch", "获取列表")}</div>
+        <p class="rt-discovery-access" hidden>点击「授权读取」后，macOS 可能会请求访问钥匙串。应用签名变化时，系统可能连续确认两次。</p>
+        <div data-found></div>`,
+        submit("加入候选") + button("reenter-key", "重新填写全局密钥", "plain") + button("authorize-discovery", "授权读取", "primary"),
         async (form) => {
           const ids = new Set(new FormData(form).getAll("incoming"));
           if (!ids.size) throw new Error("请勾选需要添加的模型。");
@@ -649,6 +759,16 @@
         },
       );
       const fetch = ui('[data-rt="fetch"]');
+      const access = ui(".rt-discovery-access");
+      const toolbar = ui(".rt-discovery-tools");
+      const accept = ui('[type="submit"]');
+      const authorize = ui('[data-rt="authorize-discovery"]');
+      const reenter = ui('[data-rt="reenter-key"]');
+      ui("footer").prepend(reenter);
+      const showAccess = (needed) => {
+        access.hidden = authorize.hidden = reenter.hidden = !needed;
+        toolbar.hidden = accept.hidden = needed;
+      };
       const summary = ui("header p");
       summary.setAttribute("role", "status");
       const found = ui("[data-found]");
@@ -659,16 +779,20 @@
           row.hidden = !row.querySelector("code").textContent.toLowerCase().includes(term);
       }
       search.oninput = filterResults;
-      async function loadModels(result) {
+      async function loadModels(result, interactive = false) {
         const version = ++requestVersion;
         fetch.disabled = true;
+        showAccess(false);
+        accept.disabled = true;
         results = [];
         found.replaceChildren();
         dismissNotice();
         summary.textContent = "正在使用全局密钥获取模型…";
         try {
           if (result?.error) throw new Error("全局密钥已保存。获取列表失败，请重试。" + result.error);
-          const data = result ? result.discovery : await call("discover_models");
+          const data = result ? result.discovery : await (interactive
+            ? call("discover_models", { authorize: true })
+            : call("discover_models"));
           if (version !== requestVersion) return;
           results = list.sortDiscovered(data.models);
           found.innerHTML = results
@@ -680,9 +804,17 @@
             })
             .join("");
           filterResults();
+          accept.disabled = !ui('[name="incoming"]', found);
+          if (interactive) search.focus({ preventScroll: true });
           summary.textContent = `全局密钥 · 找到 ${results.length} 个模型。${data.truncated ? "上游还有下一页，未显示的模型可手动添加。" : ""}`;
         } catch (error) {
           if (version !== requestVersion) return;
+          if ((error?.message || error) === "GLOBAL_KEY_ACCESS_REQUIRED") {
+            summary.textContent = interactive ? "尚未获得授权，可重试或重新填写全局密钥。" : "读取已保存的全局密钥需要你的授权。";
+            showAccess(true);
+            authorize.focus({ preventScroll: true });
+            return;
+          }
           summary.textContent = "使用全局密钥获取 AI Cove 模型。";
           tell(String(error), true);
         } finally {
@@ -693,10 +825,14 @@
         event.stopPropagation();
         void loadModels();
       };
+      authorize.onclick = (event) => {
+        event.stopPropagation();
+        void loadModels(null, true);
+      };
       void loadModels(initial);
     }
-    function keyFields(agent, saved, setupForm = false) {
-      const keys = agent ? [] : savedKeys();
+    function keyFields(agent, saved, setupForm = false, manualOnly = false) {
+      const keys = agent || manualOnly ? [] : savedKeys();
       const picker = keys.length
         ? `<label>全局密钥来源<select name="keySource">${option("", "手动填写", "")}<optgroup label="已保存的专属密钥">${keys
             .map((app) => option(app.id, app.name + (app.keyImported ? " · 自动识别" : " · 已保存")))
@@ -805,11 +941,12 @@
           : app.keyNotice || "专属密钥只用于这个智能体的 AI Cove 请求。"
         : "未单独设置密钥的智能体共用这把密钥。";
       const reset = app && state.globalKey ? "改用全局密钥" : "移除密钥";
-      const canReset = saved || (app && app.keyNotice && state.globalKey);
+      const reenter = discoverAfter && saved;
+      const canReset = !reenter && (saved || (app && app.keyNotice && state.globalKey));
       show(
-        app ? app.name + " 专属密钥" : "AI Cove 全局密钥",
+        app ? app.name + " 专属密钥" : reenter ? "重新填写全局密钥" : "AI Cove 全局密钥",
         note + keyEffect(agent),
-        `<div class="rt-fields">${keyFields(agent, saved)}
+        `<div class="rt-fields">${keyFields(agent, saved, false, reenter)}
         <small>密钥保存在系统凭据库中。${app && !connected(agent) ? "使用原生直连时，仍由客户端认证。" : ""}</small></div>`,
         (canReset ? button("clear-key", reset, "plain", agent) : "") +
           submit(discoverAfter ? "保存并选择模型" : "保存密钥"),
@@ -969,11 +1106,12 @@
     }
     function manageAgents() {
       const apps = availableAgents();
+      const status = (app) => detectionLabel(app) + (connected(app.id) ? " · 已接入" : "");
       const body = apps
         .map(
           (app) =>
             `<label class="rt-app-toggle">
-          ${icon(app)}<span><b>${esc(app.name)}</b><small>${esc(detectionLabel(app))}${connected(app.id) ? " · 已接入" : ""}</small></span>
+          ${icon(app)}<span><b>${esc(app.name)}</b><small>${esc(status(app))}</small></span>
           <input type="checkbox" aria-label="显示 ${esc(app.name)}" data-visible-agent="${esc(app.id)}" ${app.visible !== false ? "checked" : ""}>
         </label>`,
         )
@@ -981,7 +1119,7 @@
       show(
         "管理智能体",
         "勾选要使用的智能体。取消勾选会隐藏入口，已接入的配置继续生效。",
-        `<div class="rt-picker-actions"><span data-visible-count></span>${button("select-detected", "只选已检测", "plain")}${button("show-all", "全选", "plain")}</div>
+        `<div class="rt-picker-actions"><span data-visible-count></span>${button("rescan-agents", "重新检测", "plain")}${button("select-detected", "只选已检测", "plain")}${button("show-all", "全选", "plain")}</div>
         <div class="rt-app-grid">${body}</div>`,
         submit("保存选择"),
         async () => {
@@ -1002,6 +1140,20 @@
       for (const box of boxes) box.onchange = sync;
       const pickDetected = ui('[data-rt="select-detected"]');
       pickDetected.disabled = !apps.some(detected);
+      const rescan = ui('[data-rt="rescan-agents"]');
+      rescan.onclick = (event) => {
+        event.stopPropagation();
+        void run(async () => {
+          await reload("", true);
+          // Refresh the badges in place so unsaved choices and scroll position survive.
+          for (const box of boxes)
+            ui("small", box.closest("label")).textContent = status(client(box.dataset.visibleAgent));
+          const count = availableAgents().filter(detected).length;
+          pickDetected.disabled = !count;
+          tell(`检测完成，找到 ${count} 个智能体。`);
+          rescan.focus({ preventScroll: true });
+        });
+      };
       for (const control of [pickDetected, ui('[data-rt="show-all"]')]) {
         control.onclick = (event) => {
           event.stopPropagation();
@@ -1070,7 +1222,7 @@
       const heading = title(
         "智能体",
         `已选 ${visible.length} / ${availableAgents().length}，本机已检测到 ${availableAgents().filter(detected).length} 个。`,
-        button("reload", "重新检测", "plain") + button("manage-agents", "管理智能体"),
+        button("manage-agents", "管理智能体"),
       );
       const rows = visible
         .map((app) => {
@@ -1735,12 +1887,10 @@
           }
           break;
         case "remove":
-          confirmAction(
-            `移除 ${item.rawModelId}`,
-            "只从候选清单移除。各智能体已应用的配置会保留。",
-            "移除候选",
-            () => save(list.remove(state.catalog.models, id), "已移除候选。"),
-          );
+          removeCandidates([item]);
+          break;
+        case "delete-picked":
+          removeCandidates(selected(), true);
           break;
         case "clear-filters":
           Object.assign(filters, { query: "", endpoint: "", agent: "" });
@@ -1794,6 +1944,9 @@
           break;
         case "key":
           keyEditor(id || null);
+          break;
+        case "reenter-key":
+          keyEditor(null, true);
           break;
         case "clear-key":
           clearKey(id || null);

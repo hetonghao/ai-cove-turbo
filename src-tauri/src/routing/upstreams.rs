@@ -7,7 +7,9 @@ use serde_json::Value;
 use std::{collections::BTreeMap, path::Path};
 
 mod discovery_keys;
-pub(super) use discovery_keys::DiscoveryKeys;
+pub(super) use discovery_keys::{DiscoveryKeys, KeyAccess};
+#[cfg(target_os = "macos")]
+mod keychain;
 
 pub(crate) const PRESET: &str = "ai-cove";
 pub(crate) const LOCAL_PREFIX: &str = "turbo_local_";
@@ -81,16 +83,22 @@ impl Vault {
         keyring::Entry::new(self.service, id).map_err(|_| STORE_ERROR.to_owned())
     }
     pub(crate) fn set(&self, id: &str, secret: &str) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        let _access = keychain::normal_access()?;
         self.entry(id)?
             .set_password(secret)
             .map_err(|_| STORE_ERROR.to_owned())
     }
     pub(crate) fn get(&self, id: &str) -> Result<String> {
+        #[cfg(target_os = "macos")]
+        let _access = keychain::normal_access()?;
         self.entry(id)?
             .get_password()
             .map_err(|_| STORE_ERROR.to_owned())
     }
     pub(crate) fn remove(&self, id: &str) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        let _access = keychain::normal_access()?;
         match self.entry(id)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(_) => Err(STORE_ERROR.into()),
@@ -361,6 +369,13 @@ impl Upstreams {
         if previous.owner == agent
             && let Ok(id) = previous.credential_id()
         {
+            // keyring's macOS delete reads the old password first. Replacing
+            // a key must not ask for permission to read the superseded value.
+            #[cfg(all(not(test), target_os = "macos"))]
+            if key.is_some() {
+                keychain::remove_replaced(vault.service, &id);
+                return Ok(());
+            }
             let _ = vault.remove(&id);
         }
         Ok(())

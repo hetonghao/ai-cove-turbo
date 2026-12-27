@@ -24,12 +24,11 @@ test("模型候选本身就是清单，按来源追加，编辑单个端点不�
   assert.equal(rows[1].apiFormat, "openai_responses");
 });
 
-test("候选删除、重新排序和重复 ID 不会改写已应用版本", () => {
+test("候选重新排序和重复 ID 不会改写原清单", () => {
   const other = { ...base, candidateId: "2", rawModelId: "other" };
   const rows = [base, other];
   assert.throws(() => candidates.edit(rows, "2", { ...other, rawModelId: "same" }), /已有/);
   assert.deepEqual(candidates.move(rows, "2", "1"), [other, base]);
-  assert.deepEqual(candidates.remove(rows, "1"), [other]);
   assert.deepEqual(rows, [base, other]);
 });
 

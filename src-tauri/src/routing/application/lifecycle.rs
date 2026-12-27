@@ -1,6 +1,6 @@
 //! Commit or restore a single target. Publish the binding only after client files
 //! and the matching receipt have all been committed and read back.
-use super::{Binding, Manager, Ownership, Receipt, Result, Selection, random_id};
+use super::{Binding, FileRevisions, Manager, Ownership, Receipt, Result, Selection, random_id};
 use crate::routing::{
     LOCAL_PREFIX,
     document::Document,
@@ -9,11 +9,26 @@ use crate::routing::{
 };
 use std::{collections::BTreeMap, fs, path::PathBuf};
 
+// Two assignments can share a config file. During a confirmed batch, advance
+// its expected revision only to the exact bytes committed by the previous step.
+pub(super) fn written_revisions(plans: &[Plan]) -> FileRevisions {
+    plans
+        .iter()
+        .filter(|p| !p.is_noop())
+        .map(|p| {
+            (
+                p.path.clone(),
+                p.after.as_deref().map(crate::routing::digest),
+            )
+        })
+        .collect()
+}
+
 impl Manager {
     fn intent(&self, id: &str) -> PathBuf {
         self.root.join("intent").join(format!("{id}.json"))
     }
-    pub(super) fn write_target(&mut self, receipt: Receipt, mut plans: Vec<Plan>) -> Result<()> {
+    fn write_target(&mut self, receipt: Receipt, mut plans: Vec<Plan>) -> Result<FileRevisions> {
         let id = receipt.selection.id();
         let path = self.target_path(&id);
         let bytes = serde_json::to_vec_pretty(&receipt).map_err(|e| e.to_string())?;
@@ -26,6 +41,7 @@ impl Manager {
             receipt.selection.agent,
             plans.iter().filter(|p| !p.is_noop()).map(|p| &p.path),
         )?;
+        let revisions = written_revisions(&plans);
         plans.push(Plan::new(path, pre, Some(bytes)));
         let intent = self.intent(&id);
         let journal = self.journal(&id);
@@ -57,13 +73,13 @@ impl Manager {
             }
         }
         self.problems.remove(&id);
-        Ok(())
+        Ok(revisions)
     }
     pub(super) fn install(
         &mut self,
         selection: Selection,
-        expect: Option<&BTreeMap<PathBuf, Option<String>>>,
-    ) -> Result<()> {
+        expect: Option<&FileRevisions>,
+    ) -> Result<FileRevisions> {
         let id = selection.id();
         let source = self
             .sources
@@ -90,7 +106,7 @@ impl Manager {
             .is_some_and(|r| r.selection == selection)
             && self.registry.find(&id).is_some()
         {
-            return Ok(());
+            return Ok(FileRevisions::new());
         }
         let version = random_id()?;
         let binding = Binding::new(
@@ -110,7 +126,7 @@ impl Manager {
         version: String,
         credential_version: String,
         binding: Option<Binding>,
-    ) -> Result<()> {
+    ) -> Result<FileRevisions> {
         let id = selection.id();
         let mut plans = vec![];
         let mut files: Vec<Ownership> = vec![];
@@ -136,7 +152,7 @@ impl Manager {
                 }
             }
         }
-        self.write_target(
+        let revisions = self.write_target(
             Receipt {
                 schema_version: 1,
                 credential_version,
@@ -149,7 +165,7 @@ impl Manager {
             plans,
         )?;
         self.registry.publish(&id, binding);
-        Ok(())
+        Ok(revisions)
     }
     pub(super) fn detach(&mut self, id: &str, keep: bool) -> Result<()> {
         let Some(saved) = self.targets.get(id).cloned() else {
@@ -159,7 +175,7 @@ impl Manager {
             self.registry.publish(id, None);
             self.problems.insert(id.to_owned(), e.clone());
         })?;
-        self.commit_detach(saved, docs, keep, conflict)
+        self.commit_detach(saved, docs, keep, conflict).map(drop)
     }
     pub(super) fn commit_detach(
         &mut self,
@@ -167,7 +183,7 @@ impl Manager {
         docs: Vec<Document>,
         keep: bool,
         conflict: bool,
-    ) -> Result<()> {
+    ) -> Result<FileRevisions> {
         let id = &saved.selection.id();
         let mut plans = vec![];
         let mut restored = BTreeMap::new();
@@ -192,7 +208,7 @@ impl Manager {
             version: random_id()?,
             ..saved
         };
-        self.write_target(next, plans)?;
+        let revisions = self.write_target(next, plans)?;
         self.registry.publish(id, None);
         if conflict {
             self.problems
@@ -202,7 +218,7 @@ impl Manager {
             fs::remove_file(self.target_path(id)).map_err(|e| e.to_string())?;
             self.targets.remove(id);
         }
-        Ok(())
+        Ok(revisions)
     }
     pub(crate) fn release(&mut self, id: &str) -> Result<()> {
         self.previews.retain(|_, p| p.selection.id() != id);
@@ -412,7 +428,7 @@ impl Manager {
             }
             revisions.insert(doc.path.clone(), doc.revision());
         }
-        self.install(saved.selection, Some(&revisions))
+        self.install(saved.selection, Some(&revisions)).map(drop)
     }
     pub(crate) fn resume(&mut self) {
         let todo = self

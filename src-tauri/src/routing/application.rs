@@ -8,7 +8,7 @@ use super::{
     read_json,
     registry::{Binding, Registry},
     save_json,
-    upstreams::{DiscoveryKeys, PRESET, Upstream, Upstreams, Vault, random_id},
+    upstreams::{DiscoveryKeys, KeyAccess, PRESET, Upstream, Upstreams, Vault, random_id},
 };
 use crate::cc_switch::apps::VisibleApps;
 use axum::http::HeaderMap;
@@ -99,12 +99,14 @@ pub(crate) struct Preview {
     unchanged: bool,
     changes: Value,
 }
+type FileRevisions = BTreeMap<PathBuf, Option<String>>;
+
 struct PendingPreview {
     selection: Selection,
     previous: Option<String>,
     source: Upstream,
     catalog_revision: u64,
-    revisions: BTreeMap<PathBuf, Option<String>>,
+    revisions: FileRevisions,
 }
 
 struct DiscoveryEvidence {
@@ -432,7 +434,8 @@ impl Manager {
         if source.owner != Some(agent) {
             return Err("这把专属密钥已移除，请重新选择或手动填写。".into());
         }
-        self.discovery_keys.read(&source, &self.vault)
+        self.discovery_keys
+            .read(&source, &self.vault, KeyAccess::Authorized)
     }
     pub(crate) fn use_agent_key_as_global(&mut self, agent: Agent) -> Result<()> {
         let key = self.agent_key(agent)?;
@@ -558,10 +561,23 @@ impl Manager {
         &mut self,
         agent: Option<Agent>,
     ) -> Result<(Upstream, HeaderMap, String)> {
+        self.begin_discovery(agent, KeyAccess::Silent)
+    }
+
+    pub(crate) fn authorize_discovery(&mut self) -> Result<(Upstream, HeaderMap, String)> {
+        self.begin_discovery(None, KeyAccess::Authorized)
+    }
+
+    fn begin_discovery(
+        &mut self,
+        agent: Option<Agent>,
+        access: KeyAccess,
+    ) -> Result<(Upstream, HeaderMap, String)> {
         self.sources
             .check_current(&self.root.join("upstreams.json"))?;
         let source = self.sources.effective(PRESET, agent)?;
-        let headers = source.headers_for_key(self.discovery_keys.read(&source, &self.vault)?)?;
+        let key = self.discovery_keys.read(&source, &self.vault, access)?;
+        let headers = source.headers_for_key(key)?;
         let seq = random_id()?;
         self.discovering.insert(source.scope(), seq.clone());
         Ok((source, headers, seq))
@@ -954,7 +970,7 @@ mod lifecycle;
 mod native;
 mod native_locks;
 mod removal;
-pub(crate) use removal::RemovalPreview;
+pub(crate) use removal::{CandidateRemovalPreview, RemovalPreview};
 
 #[cfg(test)]
 impl Manager {

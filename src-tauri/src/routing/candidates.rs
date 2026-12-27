@@ -315,6 +315,46 @@ mod tests {
 }
 
 #[test]
+fn discovery_filters_image_generation_by_endpoint_before_name() -> Result<()> {
+    let doc = serde_json::json!({"data":[
+        {"id":"gpt-image-1"},
+        {"id":"GPT-IMAGE-mini", "supported_endpoint_types":["  "]},
+        {"id":"vendor/gpt-image-x", "supported_endpoint_types":[]},
+        {"id":"draw", "supported_endpoint_types":["image-generation", "openai"]},
+        {"id":"other", "supported_endpoint_types":["/v1/images/generations"]},
+        {"id":"art", "endpoint":"https://api.ai-cove.com/v1/images/generations/"},
+        {"id":"gpt-image-custom", "supported_endpoint_types":["unknown"]},
+        {"id":"gpt-image-chat", "supported_endpoint_types":["openai"]},
+        {"id":"gpt-image-multi", "supported_endpoint_types":["openai-response", "openai"]},
+        {"id":"gpt-image-reader", "endpoint":"/v1/responses"},
+        {"id":"gpt-image-declared", "apiFormat":"new-protocol"},
+        {"id":"render", "endpoints":[{"path":"/v1/images/generations"}]},
+        {"id":"writer", "input_modalities":["text", "image"]},
+        {"id":"other-gpt-image-1"}
+    ]});
+    let rows = discovered("ai-cove", &doc)?;
+    assert_eq!(
+        rows.iter()
+            .map(|m| m.raw_model_id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "gpt-image-custom",
+            "gpt-image-chat",
+            "gpt-image-multi",
+            "gpt-image-reader",
+            "gpt-image-declared",
+            "writer",
+            "other-gpt-image-1"
+        ]
+    );
+    assert_eq!(
+        rows.get(1).and_then(|r| r.api_format),
+        Some(ApiFormat::OpenAiChat)
+    );
+    Ok(())
+}
+
+#[test]
 fn discovery_retains_formats_without_adding_candidates() -> Result<()> {
     let ambiguous = discovered(
         "another",
@@ -367,7 +407,10 @@ pub(super) fn discovered(upstream: &str, doc: &Value) -> Result<Vec<Candidate>> 
             } else {
                 id
             };
-            if id.is_empty() || !ids.insert(id) {
+            if id.is_empty()
+                || crate::catalog_discovery::image_generation(id, row)
+                || !ids.insert(id)
+            {
                 return None;
             }
             let mut entry = Candidate::from_entry(upstream, id, row, "discovery");

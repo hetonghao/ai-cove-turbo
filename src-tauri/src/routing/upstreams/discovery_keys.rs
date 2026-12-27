@@ -3,6 +3,14 @@
 use super::{BTreeMap, Result, Upstream, Vault};
 use zeroize::Zeroizing;
 
+const ACCESS_REQUIRED: &str = "GLOBAL_KEY_ACCESS_REQUIRED";
+
+#[derive(Clone, Copy)]
+pub(in crate::routing) enum KeyAccess {
+    Silent,
+    Authorized,
+}
+
 struct AuthorizedKey {
     id: String,
     stamp: String,
@@ -37,7 +45,12 @@ impl DiscoveryKeys {
         }
     }
 
-    pub(in crate::routing) fn read(&mut self, source: &Upstream, vault: &Vault) -> Result<String> {
+    pub(in crate::routing) fn read(
+        &mut self,
+        source: &Upstream,
+        vault: &Vault,
+        access: KeyAccess,
+    ) -> Result<String> {
         let id = source.credential_id()?;
         let scope = source.scope();
         if let Some(entry) = self.0.get(&scope)
@@ -47,13 +60,34 @@ impl DiscoveryKeys {
             return Ok(entry.value.to_string());
         }
         self.forget(&scope);
-        let value = vault.get(&id)?;
+        let value = match access {
+            KeyAccess::Silent => vault.read_silently(&id)?,
+            KeyAccess::Authorized if source.owner.is_none() => {
+                vault.get(&id).map_err(|_| ACCESS_REQUIRED.to_owned())?
+            }
+            KeyAccess::Authorized => vault.get(&id)?,
+        };
         self.remember(source, vault, &value);
         Ok(value)
     }
 }
 
 impl Vault {
+    #[cfg(all(not(test), target_os = "macos"))]
+    fn read_silently(&self, id: &str) -> Result<String> {
+        super::keychain::silently(|| self.entry(id).ok()?.get_password().ok())
+            .ok_or_else(|| ACCESS_REQUIRED.into())
+    }
+
+    #[cfg(any(test, not(target_os = "macos")))]
+    fn read_silently(&self, id: &str) -> Result<String> {
+        #[cfg(test)]
+        if self.locked.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(ACCESS_REQUIRED.into());
+        }
+        self.get(id)
+    }
+
     #[cfg(test)]
     fn item_stamp(&self, id: &str) -> Option<String> {
         if self.locked.load(std::sync::atomic::Ordering::Acquire) {
@@ -74,6 +108,11 @@ impl Vault {
 
     #[cfg(all(not(test), target_os = "macos"))]
     fn item_stamp(&self, id: &str) -> Option<String> {
+        super::keychain::silently(|| self.keychain_stamp(id))
+    }
+
+    #[cfg(all(not(test), target_os = "macos"))]
+    fn keychain_stamp(&self, id: &str) -> Option<String> {
         use core_foundation::base::TCFType;
         use security_framework::{
             item::{ItemClass, ItemSearchOptions, SearchResult},
@@ -131,7 +170,7 @@ fn item_dates(attributes: &core_foundation::dictionary::CFDictionary) -> Option<
 
 #[cfg(test)]
 mod tests {
-    use super::{DiscoveryKeys, Result, Vault};
+    use super::{DiscoveryKeys, KeyAccess, Result, Vault};
     use crate::routing::upstreams::{PRESET, Upstreams};
 
     #[cfg(target_os = "macos")]
@@ -161,13 +200,22 @@ mod tests {
         sources.set_key(&path, &vault, None, Some("first-fixture"), true)?;
         let source = sources.get(PRESET)?;
         let id = source.credential_id()?;
-        assert_eq!(keys.read(source, &vault)?, "first-fixture");
-        assert_eq!(keys.read(source, &vault)?, "first-fixture");
+        assert_eq!(
+            keys.read(source, &vault, KeyAccess::Silent)?,
+            "first-fixture"
+        );
+        assert_eq!(
+            keys.read(source, &vault, KeyAccess::Silent)?,
+            "first-fixture"
+        );
         assert_eq!(vault.reads.load(std::sync::atomic::Ordering::Relaxed), 1);
         vault.set(&id, "replaced-fixture")?;
-        assert_eq!(keys.read(source, &vault)?, "replaced-fixture");
+        assert_eq!(
+            keys.read(source, &vault, KeyAccess::Silent)?,
+            "replaced-fixture"
+        );
         vault.remove(&id)?;
-        assert!(keys.read(source, &vault).is_err());
+        assert!(keys.read(source, &vault, KeyAccess::Silent).is_err());
         assert!(keys.0.is_empty());
         Ok(())
     }

@@ -26,9 +26,6 @@
       throw new Error("候选清单中已有相同的模型 ID。");
     return id ? rows.map((row) => (row.candidateId === id ? item : row)) : [...rows, item];
   }
-  function remove(rows, id) {
-    return rows.filter((row) => row.candidateId !== id);
-  }
   function move(rows, id, before) {
     const next = [...rows];
     const start = next.findIndex((r) => r.candidateId === id);
@@ -78,7 +75,7 @@
       return [row.rawModelId, row.displayName].join(" ").toLowerCase().includes(term);
     });
   }
-  const api = { formats, add, edit, remove, move, same, differs, recoverEfforts, usage, filter, sortDiscovered };
+  const api = { formats, add, edit, move, same, differs, recoverEfforts, usage, filter, sortDiscovered };
   if (typeof module !== "undefined") module.exports = api;
   else window.TurboCandidates = api;
 })();

@@ -269,6 +269,8 @@
 }
 .rt-picker-actions {
   justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 4px;
   margin: 10px 0;
 }
 .rt-picker-actions > span {
@@ -456,7 +458,7 @@ body:not([data-active-tab="config"]) .rt-notice,
   border-top: 1px solid var(--rt-edge);
   margin-top: 12px;
 }
-.rt-dialog footer button:nth-child(2):not(:last-child) {
+.rt-dialog footer button:nth-child(2):not(:last-child):not([data-rt="dismiss"]) {
   margin-right: auto;
 }
 .rt-grid,
@@ -502,6 +504,68 @@ body:not([data-active-tab="config"]) .rt-notice,
   height: 36px;
   min-width: 0;
   padding-block: 0;
+}
+.rt-discovery-access {
+  padding: 16px 0 6px;
+}
+.rt-dialog:has(.rt-discovery-access:not([hidden])) {
+  width: min(460px, calc(100vw - 24px));
+}
+.rt-dialog footer [data-rt="reenter-key"] {
+  margin-inline-end: auto;
+  padding-inline: 0;
+}
+.rt-delete-heading,
+.rt-delete-agent > label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 42px;
+}
+.rt-delete-heading {
+  justify-content: space-between;
+  margin-top: 8px;
+}
+.rt-delete-agent {
+  border-top: 1px solid var(--rt-edge);
+  padding-block: 4px 8px;
+}
+.rt-delete-agent > label {
+  padding-right: 4px;
+  cursor: pointer;
+}
+.rt-delete-agent > label:has(:disabled),
+.rt-delete-agent input:disabled {
+  cursor: default;
+}
+.rt-delete-agent > label small {
+  margin-left: auto;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.rt-delete-agent > label:has(:checked) small {
+  color: var(--rt-action);
+}
+.rt-delete-agent > div {
+  display: grid;
+  gap: 3px;
+  margin-left: 34px;
+  color: var(--rt-muted);
+  font-size: var(--turbo-type-status);
+  overflow-wrap: anywhere;
+}
+.rt-delete-agent .rt-delete-protected {
+  color: var(--turbo-ink);
+}
+.rt-delete-agent details code,
+.rt-delete-list code {
+  display: block;
+  overflow-wrap: anywhere;
+  padding-bottom: 4px;
+  font-size: var(--turbo-type-status);
+}
+.rt-delete-list {
+  padding-top: 6px;
 }
 .rt-dialog summary {
   cursor: pointer;
@@ -946,6 +1010,26 @@ body:not([data-active-tab="config"]) .rt-notice,
   line-height: 1.5;
   text-wrap: pretty;
 }
+[data-routing-catalog] .b-catalog-review-actions {
+  flex-wrap: wrap;
+  max-width: 100%;
+  margin-inline-start: auto;
+  justify-content: flex-end;
+}
+[data-routing-catalog] [data-rt="cancel-pick"] {
+  background: transparent;
+  color: var(--rt-muted, var(--b-muted));
+  border-color: transparent;
+}
+[data-routing-catalog] [data-rt="delete-picked"] {
+  color: var(--turbo-danger-hover);
+  border-color: color-mix(in srgb, currentColor 35%, transparent);
+  background: color-mix(in srgb, currentColor 8%, transparent);
+}
+[data-routing-catalog] :is([data-rt="delete-picked"], [data-rt="cancel-pick"]):enabled:hover {
+  border-color: currentColor;
+  background: color-mix(in srgb, currentColor 14%, transparent);
+}
 @media (max-width: 760px) {
   [data-routing-catalog] .b-model-catalog__toolbar {
     display: grid;
@@ -969,6 +1053,18 @@ body:not([data-active-tab="config"]) .rt-notice,
 }
 
 @media (max-width: 500px) {
+  .rt-picker-actions > span {
+    flex-basis: 100%;
+  }
+  .rt-picker-actions {
+    justify-content: space-between;
+  }
+  [data-routing-catalog] .b-catalog-review-actions:has([data-rt="assign"]) {
+    width: 100%;
+  }
+  [data-routing-catalog] [data-rt="cancel-pick"] {
+    margin-right: auto;
+  }
   [data-routing-catalog] .b-config-heading--catalog {
     padding-inline: 12px;
   }

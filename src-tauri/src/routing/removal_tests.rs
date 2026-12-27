@@ -14,6 +14,234 @@ fn read(home: &Path, name: &str) -> Result<Value> {
     super::super::read_json(&home.join(name))?.ok_or_else(|| "missing file".into())
 }
 
+fn deleting(app: &mut Manager, names: &[&str]) -> Result<CandidateRemovalPreview> {
+    let catalog = app.state().catalog;
+    let ids = catalog
+        .models
+        .into_iter()
+        .filter(|m| names.contains(&m.raw_model_id.as_str()))
+        .map(|m| m.candidate_id)
+        .collect();
+    app.preview_candidate_removal(catalog.revision, ids)
+}
+
+fn confirm(app: &mut Manager, preview: &CandidateRemovalPreview, agents: &[Agent]) -> Result<()> {
+    app.apply_candidate_removal(
+        &preview.ticket,
+        &agents.iter().copied().collect(),
+        |_, _| {},
+    )
+}
+
+#[test]
+fn candidate_removal_groups_shared_pi_file_and_keeps_unchecked_clients() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let path = ".pi/agent/models.json";
+    let original = json!({"providers":{
+        "original":{"baseUrl":"https://api.ai-cove.com/v1","apiKey":"sk-test-native","api":"openai-completions",
+            "models":[{"id":"writer"},{"id":"reviewer"},{"id":"untouched","other":true}]},
+        "outside":{"baseUrl":"https://other.example/v1","models":[{"id":"writer"}]}}});
+    put(home, path, &original.to_string())?;
+    let mut app = prepared(home)?;
+    app.auto_connect(false, false);
+    let pi = app.preview(&choose(&app, Agent::Pi)?)?;
+    let assignment = app.apply(&pi.ticket)?;
+    let other = app.preview(&choose(&app, Agent::Opencode)?)?;
+    let other_id = app.apply(&other.ticket)?;
+    let other_file = home.join(".config/opencode/opencode.json");
+    let untouched = fs::read(&other_file)?;
+    let before = fs::read(home.join(path))?;
+    let preview = deleting(&mut app, &["writer", "reviewer"])?;
+    let view = json!(preview);
+    assert!(!view.to_string().contains("sk-test-native"));
+    assert_eq!(
+        view["agents"]["pi"]["models"],
+        json!(["reviewer", "writer"])
+    );
+    assert_eq!(view["agents"]["pi"]["client"], true);
+    assert_eq!(view["agents"]["pi"]["release"], true);
+    assert_eq!(view["agents"]["opencode"]["release"], true);
+    assert_eq!(fs::read(home.join(path))?, before);
+    assert_eq!(app.state().catalog.models.len(), 2);
+    confirm(&mut app, &preview, &[Agent::Pi])?;
+    assert!(confirm(&mut app, &preview, &[Agent::Opencode]).is_err());
+    assert!(app.state().catalog.models.is_empty());
+    assert!(app.registry.find(&assignment).is_none());
+    assert!(app.registry.find(&other_id).is_some());
+    assert_eq!(fs::read(&other_file)?, untouched);
+    app.shutdown()?;
+    let mut expected = original;
+    expected["providers"]["original"]["models"] = json!([{"id":"untouched","other":true}]);
+    assert_eq!(read(home, path)?, expected);
+    Ok(())
+}
+
+#[test]
+fn candidate_removal_protects_references_but_can_sync_other_models_and_clear_only_candidates()
+-> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let pi = ".pi/agent/models.json";
+    put(
+        home,
+        pi,
+        r#"{"providers":{"cove":{"baseUrl":"https://api.ai-cove.com/v1","models":[{"id":"writer"},{"id":"reviewer"}]}}}"#,
+    )?;
+    put(
+        home,
+        ".pi/agent/settings.json",
+        r#"{"defaultProvider":"cove","defaultModel":"writer"}"#,
+    )?;
+    let mut app = prepared(home)?;
+    let mut req = choose(&app, Agent::Opencode)?;
+    req.roles.insert(
+        "plan".into(),
+        req.model_ids.last().ok_or("reviewer")?.clone(),
+    );
+    let op = app.preview(&req)?;
+    let assigned = app.apply(&op.ticket)?;
+    let preview = deleting(&mut app, &["writer", "reviewer"])?;
+    let view = json!(preview);
+    assert_eq!(view["agents"]["pi"]["models"], json!(["reviewer"]));
+    assert_eq!(view["agents"]["opencode"]["models"], json!(["writer"]));
+    assert!(
+        view["agents"]["opencode"]["blocked"]["reviewer"]
+            .as_str()
+            .is_some_and(|s| s.contains("角色"))
+    );
+    assert!(
+        view["agents"]["pi"]["blocked"]["writer"]
+            .as_str()
+            .is_some_and(|s| s.contains("默认"))
+    );
+    confirm(&mut app, &preview, &[Agent::Pi, Agent::Opencode])?;
+    assert!(app.registry.find(&assigned).is_some());
+    assert_eq!(configured_models(&app, Agent::Pi, false)?, ["writer"]);
+    assert_eq!(
+        configured_models(&app, Agent::Opencode, true)?,
+        ["reviewer"]
+    );
+    assert!(app.state().catalog.models.is_empty());
+    app.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn candidate_removal_rechecks_all_selected_files_and_rejects_unlisted_agents_before_writing()
+-> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let mut app = prepared(home)?;
+    for agent in [Agent::Pi, Agent::Opencode] {
+        let preview = app.preview(&choose(&app, agent)?)?;
+        app.apply(&preview.ticket)?;
+    }
+    let op = home.join(".config/opencode/opencode.json");
+    let pi = home.join(".pi/agent/models.json");
+    let before = (fs::read(&op)?, fs::read(&pi)?);
+    let preview = deleting(&mut app, &["writer"])?;
+    assert!(confirm(&mut app, &preview, &[Agent::Codex]).is_err());
+    assert!(confirm(&mut app, &preview, &[]).is_err());
+    let preview = deleting(&mut app, &["writer"])?;
+    put(home, ".pi/agent/settings.json", r#"{"external":true}"#)?;
+    assert!(confirm(&mut app, &preview, &[Agent::Pi, Agent::Opencode]).is_err());
+    assert_eq!((fs::read(&op)?, fs::read(&pi)?), before);
+    assert_eq!(app.state().catalog.models.len(), 2);
+    let preview = deleting(&mut app, &["writer"])?;
+    let mut catalog = app.state().catalog;
+    catalog.models.reverse();
+    app.save_candidates(catalog.revision, catalog.models)?;
+    assert!(confirm(&mut app, &preview, &[Agent::Opencode]).is_err());
+    let preview = deleting(&mut app, &["writer"])?;
+    confirm(&mut app, &preview, &[])?;
+    assert_eq!(app.state().catalog.models.len(), 1);
+    assert_eq!(
+        app.state()
+            .catalog
+            .models
+            .first()
+            .ok_or("candidate")?
+            .raw_model_id,
+        "reviewer"
+    );
+    assert_eq!((fs::read(&op)?, fs::read(&pi)?), before);
+    app.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn candidate_removal_refuses_a_foreign_edit_between_two_writes_to_the_same_file() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let file = ".pi/agent/models.json";
+    put(
+        home,
+        file,
+        r#"{"providers":{"cove":{"baseUrl":"https://api.ai-cove.com/v1","models":[{"id":"writer"},{"id":"reviewer"}]}}}"#,
+    )?;
+    let mut app = prepared(home)?;
+    let manual = app.preview(&choose(&app, Agent::Pi)?)?;
+    app.apply(&manual.ticket)?;
+    let preview = deleting(&mut app, &["writer"])?;
+    let mut edit = None;
+    let result = app.apply_candidate_removal(&preview.ticket, &[Agent::Pi].into(), |_, _| {
+        // Another process updates an unrelated field after the manual entry
+        // changed but before the same file's original provider can be edited.
+        edit = Some((|| -> TestResult {
+            let mut json = read(home, file)?;
+            json["external"] = json!(true);
+            put(home, file, &json.to_string())
+        })());
+    });
+    edit.ok_or("first transaction did not finish")??;
+    let err = result.err().ok_or("expected a conflict")?;
+    assert!(err.contains("候选未删除") && err.contains("Pi"), "{err}");
+    assert_eq!(app.state().catalog.models.len(), 2);
+    assert_eq!(read(home, file)?["external"], true);
+    assert_eq!(
+        configured_models(&app, Agent::Pi, false)?,
+        ["writer", "reviewer"]
+    );
+    assert_eq!(configured_models(&app, Agent::Pi, true)?, ["reviewer"]);
+    let retry = deleting(&mut app, &["writer"])?;
+    confirm(&mut app, &retry, &[Agent::Pi])?;
+    assert_eq!(configured_models(&app, Agent::Pi, false)?, ["reviewer"]);
+    assert_eq!(app.state().catalog.models.len(), 1);
+    app.shutdown()?;
+    assert_eq!(read(home, file)?["external"], true);
+    Ok(())
+}
+
+#[test]
+fn candidate_removal_without_any_eligible_copy_requires_no_client_writes() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let mut app = prepared(home)?;
+    let path = ".pi/agent/models.json";
+    put(
+        home,
+        path,
+        r#"{"providers":{"cove":{"baseUrl":"https://api.ai-cove.com/v1","models":[{"id":"writer"}]},"other":{"baseUrl":"https://example.com/v1","models":[{"id":"reviewer"}]}}}"#,
+    )?;
+    put(
+        home,
+        ".pi/agent/settings.json",
+        r#"{"defaultProvider":"cove","defaultModel":"writer"}"#,
+    )?;
+    let file = fs::read(home.join(path))?;
+    let other = deleting(&mut app, &["reviewer"])?;
+    assert_eq!(json!(other)["agents"], json!({}));
+    let preview = deleting(&mut app, &["writer"])?;
+    assert_eq!(json!(preview)["agents"]["pi"]["models"], json!([]));
+    assert!(confirm(&mut app, &preview, &[Agent::Pi]).is_err());
+    let preview = deleting(&mut app, &["writer", "reviewer"])?;
+    confirm(&mut app, &preview, &[])?;
+    assert!(app.state().catalog.models.is_empty());
+    assert_eq!(fs::read(home.join(path))?, file);
+    Ok(())
+}
+
 #[test]
 fn native_pi_removal_survives_restart_without_touching_other_routes_or_credentials() -> TestResult {
     let tmp = tempfile::tempdir()?;

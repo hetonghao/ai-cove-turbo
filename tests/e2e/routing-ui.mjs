@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 
 // Only the desktop IPC boundary is simulated. No user files or remote credentials are used.
 export function install(mode) {
-  const controls = mode === "controls";
+  const controls = mode === "controls" || mode === "batch";
   const layout = mode === "layout" || controls;
   if (layout) mode = "traffic";
   const row = (id, apiFormat) => ({
@@ -305,6 +305,7 @@ export function install(mode) {
         if (command === "get_skills") return { skills: [], catalogState: "fresh" };
         if (command === "get_routing_state") {
           if (inventory) await inventory;
+          if (args?.rescan) window.agentTest.rescans = (window.agentTest.rescans || 0) + 1;
           return structuredClone(routing);
         }
         if (command === "set_agent_mode") {
@@ -368,12 +369,44 @@ export function install(mode) {
         if (command === "discover_models") {
           if (args?.agent || !routing.globalKey) throw Error("只允许使用全局密钥");
           window.agentTest.discovery = args;
+          if (args?.authorize) window.agentTest.authorizations = (window.agentTest.authorizations || 0) + 1;
+          if (window.agentTest.requiresAccess) {
+            if (!args?.authorize || window.agentTest.deny) throw "GLOBAL_KEY_ACCESS_REQUIRED";
+            window.agentTest.requiresAccess = false;
+          }
           if (controls) return { models: window.agentTest.found.map((id) => row(id, id.startsWith("gpt") ? "openai_responses" : "openai_chat")) };
           return { models: [row("editor", "openai_chat"), row("writer", "openai_chat")], truncated: false };
         }
         if (command === "save_candidates") {
           catalog.revision++;
           catalog.models = args.models.map((m) => ({ ...m, candidateId: m.candidateId || m.rawModelId }));
+          return;
+        }
+        if (command === "preview_candidate_removal") {
+          const ticket = String(calls.length);
+          const changes = {};
+          for (const app of agents) {
+            const linked = args.candidateIds.filter((id) => app.native?.providers.some((p) => p.models.includes(id)));
+            if (!linked.length) continue;
+            const models = linked.filter((id) => id !== app.native.defaultModel);
+            const blocked = linked.includes(app.native.defaultModel) ? { [app.native.defaultModel]: "默认模型或角色仍在使用这个模型。" } : {};
+            changes[app.id] = { models, blocked, client: Boolean(models.length), release: false, files: models.length ? app.paths : [] };
+          }
+          tickets.set(ticket, { ...args, changes });
+          return { ticket, agents: changes };
+        }
+        if (command === "apply_candidate_removal") {
+          const pending = tickets.get(args.ticket);
+          tickets.delete(args.ticket);
+          if (catalog.revision !== pending.revision) throw "预览后配置已变化，请重新预览。";
+          window.agentTest.syncedAgents = args.agents;
+          for (const id of args.agents) {
+            const { models } = pending.changes[id];
+            for (const p of agents.find((a) => a.id === id).native.providers)
+              p.models = p.models.filter((model) => !models.includes(model));
+          }
+          catalog.models = catalog.models.filter((row) => !pending.candidateIds.includes(row.candidateId));
+          catalog.revision++;
           return;
         }
         if (command === "preview_model_removal") {
@@ -455,6 +488,11 @@ export async function exercise(page, mode, snap) {
   const role = (role, name) => page.getByRole(role, { name, exact: true });
   const button = (name) => role("button", name);
   const dialog = page.getByRole("dialog");
+  const rescan = async () => {
+    await button("管理智能体").click();
+    await button("重新检测").click();
+    await button("取消").click();
+  };
   const manage = (id) => page.locator(`[data-client="${id}"] [data-rt=manage]`).click();
   const noOverflow = async () => {
     const overflow = await page.evaluate(() =>
@@ -611,7 +649,7 @@ export async function exercise(page, mode, snap) {
     assert.deepEqual(await ids(), ["gpt-6.2-sol"]);
     await noOverflow();
     await snap("filters");
-    await button("应用到智能体").click();
+    await button("批量操作").click();
     await button("全选").click();
     assert.equal(await page.locator("[data-pick]:checked").count(), 1);
     await button("取消").click();
@@ -738,7 +776,7 @@ export async function exercise(page, mode, snap) {
     await page.evaluate(() => {
       window.agentTest.routing.catalog.models = [];
     });
-    await button("重新检测").click();
+    await rescan();
     await manage("pi");
     assert.equal(await rows.count(), 7);
     await dialog.locator("[data-model-pane=available]").click();
@@ -753,9 +791,9 @@ export async function exercise(page, mode, snap) {
       for (const app of window.agentTest.routing.agents) app.visible = app.id === "agy";
     });
     await tab("catalog");
-    await button("应用到智能体").click();
+    await button("批量操作").click();
     await role("checkbox", "选择 writer").check();
-    await button("下一步").click();
+    await button("应用到智能体").click();
     await dialog.getByText("没有可分配的智能体").waitFor();
     await dialog.getByRole("button", { name: "管理智能体" }).click();
     assert.equal(await dialog.locator("[data-visible-agent]").count(), 14);
@@ -1103,9 +1141,9 @@ export async function exercise(page, mode, snap) {
     await page.keyboard.press("Space");
     assert.deepEqual(await selectedTypes(), ["text"]);
     await button("取消").click();
-    await button("应用到智能体").click();
+    await button("批量操作").click();
     await role("checkbox", "选择 writer").check();
-    await button("下一步").click();
+    await button("应用到智能体").click();
     assert.equal(await dialog.locator("[data-agent=agy]").count(), 0);
     assert.equal(await dialog.locator("[data-agent=pi]").count(), 1);
     return;
@@ -1149,7 +1187,7 @@ export async function exercise(page, mode, snap) {
     await copy.locator("[data-move]").press("ArrowUp");
     await page.waitForFunction(() => window.agentTest.routing.catalog.models[1].rawModelId === "writer-copy");
     await button("移除 Copy").click();
-    await button("移除候选").click();
+    await button("确认删除").click();
     await copy.waitFor({ state: "detached" });
     await writer.locator("[data-move]").dragTo(catalog.locator('[data-candidate="reviewer"]'));
     await page.waitForFunction(() => window.agentTest.routing.catalog.models[0].rawModelId === "reviewer");
@@ -1252,8 +1290,8 @@ export async function exercise(page, mode, snap) {
     await page.evaluate(() => {
       window.agentTest.routing.agents.find((app) => app.id === "omp").installed = true;
     });
-    await button("重新检测").click();
     await button("管理智能体").click();
+    await button("重新检测").click();
     await button("全选").click();
     assert.equal(await dialog.locator("[data-visible-agent]:checked").count(), 14);
     await button("只选已检测").click();
@@ -1261,7 +1299,7 @@ export async function exercise(page, mode, snap) {
     await dialog.locator('[data-visible-agent="agy"]').uncheck();
     await button("保存选择").click();
     await dialog.waitFor({ state: "hidden" });
-    await button("重新检测").click();
+    await rescan();
     assert.deepEqual(await list.locator(".rt-name b").allTextContents(), [
       "Codex",
       "Pi",
@@ -1273,9 +1311,9 @@ export async function exercise(page, mode, snap) {
     assert.equal(await page.locator("[data-live-agent] option[value=agy]").count(), 0);
     assert.equal(await page.locator('[data-filter="agent"] option[value=dsh]').count(), 1);
     await page.locator('[data-config-view="catalog"][role=tab]').click();
-    await button("应用到智能体").click();
+    await button("批量操作").click();
     await role("checkbox", "选择 reviewer").check();
-    await button("下一步").click();
+    await button("应用到智能体").click();
     assert.equal(await dialog.locator("[data-choose-agent]").count(), 5);
     assert.equal(await dialog.locator("[data-agent=agy]").count(), 0);
     await dialog.locator("[data-agent=dsh] [data-choose-agent]").check();
@@ -1288,7 +1326,7 @@ export async function exercise(page, mode, snap) {
     await page.evaluate(() => {
       window.agentTest.routing.agents.find((a) => a.id === "codex").error = "Permission denied (os error 13)";
     });
-    await button("重新检测").click();
+    await rescan();
     await manage("codex");
     await page.getByText(/没有权限访问配置/).waitFor();
     const detail = dialog.locator(".rt-recovery details");
@@ -1306,10 +1344,10 @@ export async function exercise(page, mode, snap) {
   await page.waitForFunction(
     () => window.agentTest.routing.catalog.models[2].apiFormat === "openai_responses",
   );
-  await button("应用到智能体").click();
+  await button("批量操作").click();
   await role("checkbox", "选择 writer").check();
   await role("checkbox", "选择 editor").check();
-  await button("下一步").click();
+  await button("应用到智能体").click();
   const codex = dialog.locator("[data-agent=codex]");
   await codex.locator("[data-choose-agent]").check();
   await codex.locator("summary").click();
@@ -1328,7 +1366,7 @@ export async function exercise(page, mode, snap) {
   await page.keyboard.press("Escape");
   await role("checkbox", "选择 editor").uncheck();
   await role("checkbox", "选择 reviewer").check();
-  await button("下一步").click();
+  await button("应用到智能体").click();
   for (const id of ["opencode", "pi"])
     await dialog.locator(`[data-agent="${id}"] [data-choose-agent]`).check();
   await dialog.locator("[data-role=plan]").selectOption("writer");
@@ -1369,9 +1407,9 @@ export async function exercise(page, mode, snap) {
   await page.locator('[data-config-view="catalog"][role=tab]').click();
   await editEndpoint("writer", "openai_chat");
   await page.waitForFunction(() => window.agentTest.routing.catalog.models[0].apiFormat === "openai_chat");
-  await button("应用到智能体").click();
+  await button("批量操作").click();
   await role("checkbox", "选择 writer").check();
-  await button("下一步").click();
+  await button("应用到智能体").click();
   await dialog.locator("[data-agent=pi] [data-choose-agent]").check();
   await button("预览变更").click();
   await button("确认应用").waitFor();

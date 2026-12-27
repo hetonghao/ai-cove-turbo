@@ -308,7 +308,11 @@ test("模型候选共用一份清单和编辑表单，保留紧凑行、拖拽�
   assert.match(routing, /拖动调整优先级/);
   assert.match(routing, /list.move\(state.catalog.models/);
   assert.match(routing, /case "remove"/);
-  assert.match(routing, /只从候选清单移除/);
+  assert.match(routing, /批量操作/);
+  assert.match(routing, /删除选定模型/);
+  assert.match(routing, /preview_candidate_removal/);
+  assert.match(routing, /apply_candidate_removal/);
+  assert.match(routing, /仅从候选清单删除/);
   assert.match(app, /data-rt="copy"/);
   assert.match(app, /data-rt="edit"/);
   assert.doesNotMatch(routing, /data-model-visibility-toggle/);

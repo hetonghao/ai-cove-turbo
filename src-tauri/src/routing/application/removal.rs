@@ -1,9 +1,13 @@
 //! One outstanding confirmation per manager. Store only identifiers and
 //! revisions, never client files, credentials or UI-supplied file paths.
 use super::{
-    Agent, BTreeMap, Document, Manager, PRESET, PathBuf, Receipt, Result, Selection, Serialize,
-    random_id,
+    Agent, Document, FileRevisions, Manager, PRESET, PathBuf, Receipt, Result, Selection,
+    Serialize, random_id,
 };
+use std::collections::BTreeSet;
+
+mod candidates;
+pub(crate) use candidates::CandidateRemovalPreview;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -14,13 +18,28 @@ pub(crate) struct RemovalPreview {
     entries: usize,
 }
 
-pub(super) struct PendingRemoval {
-    ticket: String,
+pub(super) enum PendingRemoval {
+    Model {
+        ticket: String,
+        change: Change,
+    },
+    Candidates {
+        ticket: String,
+        revision: u64,
+        ids: BTreeSet<String>,
+        changes: Vec<Change>,
+    },
+}
+
+pub(super) struct Change {
     agent: Agent,
-    model: String,
+    models: Vec<String>,
     target_id: Option<String>,
     previous: Option<String>,
-    revisions: BTreeMap<PathBuf, Option<String>>,
+    revisions: FileRevisions,
+    files: Vec<PathBuf>,
+    release: bool,
+    entries: usize,
 }
 
 const STALE: &str = "预览后配置已变化，请重新预览。";
@@ -33,6 +52,26 @@ impl Manager {
         target_id: Option<&str>,
     ) -> Result<RemovalPreview> {
         self.removal = None;
+        let change = self.plan_removal(agent, &[model.to_owned()], target_id)?;
+        let preview = RemovalPreview {
+            ticket: random_id()?,
+            files: change.files.clone(),
+            release: change.release,
+            entries: change.entries,
+        };
+        self.removal = Some(PendingRemoval::Model {
+            ticket: preview.ticket.clone(),
+            change,
+        });
+        Ok(preview)
+    }
+
+    fn plan_removal(
+        &self,
+        agent: Agent,
+        models: &[String],
+        target_id: Option<&str>,
+    ) -> Result<Change> {
         let id = target_id.map_or_else(|| agent.native_id(), str::to_owned);
         let prior = self.targets.get(&id);
         let (docs, entries, release) = if target_id.is_some() {
@@ -44,20 +83,20 @@ impl Manager {
             {
                 return Err(STALE.into());
             }
-            let next = self.without_model(saved, model)?;
+            let next = self.without_models(saved, models)?;
             let release = next.models.is_empty();
             let docs = if release {
                 self.docs(&saved.selection, false)?.0
             } else {
                 self.render(&next, "TURBO_LOCAL_PLACEHOLDER")?
             };
-            (docs, 1, release)
+            (docs, models.len(), release)
         } else {
-            let (docs, entries) = self.remove_from_client(agent, model, prior)?;
+            let (docs, entries) = self.remove_from_client(agent, models, prior)?;
             (docs, entries, false)
         };
         let mut files = Vec::new();
-        let mut revisions = BTreeMap::new();
+        let mut revisions = FileRevisions::new();
         for doc in docs {
             revisions.insert(doc.path.clone(), doc.revision());
             if !doc.changes().is_empty() {
@@ -68,27 +107,25 @@ impl Manager {
         if files.is_empty() {
             return Err(STALE.into());
         }
-        let ticket = random_id()?;
-        self.removal = Some(PendingRemoval {
-            ticket: ticket.clone(),
+        Ok(Change {
             agent,
-            model: model.to_owned(),
+            models: models.to_vec(),
             target_id: target_id.map(str::to_owned),
             previous: prior.map(|r| r.version.clone()),
             revisions,
-        });
-        Ok(RemovalPreview {
-            ticket,
             files,
             release,
             entries,
         })
     }
 
-    fn without_model(&self, saved: &Receipt, model: &str) -> Result<Selection> {
+    fn without_models(&self, saved: &Receipt, models: &[String]) -> Result<Selection> {
         let mut next = saved.selection.clone();
-        next.guard_model_removal(&next.documents(&self.home, false)?, model)?;
-        next.models.retain(|m| m.raw_model_id != model);
+        let docs = next.documents(&self.home, false)?;
+        for model in models {
+            next.guard_model_removal(&docs, model)?;
+        }
+        next.models.retain(|m| !models.contains(&m.raw_model_id));
         next.update_catalog_options(None)?;
         if !next.models.is_empty() {
             let source = self.sources.effective(PRESET, Some(next.agent))?;
@@ -103,7 +140,7 @@ impl Manager {
     fn remove_from_client(
         &self,
         agent: Agent,
-        model: &str,
+        models: &[String],
         prior: Option<&Receipt>,
     ) -> Result<(Vec<Document>, usize)> {
         let local = self.endpoint.as_deref().ok_or("本机通道尚未启动")?;
@@ -130,14 +167,19 @@ impl Manager {
             .filter(|r| r.selection.agent == agent && !r.selection.native && !r.files.is_empty())
         {
             let (restored, _) = self.docs(&manual.selection, false)?;
-            info.guard_client_references(&restored, model)?;
+            for model in models {
+                info.guard_client_references(&restored, model)?;
+            }
         }
-        let entries = info.remove_client_model(agent, &mut docs, model)?;
+        let mut entries = 0;
+        for model in models {
+            entries += info.remove_client_model(agent, &mut docs, model)?;
+        }
         let after = agent.inspect_documents(&docs, local, false);
         if after
             .providers
             .iter()
-            .any(|p| p.route.is_some() && p.models.iter().any(|name| name == model))
+            .any(|p| p.route.is_some() && p.models.iter().any(|name| models.contains(name)))
         {
             return Err("仍有配置引用这个模型，请先在客户端更换引用。".into());
         }
@@ -145,16 +187,21 @@ impl Manager {
     }
 
     pub(crate) fn apply_model_removal(&mut self, ticket: &str) -> Result<Agent> {
-        let plan = self
-            .removal
-            .take()
-            .filter(|p| p.ticket == ticket)
-            .ok_or(STALE)?;
-        self.commit_model_removal(&plan)?;
-        Ok(plan.agent)
+        let Some(PendingRemoval::Model {
+            ticket: pending,
+            change,
+        }) = self.removal.take()
+        else {
+            return Err(STALE.into());
+        };
+        if ticket != pending {
+            return Err(STALE.into());
+        }
+        self.commit_model_removal(&change)?;
+        Ok(change.agent)
     }
 
-    fn commit_model_removal(&mut self, plan: &PendingRemoval) -> Result<()> {
+    fn commit_model_removal(&mut self, plan: &Change) -> Result<FileRevisions> {
         let agent = plan.agent;
         let id = plan
             .target_id
@@ -179,7 +226,7 @@ impl Manager {
         self.previews.retain(|_, p| p.selection.agent != agent);
         if plan.target_id.is_some() {
             let saved = saved.ok_or(STALE)?;
-            let next = self.without_model(&saved, &plan.model)?;
+            let next = self.without_models(&saved, &plan.models)?;
             if !next.models.is_empty() {
                 return self.install(next, Some(&plan.revisions));
             }
@@ -187,7 +234,7 @@ impl Manager {
             verify(&docs)?;
             return self.commit_detach(saved, docs, false, false);
         }
-        let (mut docs, _) = self.remove_from_client(agent, &plan.model, saved.as_ref())?;
+        let (mut docs, _) = self.remove_from_client(agent, &plan.models, saved.as_ref())?;
         verify(&docs)?;
         let Some(saved) = saved else {
             return self.commit_client_edits(agent, docs);

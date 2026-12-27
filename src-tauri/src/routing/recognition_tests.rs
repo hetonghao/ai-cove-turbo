@@ -712,6 +712,43 @@ fn repeated_discovery_reuses_only_the_current_scope_and_version() -> Result<()> 
 }
 
 #[test]
+fn discovery_never_prompts_automatically_for_a_previous_builds_global_key() -> Result<()> {
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let home = tmp.path();
+    let mut app = Manager::new(home.into(), &home.join("data"));
+    app.set_key(None, Some("saved-global-fixture"))?;
+    app.shutdown()?;
+    app.set_store_locked(true);
+    for _ in 0..2 {
+        assert_eq!(
+            app.discover_for(None).err().as_deref(),
+            Some("GLOBAL_KEY_ACCESS_REQUIRED")
+        );
+    }
+    assert_eq!(app.vault_reads(), 0);
+    assert_eq!(
+        app.authorize_discovery().err().as_deref(),
+        Some("GLOBAL_KEY_ACCESS_REQUIRED")
+    );
+    assert_eq!(app.vault_reads(), 1);
+    assert!(app.discover_for(None).is_err());
+    assert_eq!(app.vault_reads(), 1);
+    app.set_store_locked(false);
+    let (_, headers, _) = app.authorize_discovery()?;
+    assert_eq!(
+        headers.get("authorization").ok_or("auth")?,
+        "Bearer saved-global-fixture"
+    );
+    assert_eq!(app.discover_for(None)?.1, headers);
+    assert_eq!(app.vault_reads(), 2);
+    let (_, new_headers, _) = app.setup_discovery(None, Some("new-fixture".into()))?;
+    assert_ne!(new_headers, headers);
+    assert_eq!(app.discover_for(None)?.1, new_headers);
+    assert_eq!(app.vault_reads(), 2);
+    Ok(())
+}
+
+#[test]
 fn discovery_forgets_authorization_after_lock_or_upstream_rejection() -> Result<()> {
     let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
     let home = tmp.path();

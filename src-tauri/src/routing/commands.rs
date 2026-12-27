@@ -1,10 +1,10 @@
 use super::{
     Agent, Candidate, Discovery, PRESET, Result,
-    application::{Preview, RemovalPreview, Request, State},
+    application::{CandidateRemovalPreview, Preview, RemovalPreview, Request, State},
 };
 use crate::runtime::AppRuntime;
 use serde_json::Value;
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 type Runtime<'a> = tauri::State<'a, Arc<AppRuntime>>;
 
@@ -61,8 +61,19 @@ pub(crate) async fn finish_setup(runtime: Runtime<'_>) -> Result<()> {
     runtime.with_routing(|m| m.finish_setup()).await
 }
 #[tauri::command]
-pub(crate) async fn discover_models(runtime: Runtime<'_>) -> Result<Discovery> {
-    let request = runtime.with_routing(|m| m.discover_for(None)).await?;
+pub(crate) async fn discover_models(
+    runtime: Runtime<'_>,
+    authorize: Option<bool>,
+) -> Result<Discovery> {
+    let request = runtime
+        .with_routing(move |m| {
+            if authorize == Some(true) {
+                m.authorize_discovery()
+            } else {
+                m.discover_for(None)
+            }
+        })
+        .await?;
     run_discovery(runtime, request).await
 }
 
@@ -160,6 +171,31 @@ pub(crate) async fn preview_model_removal(
 #[tauri::command]
 pub(crate) async fn apply_model_removal(runtime: Runtime<'_>, ticket: String) -> Result<()> {
     runtime.apply_model_removal(ticket).await
+}
+#[tauri::command]
+pub(crate) async fn preview_candidate_removal(
+    runtime: Runtime<'_>,
+    revision: u64,
+    candidate_ids: BTreeSet<String>,
+) -> Result<CandidateRemovalPreview> {
+    runtime
+        .with_routing(move |m| m.preview_candidate_removal(revision, candidate_ids))
+        .await
+}
+#[tauri::command]
+pub(crate) async fn apply_candidate_removal(
+    runtime: Runtime<'_>,
+    ticket: String,
+    agents: BTreeSet<Agent>,
+) -> Result<()> {
+    let app = runtime.inner().clone();
+    runtime
+        .with_routing(move |m| {
+            m.apply_candidate_removal(&ticket, &agents, |manager, agent| {
+                app.after_model_removal(manager, agent);
+            })
+        })
+        .await
 }
 #[tauri::command]
 pub(crate) async fn release_target(runtime: Runtime<'_>, id: String) -> Result<()> {

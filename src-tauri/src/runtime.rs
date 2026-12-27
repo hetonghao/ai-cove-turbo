@@ -390,30 +390,38 @@ impl AppRuntime {
         let runtime = self.clone();
         self.with_routing(move |m| {
             let agent = m.apply_model_removal(&ticket)?;
-            if agent == crate::routing::Agent::Codex
-                && !m.codex_bound()
-                && lock_mutex(&runtime.catalog).state == "owned"
-            {
-                // Update the legacy catalog's revision under the same write lock.
-                // Otherwise its next sync mistakes our own edit for an external one.
-                match catalog::read_catalog(
-                    runtime.paths.catalog_home(),
-                    &runtime.paths.config_path,
-                    &runtime.paths.catalog_recovery_path(),
-                    true,
-                    false,
-                    false,
-                ) {
-                    Ok(next) => {
-                        runtime.set_pending_verification_models(std::iter::empty());
-                        runtime.publish_catalog(next);
-                    }
-                    Err(error) => runtime.report_catalog_error(&error),
-                }
-            }
+            runtime.after_model_removal(m, agent);
             Ok(())
         })
         .await
+    }
+
+    pub(crate) fn after_model_removal(
+        &self,
+        m: &crate::routing::Manager,
+        agent: crate::routing::Agent,
+    ) {
+        if agent == crate::routing::Agent::Codex
+            && !m.codex_bound()
+            && lock_mutex(&self.catalog).state == "owned"
+        {
+            // Update the legacy catalog's revision under the same write lock.
+            // Otherwise its next sync mistakes our own edit for an external one.
+            match catalog::read_catalog(
+                self.paths.catalog_home(),
+                &self.paths.config_path,
+                &self.paths.catalog_recovery_path(),
+                true,
+                false,
+                false,
+            ) {
+                Ok(next) => {
+                    self.set_pending_verification_models(std::iter::empty());
+                    self.publish_catalog(next);
+                }
+                Err(error) => self.report_catalog_error(&error),
+            }
+        }
     }
 
     pub(crate) fn tray_text(&self) -> &'static str {

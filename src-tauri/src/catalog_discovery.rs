@@ -209,6 +209,55 @@ fn safe_headers(headers: &HeaderMap) -> HeaderMap {
     safe
 }
 
+// AI Cove can advertise image-generation alongside ordinary OpenAI endpoints.
+// Even an unfamiliar endpoint takes precedence over guessing from the name.
+pub(crate) fn image_generation(id: &str, row: &Value) -> bool {
+    let mut declared = false;
+    for field in [
+        "supported_endpoint_types",
+        "supportedEndpointTypes",
+        "endpoint",
+        "endpoints",
+        "endpoint_type",
+        "api_format",
+        "apiFormat",
+    ] {
+        let Some(value) = row.get(field) else {
+            continue;
+        };
+        let entries = value
+            .as_array()
+            .map_or_else(|| std::slice::from_ref(value), Vec::as_slice);
+        for item in entries {
+            let endpoint = item
+                .as_str()
+                .or_else(|| item.get("path")?.as_str())
+                .unwrap_or_default()
+                .trim();
+            if endpoint.is_empty() {
+                continue;
+            }
+            declared = true;
+            let path = endpoint
+                .split(['?', '#'])
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches('/');
+            if endpoint.eq_ignore_ascii_case("image-generation")
+                || path == "/v1/images/generations"
+                || (path.contains("://") && path.ends_with("/v1/images/generations"))
+            {
+                return true;
+            }
+        }
+    }
+    !declared
+        && id
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.to_ascii_lowercase().starts_with("gpt-image-"))
+}
+
 fn parse_models(document: &Value) -> Result<(Vec<CatalogModel>, Option<String>), DiscoveryError> {
     let source_version = document
         .get("version")
@@ -220,7 +269,7 @@ fn parse_models(document: &Value) -> Result<(Vec<CatalogModel>, Option<String>),
             .iter()
             .filter_map(|value| {
                 let slug = value.get("slug")?.as_str()?.trim();
-                if slug.is_empty() {
+                if slug.is_empty() || image_generation(slug, value) {
                     return None;
                 }
                 if !seen.insert(slug.to_owned()) {
@@ -239,9 +288,10 @@ fn parse_models(document: &Value) -> Result<(Vec<CatalogModel>, Option<String>),
     let mut seen = HashSet::new();
     let models = values
         .iter()
-        .filter_map(|value| value.get("id").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|slug| !slug.is_empty())
+        .filter_map(|value| {
+            let slug = value.get("id")?.as_str()?.trim();
+            (!slug.is_empty() && !image_generation(slug, value)).then_some(slug)
+        })
         .filter(|slug| seen.insert((*slug).to_owned()))
         .map(|slug| CatalogModel::basic(slug.to_owned()))
         .collect();
