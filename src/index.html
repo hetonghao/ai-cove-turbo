@@ -245,13 +245,17 @@
                   <button id="config-view-skills" type="button" role="tab" aria-selected="false" aria-controls="config-view-panel-skills" data-config-view="skills" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4V3a3 3 0 0 1 6 0v1h4a1 1 0 0 1 1 1v4h1a3 3 0 0 1 0 6h-1v4a1 1 0 0 1-1 1h-4v-1a3 3 0 0 0-6 0v1H5a1 1 0 0 1-1-1v-4h1a3 3 0 0 0 0-6H4V5a1 1 0 0 1 1-1Z" transform="translate(1 1) scale(.9)"/></svg><span>Skills</span><b data-skills-count>0</b></button>
                 </div>
               </header>
+              <section class="rt-card rt-header rt-vault" data-vault-access hidden aria-labelledby="vault-title">
+                <div role="status"><h2 id="vault-title"></h2><p data-vault-message></p></div>
+                <button class="rt-button primary" type="button" data-rt="unlock-vault"></button>
+              </section>
               <section class="rt-card rt-setup" data-cove-setup hidden aria-labelledby="setup-title">
                 <form class="rt-setup-form">
                   <img class="turbo-icon" src="./assets/turbo-icon.png" alt="" width="48" height="48" />
                   <h2 id="setup-title" tabindex="-1">连接 AI Cove</h2>
                   <p>用全局密钥发现模型。已有专属密钥的智能体会继续使用自己的密钥。</p>
                   <div class="rt-setup-fields" data-setup-fields></div>
-                  <small id="setup-key-note">密钥保存在系统凭据库中。能连接 Turbo 本机端口的程序都可使用已保存密钥的额度。</small>
+                  <small id="setup-key-note">密钥由系统凭据库保护。能连接 Turbo 本机端口的程序都可使用已保存密钥的额度。</small>
                   <div class="rt-setup-clients" data-setup-clients></div>
                   <p role="alert" class="rt-error" data-setup-error hidden></p>
                   <footer><button type="button" class="rt-button plain" data-rt="skip-setup">先用原生直连</button><button type="submit" class="rt-button primary">保存并选择模型</button></footer>

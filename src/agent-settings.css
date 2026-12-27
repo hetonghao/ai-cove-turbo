@@ -65,6 +65,14 @@
 .rt-header .rt-actions {
   margin-inline-start: auto;
 }
+.rt-vault {
+  flex: none;
+  margin-bottom: 16px;
+}
+.rt-vault > div {
+  flex: 1 1 320px;
+  min-width: 0;
+}
 .rt-card h2,
 .rt-dialog h2 {
   margin: 0 0 4px;

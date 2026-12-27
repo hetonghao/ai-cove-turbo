@@ -193,6 +193,7 @@
     if (!catalog) return;
     const agents = document.querySelector("[data-routing-agents]");
     const setup = document.querySelector("[data-cove-setup]");
+    const vault = document.querySelector("[data-vault-access]");
     let dialog = document.querySelector("#routing-dialog");
     const parents = [];
     const notice = document.querySelector("[data-routing-notice]");
@@ -378,6 +379,7 @@
       usageIndex = list.usage(apps.map((app) => ({ app, configured: groupsFor(app).configured })));
       renderCandidates();
       renderAgents();
+      renderVault(data.vaultIssue);
       renderSetup();
       const alerts = Object.entries(data.problems || {})
         .filter(
@@ -386,7 +388,22 @@
             !data.targets.some((target) => target.id === key && target.problem === value),
         )
         .map(([, value]) => value);
-      tell(message || alerts.join(" · "), !message && alerts.length > 0);
+      if (!data.vaultIssue) tell(message || alerts.join(" · "), !message && alerts.length > 0);
+    }
+    function renderVault(issue) {
+      if (!vault) return;
+      vault.hidden = !issue;
+      if (!issue) return;
+      dismissNotice();
+      setup.hidden = true;
+      const [title, note, label] = issue === "migration"
+        ? ["迁移旧版密钥", "旧密钥和恢复备份将共用一把钥匙串主密钥。首次迁移时，macOS 可能逐项确认。取消后可继续。", "授权迁移"]
+        : issue === "invalid"
+          ? ["无法验证密钥文件", "请检查本机密钥文件和钥匙串中的主密钥。Turbo 已保留原文件。", "重试读取"]
+          : ["解锁 Turbo 密钥", "请在 macOS 中允许 Turbo 读取主密钥。解锁后，所有智能体共用本次授权。", "解锁密钥"];
+      ui("#vault-title", vault).textContent = title;
+      ui("[data-vault-message]", vault).textContent = note;
+      ui("button", vault).textContent = label;
     }
     const menu = document.createElement("div");
     menu.id = "rt-agent-options";
@@ -947,7 +964,7 @@
     function renderSetup() {
       const badge = document.querySelector("[data-global-key-status]");
       badge.textContent = state.globalKey ? "全局密钥 · 已设置" : "设置全局密钥";
-      if (!state.setupRequired || !setup.hidden || dialog.open || modelEditor.open) return;
+      if (state.vaultIssue || !state.setupRequired || !setup.hidden || dialog.open || modelEditor.open) return;
       const installed = visibleAgents().filter(detected);
       const managed = state.agents.some((app) => connected(app.id));
       ui("[data-setup-fields]", setup).innerHTML = keyFields(null, false, true);
@@ -1037,7 +1054,7 @@
         app ? app.name + " 专属密钥" : reenter ? "重新填写全局密钥" : "AI Cove 全局密钥",
         note + keyEffect(agent),
         `<div class="rt-fields">${keyFields(agent, saved, false, reenter)}
-        <small>密钥保存在系统凭据库中。能连接 Turbo 本机端口的程序都可使用已保存密钥的额度。${app && !connected(agent) ? "使用原生直连时，仍由客户端认证。" : ""}</small></div>`,
+        <small>密钥由系统凭据库保护。能连接 Turbo 本机端口的程序都可使用已保存密钥的额度。${app && !connected(agent) ? "使用原生直连时，仍由客户端认证。" : ""}</small></div>`,
         (canReset ? button("clear-key", reset, "plain", agent) : "") +
           submit(discoverAfter ? "保存并选择模型" : "保存密钥"),
         async (form) => {
@@ -1949,6 +1966,20 @@
       const item = find(id);
       const target = state.targets.find((t) => t.id === id);
       switch (action) {
+        case "unlock-vault":
+          control.disabled = true;
+          control.setAttribute("aria-busy", "true");
+          try {
+            await call("unlock_routing_vault");
+            await reload("密钥已解锁。");
+          } catch (error) {
+            await reload();
+            throw error;
+          } finally {
+            control.disabled = false;
+            control.removeAttribute("aria-busy");
+          }
+          break;
         case "dismiss":
           dismiss();
           break;
@@ -2159,7 +2190,11 @@
         )
           void run(() => reload());
       },
-      observe(events, ready) {
+      observe(events, ready, vaultIssue) {
+        if (state && !busy && vaultIssue !== undefined && state.vaultIssue !== vaultIssue) {
+          state.vaultIssue = vaultIssue;
+          renderVault(vaultIssue);
+        }
         if (ready && state && !state.endpoint && !dialog.open && !busy) void run(() => reload());
         recent = events || [];
         if (state)

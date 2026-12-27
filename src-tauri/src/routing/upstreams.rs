@@ -23,100 +23,10 @@ pub(super) fn random_id() -> Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-pub(super) struct Vault {
-    #[cfg(all(not(test), any(target_os = "macos", target_os = "windows")))]
-    service: &'static str,
-    #[cfg(test)]
-    pub(super) locked: std::sync::atomic::AtomicBool,
-    #[cfg(test)]
-    pub(super) reads: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
-    entries: std::sync::Mutex<BTreeMap<String, (String, String)>>,
-}
-
-impl Default for Vault {
-    fn default() -> Self {
-        Self {
-            #[cfg(all(not(test), any(target_os = "macos", target_os = "windows")))]
-            service: "com.aicove.turbo.routing",
-            #[cfg(test)]
-            locked: Default::default(),
-            #[cfg(test)]
-            reads: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
-            entries: Default::default(),
-        }
-    }
-}
-
-#[cfg(test)]
-impl Vault {
-    pub(crate) fn set(&self, id: &str, secret: &str) -> Result<()> {
-        self.entries
-            .lock()
-            .map_err(|_| STORE_ERROR)?
-            .insert(id.to_owned(), (random_id()?, secret.to_owned()));
-        Ok(())
-    }
-    pub(crate) fn get(&self, id: &str) -> Result<String> {
-        self.reads
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if self.locked.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(STORE_ERROR.into());
-        }
-        self.entries
-            .lock()
-            .map_err(|_| STORE_ERROR)?
-            .get(id)
-            .map(|(_, secret)| secret.clone())
-            .ok_or_else(|| STORE_ERROR.into())
-    }
-    pub(crate) fn remove(&self, id: &str) -> Result<()> {
-        self.entries.lock().map_err(|_| STORE_ERROR)?.remove(id);
-        Ok(())
-    }
-}
-
-#[cfg(all(not(test), any(target_os = "macos", target_os = "windows")))]
-impl Vault {
-    fn entry(&self, id: &str) -> Result<keyring::Entry> {
-        keyring::Entry::new(self.service, id).map_err(|_| STORE_ERROR.to_owned())
-    }
-    pub(crate) fn set(&self, id: &str, secret: &str) -> Result<()> {
-        #[cfg(target_os = "macos")]
-        let _access = keychain::normal_access()?;
-        self.entry(id)?
-            .set_password(secret)
-            .map_err(|_| STORE_ERROR.to_owned())
-    }
-    pub(crate) fn get(&self, id: &str) -> Result<String> {
-        #[cfg(target_os = "macos")]
-        let _access = keychain::normal_access()?;
-        self.entry(id)?
-            .get_password()
-            .map_err(|_| STORE_ERROR.to_owned())
-    }
-    pub(crate) fn remove(&self, id: &str) -> Result<()> {
-        #[cfg(target_os = "macos")]
-        let _access = keychain::normal_access()?;
-        match self.entry(id)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(_) => Err(STORE_ERROR.into()),
-        }
-    }
-}
-#[cfg(all(not(test), not(any(target_os = "macos", target_os = "windows"))))]
-impl Vault {
-    pub(crate) fn set(&self, _: &str, _: &str) -> Result<()> {
-        Err(STORE_ERROR.into())
-    }
-    pub(crate) fn get(&self, _: &str) -> Result<String> {
-        Err(STORE_ERROR.into())
-    }
-    pub(crate) fn remove(&self, _: &str) -> Result<()> {
-        Err(STORE_ERROR.into())
-    }
-}
+mod vault;
+pub(super) use vault::Vault;
+#[cfg(any(test, target_os = "macos"))]
+mod sealed;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -255,6 +165,20 @@ pub(super) fn normalize_root(raw: &str) -> Result<String> {
 }
 
 impl Upstreams {
+    #[cfg(any(test, target_os = "macos"))]
+    pub(in crate::routing) fn saved_ids(&self) -> std::collections::BTreeSet<String> {
+        self.items
+            .iter()
+            .filter_map(|source| source.credential_id().ok())
+            .chain(self.agent_keys.keys().filter_map(|agent| {
+                self.effective(PRESET, Some(*agent))
+                    .ok()?
+                    .credential_id()
+                    .ok()
+            }))
+            .collect()
+    }
+
     pub(super) const fn empty() -> Self {
         Self {
             schema_version: 1,
@@ -372,13 +296,6 @@ impl Upstreams {
         if previous.owner == agent
             && let Ok(id) = previous.credential_id()
         {
-            // keyring's macOS delete reads the old password first. Replacing
-            // a key must not ask for permission to read the superseded value.
-            #[cfg(all(not(test), target_os = "macos"))]
-            if key.is_some() {
-                keychain::remove_replaced(vault.service, &id);
-                return Ok(());
-            }
             let _ = vault.remove(&id);
         }
         Ok(())
@@ -497,7 +414,7 @@ mod tests {
     fn binding_credentials_are_scoped_and_revocable() -> Result<()> {
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
         let path = dir.path().join("upstreams.json");
-        let vault = Vault::default();
+        let vault = Vault::new(dir.path());
         let mut items = Upstreams::open(&path)?;
         let id = items.save(
             &path,

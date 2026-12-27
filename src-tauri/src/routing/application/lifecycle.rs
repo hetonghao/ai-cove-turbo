@@ -25,6 +25,57 @@ pub(super) fn written_revisions(plans: &[Plan]) -> FileRevisions {
 }
 
 impl Manager {
+    pub(crate) fn prepare_credentials(&self, interactive: bool) -> Result<()> {
+        #[cfg(not(any(test, target_os = "macos")))]
+        let _ = interactive;
+        #[cfg(any(test, target_os = "macos"))]
+        {
+            let mut ids = self.sources.saved_ids();
+            // Recovery can refer to both the last committed and an interrupted receipt.
+            for folder in ["targets", "intent"] {
+                let dir = self.root.join(folder);
+                transaction::guard_path(&dir)?;
+                let Ok(files) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in files.flatten() {
+                    let path = entry.path();
+                    if path.extension().is_some_and(|ext| ext == "json")
+                        && let Ok(Some(receipt)) = read_json::<Receipt>(&path)
+                        && receipt.schema_version == 1
+                        && path.file_stem().and_then(|s| s.to_str())
+                            == Some(receipt.selection.id().as_str())
+                    {
+                        ids.extend(
+                            receipt
+                                .files
+                                .iter()
+                                .flat_map(Ownership::backup_ids)
+                                .cloned(),
+                        );
+                    }
+                }
+            }
+            self.vault.prepare(&ids, interactive)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn unlock_credentials(&mut self) -> Result<()> {
+        self.prepare_credentials(true)?;
+        self.sources
+            .check_current(&self.root.join("upstreams.json"))?;
+        for (id, receipt) in &self.targets {
+            if self.registry.locked(id)
+                && receipt.files.iter().all(Ownership::matches_disk)
+                && self.registry.reactivate(id, &receipt.version)
+            {
+                self.problems.remove(id);
+            }
+        }
+        Ok(())
+    }
+
     fn intent(&self, id: &str) -> PathBuf {
         self.root.join("intent").join(format!("{id}.json"))
     }
@@ -278,6 +329,7 @@ impl Manager {
         if !errors.is_empty() {
             return Err(errors.join("，"));
         }
+        self.vault.clear_session();
         self.endpoint = None;
         self.previews.clear();
         self.removal = None;

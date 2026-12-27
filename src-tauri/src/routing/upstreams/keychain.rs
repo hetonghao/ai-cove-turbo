@@ -43,7 +43,7 @@ pub(super) fn silently<T>(operation: impl FnOnce() -> Option<T>) -> Option<T> {
 }
 
 #[cfg(not(test))]
-pub(super) fn remove_replaced(service: &str, id: &str) {
+pub(super) fn remove_silently(service: &str, id: &str) -> Result<()> {
     use security_framework::{
         item::{ItemClass, ItemSearchOptions},
         os::macos::keychain::{SecKeychain, SecPreferencesDomain},
@@ -51,7 +51,7 @@ pub(super) fn remove_replaced(service: &str, id: &str) {
 
     // As with other retired versions, cleanup is best effort. The new
     // credential and its unique version have already been committed.
-    let _ = silently(|| {
+    silently(|| {
         let user = SecKeychain::default_for_domain(SecPreferencesDomain::User).ok()?;
         ItemSearchOptions::new()
             .keychains(&[user])
@@ -60,7 +60,8 @@ pub(super) fn remove_replaced(service: &str, id: &str) {
             .account(id)
             .delete()
             .ok()
-    });
+    })
+    .ok_or_else(|| STORE_ERROR.to_owned())
 }
 
 #[cfg(test)]

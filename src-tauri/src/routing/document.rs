@@ -718,7 +718,7 @@ mod tests {
         let before =
             br#"{"permissions":{"allow":["read"]},"env":{"ANTHROPIC_AUTH_TOKEN":"former-secret"}}"#;
         std::fs::write(&path, before).map_err(|e| e.to_string())?;
-        let vault = Vault::default();
+        let vault = Vault::new(tmp.path());
         let mut doc = Document::load(&path, Kind::Json)?;
         doc.set(&["env", "ANTHROPIC_AUTH_TOKEN"], json!("temporary"))?;
         doc.set(&["env", "ANTHROPIC_BASE_URL"], json!("local"))?;

@@ -1177,3 +1177,84 @@ fn switching_preexisting_pi_loopback_to_direct_restores_only_cove_urls() -> Resu
     assert_eq!(field(&restored, "/providers/sample/apiKey")?, "!not-run");
     Ok(())
 }
+
+#[tokio::test]
+async fn one_unlock_covers_startup_clients_requests_backups_and_restore() -> Result<()> {
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let home = tmp.path();
+    let mut app = prepared(home)?;
+    app.set_key(Some(Agent::Codex), Some("sk-mock-codex"))?;
+    app.set_key(Some(Agent::Pi), Some("sk-mock-pi"))?;
+    app.shutdown()?;
+    let before = app.system_reads();
+    app.prepare_credentials(false)?;
+    app.listen("http://127.0.0.1:34910/v1");
+    let codex = "model_provider='active'\nmodel='writer'\n[model_providers.active]\nbase_url='https://api.ai-cove.com/v1'\nwire_api='responses'\nexperimental_bearer_token='sk-previous-codex'\n";
+    let pi = r#"{"providers":{"mine":{"baseUrl":"https://api.ai-cove.com/v1","apiKey":"sk-previous-pi","models":[{"id":"writer"}]}}}"#;
+    write(home, ".codex/config.toml", codex)?;
+    write(home, ".pi/agent/models.json", pi)?;
+    app.auto_connect(true, false);
+    let binding = app.codex_binding().ok_or("binding")??;
+    for _ in 0..6 {
+        let headers = app.registry.local_headers(Some(Agent::Codex)).await?;
+        assert_eq!(
+            headers.get("authorization").ok_or("auth")?,
+            "Bearer sk-mock-codex"
+        );
+        assert_eq!(headers, binding.authorize().await.map_err(|()| "locked")?);
+        let pi_headers = app.registry.local_headers(Some(Agent::Pi)).await?;
+        assert_eq!(
+            pi_headers.get("authorization").ok_or("auth")?,
+            "Bearer sk-mock-pi"
+        );
+        app.discover_for(None)?;
+    }
+    app.shutdown()?;
+    assert_eq!(app.system_reads() - before, 1);
+    let config = fs::read_to_string(home.join(".codex/config.toml")).map_err(|e| e.to_string())?;
+    assert!(config.contains("sk-previous-codex"));
+    assert_eq!(
+        super::super::read_json::<Value>(&home.join(".pi/agent/models.json"))?,
+        Some(serde_json::from_str(pi).map_err(|e| e.to_string())?)
+    );
+    app.prepare_credentials(false)?;
+    assert_eq!(app.system_reads() - before, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unlock_resumes_only_unchanged_credential_routes() -> Result<()> {
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let home = tmp.path();
+    let mut app = prepared(home)?;
+    let file = ".pi/agent/models.json";
+    write(
+        home,
+        file,
+        r#"{"providers":{"mine":{"baseUrl":"https://api.ai-cove.com/v1","apiKey":"sk-saved-pi","models":[{"id":"writer"}]}}}"#,
+    )?;
+    app.auto_connect(false, false);
+    let route = app.registry.find("pi-native").ok_or("route")?;
+    let original = fs::read_to_string(home.join(file)).map_err(|e| e.to_string())?;
+    app.set_store_locked(true);
+    assert!(route.authorize().await.is_err());
+    assert_eq!(app.vault_issue(), Some("locked"));
+    assert!(app.unlock_credentials().is_err());
+    app.set_store_locked(false);
+    app.unlock_credentials()?;
+    assert_eq!(app.vault_issue(), None);
+    assert!(route.authorize().await.is_ok());
+    app.set_store_locked(true);
+    assert!(route.authorize().await.is_err());
+    app.set_store_locked(false);
+    let external = original.replace("127.0.0.1", "external.example");
+    assert_ne!(external, original);
+    write(home, file, &external)?;
+    app.unlock_credentials()?;
+    assert!(route.authorize().await.is_err());
+    assert_eq!(
+        fs::read_to_string(home.join(file)).map_err(|e| e.to_string())?,
+        external
+    );
+    Ok(())
+}

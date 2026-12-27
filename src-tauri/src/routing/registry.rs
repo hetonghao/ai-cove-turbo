@@ -248,6 +248,25 @@ impl Registry {
                 .is_some_and(|b| !b.active.load(Ordering::Acquire))
         })
     }
+    pub(super) fn reactivate(&self, id: &str, version: &str) -> bool {
+        let Some(binding) = self
+            .bindings
+            .read()
+            .ok()
+            .and_then(|map| map.get(id).cloned())
+        else {
+            return false;
+        };
+        if binding.version != version
+            || !binding.source.headers(&binding.vault).is_ok_and(|headers| {
+                Binding::authentication_digest(&headers) == binding.credential_digest
+            })
+        {
+            return false;
+        }
+        binding.active.store(true, Ordering::Release);
+        true
+    }
     pub(super) fn publish(&self, id: &str, next: Option<Binding>) {
         let mut entries = self
             .bindings

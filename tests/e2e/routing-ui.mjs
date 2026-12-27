@@ -187,6 +187,13 @@ export function install(mode) {
     agents.find((app) => app.id === "pi").native = { providers: [{ route: "turbo", models: ["writer"] }] };
   }
   const status = {};
+  if (mode === "vault") {
+    routing.vaultIssue = "migration";
+    routing.endpoint = null;
+    Object.assign(status, { serviceHealthy: false, vaultIssue: "migration" });
+    window.agentTest.status = status;
+    window.agentTest.deny = true;
+  }
   if (mode === "actions") {
     routing.targets.push({
       id: "pi-user", version: "1", active: true,
@@ -334,6 +341,13 @@ export function install(mode) {
           return { ...status, serviceHealthy: true };
         }
         if (command === "get_skills") return { skills: [], catalogState: "fresh" };
+        if (command === "unlock_routing_vault") {
+          if (window.agentTest.deny) throw Error("已取消钥匙串授权");
+          routing.endpoint = "http://127.0.0.1:44175";
+          routing.vaultIssue = null;
+          Object.assign(status, { vaultIssue: null, serviceHealthy: true, configState: "managed" });
+          return;
+        }
         if (command === "get_routing_state") {
           if (inventory) await inventory;
           if (args?.rescan) window.agentTest.rescans = (window.agentTest.rescans || 0) + 1;
@@ -562,6 +576,34 @@ export async function exercise(page, mode, snap) {
     );
     assert.deepEqual(overflow, []);
   };
+  if (mode === "vault") {
+    const panel = page.locator("[data-vault-access]");
+    const calls = () => page.evaluate(() => window.agentTest.calls.filter((c) => c === "unlock_routing_vault").length);
+    await panel.getByText("迁移旧版密钥").waitFor();
+    await noOverflow();
+    await snap("migration");
+    assert.equal(await calls(), 0);
+    await button("授权迁移").click();
+    await page.getByText("已取消钥匙串授权").waitFor();
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    assert.equal(await calls(), 1);
+    await page.evaluate(() => { window.agentTest.deny = false; });
+    await button("授权迁移").click();
+    await panel.waitFor({ state: "hidden" });
+    await page.evaluate(() => {
+      window.agentTest.status.vaultIssue = "locked";
+      window.agentTest.routing.vaultIssue = "locked";
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await button("解锁密钥").waitFor();
+    await noOverflow();
+    await snap("unlock");
+    assert.equal(await calls(), 2);
+    await button("解锁密钥").click();
+    await panel.waitFor({ state: "hidden" });
+    assert.equal(await calls(), 3);
+    return;
+  }
   if (mode === "efforts") {
     const id = "kimi-k3.2-flash";
     const levels = ["minimal", "low", "medium", "high"];

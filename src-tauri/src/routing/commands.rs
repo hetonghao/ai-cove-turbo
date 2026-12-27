@@ -14,6 +14,15 @@ use std::{
 type Runtime<'a> = tauri::State<'a, Arc<AppRuntime>>;
 
 #[tauri::command]
+pub(crate) async fn unlock_routing_vault(runtime: Runtime<'_>) -> Result<()> {
+    runtime
+        .with_routing(super::Manager::unlock_credentials)
+        .await?;
+    runtime.initialize().await;
+    Ok(())
+}
+
+#[tauri::command]
 pub(crate) async fn get_routing_state(runtime: Runtime<'_>, rescan: Option<bool>) -> Result<State> {
     runtime
         .with_routing(move |m| {

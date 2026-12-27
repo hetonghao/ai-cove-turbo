@@ -227,6 +227,11 @@ async fn native_client_matrix() -> Result<()> {
     }
     let endpoint = proxy.endpoint().to_owned();
     app.shutdown()?;
+    assert_eq!(
+        app.system_reads(),
+        1,
+        "client requests and restore must share one master read"
+    );
     proxy.stop().await;
     assert!(result.success(), "client checks incomplete");
     if upgrade && cases.iter().any(|(agent, _)| *agent == Agent::Codex) {

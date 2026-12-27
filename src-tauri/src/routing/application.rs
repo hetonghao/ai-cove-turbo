@@ -80,6 +80,7 @@ pub(crate) struct TargetStatus {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct State {
     pub(super) catalog: Catalog,
+    vault_issue: Option<&'static str>,
     global_key: bool,
     setup_required: bool,
     pub(super) targets: Vec<TargetStatus>,
@@ -146,6 +147,10 @@ impl std::fmt::Debug for Manager {
     }
 }
 impl Manager {
+    pub(crate) fn vault_issue(&self) -> Option<&'static str> {
+        self.vault.issue()
+    }
+
     pub(crate) fn has_problems(&self) -> bool {
         !self.problems.is_empty()
     }
@@ -173,7 +178,7 @@ impl Manager {
             problems.insert("upstreams".to_owned(), e);
             Upstreams::empty()
         });
-        let vault = Arc::new(Vault::default());
+        let vault = Arc::new(Vault::new(&root));
         let registry = Arc::new(Registry::new(&sources, vault.clone()));
         Self {
             home,
@@ -408,6 +413,7 @@ impl Manager {
         });
         State {
             catalog,
+            vault_issue: self.vault_issue(),
             global_key,
             setup_required: !global_key
                 && self.endpoint.is_some()
@@ -1004,6 +1010,11 @@ pub(crate) use removal::{CandidateRemovalPreview, DefaultPreview, RemovalPreview
 
 #[cfg(test)]
 impl Manager {
+    pub(super) fn system_reads(&self) -> usize {
+        self.vault
+            .system_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
     pub(super) fn vault_reads(&self) -> usize {
         self.vault.reads.load(std::sync::atomic::Ordering::Relaxed)
     }

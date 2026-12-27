@@ -127,6 +127,7 @@ pub fn run() -> tauri::Result<()> {
         .invoke_handler(tauri::generate_handler![
             get_app_status,
             routing::commands::get_routing_state,
+            routing::commands::unlock_routing_vault,
             routing::commands::save_visible_agents,
             routing::commands::set_cove_key,
             routing::commands::use_agent_key_as_global,

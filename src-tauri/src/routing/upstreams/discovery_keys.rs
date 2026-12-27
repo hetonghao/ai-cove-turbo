@@ -1,5 +1,4 @@
-//! Session authorization for the model picker. The proxy and restore operations
-//! continue to check their own credentials directly with the system store.
+//! Scope- and version-specific model picker authorization.
 use super::{BTreeMap, Result, Upstream, Vault};
 use zeroize::Zeroizing;
 
@@ -60,36 +59,21 @@ impl DiscoveryKeys {
             return Ok(entry.value.to_string());
         }
         self.forget(&scope);
-        let value = match access {
-            KeyAccess::Silent => vault.read_silently(&id)?,
-            KeyAccess::Authorized if source.owner.is_none() => {
-                vault.get(&id).map_err(|_| ACCESS_REQUIRED.to_owned())?
+        let value = vault.read(&id, access).map_err(|error| {
+            if source.owner.is_none() || matches!(access, KeyAccess::Silent) {
+                ACCESS_REQUIRED.to_owned()
+            } else {
+                error
             }
-            KeyAccess::Authorized => vault.get(&id)?,
-        };
+        })?;
         self.remember(source, vault, &value);
         Ok(value)
     }
 }
 
 impl Vault {
-    #[cfg(all(not(test), target_os = "macos"))]
-    fn read_silently(&self, id: &str) -> Result<String> {
-        super::keychain::silently(|| self.entry(id).ok()?.get_password().ok())
-            .ok_or_else(|| ACCESS_REQUIRED.into())
-    }
-
-    #[cfg(any(test, not(target_os = "macos")))]
-    fn read_silently(&self, id: &str) -> Result<String> {
-        #[cfg(test)]
-        if self.locked.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(ACCESS_REQUIRED.into());
-        }
-        self.get(id)
-    }
-
     #[cfg(test)]
-    fn item_stamp(&self, id: &str) -> Option<String> {
+    pub(super) fn system_stamp(&self, id: &str) -> Option<String> {
         if self.locked.load(std::sync::atomic::Ordering::Acquire) {
             return None;
         }
@@ -100,14 +84,8 @@ impl Vault {
             .map(|(stamp, _)| stamp.clone())
     }
 
-    #[cfg(all(not(test), not(target_os = "macos")))]
-    fn item_stamp(&self, _: &str) -> Option<String> {
-        // Keep the system read on platforms without a non-interactive metadata check.
-        None
-    }
-
     #[cfg(all(not(test), target_os = "macos"))]
-    fn item_stamp(&self, id: &str) -> Option<String> {
+    pub(super) fn system_stamp(&self, id: &str) -> Option<String> {
         super::keychain::silently(|| self.keychain_stamp(id))
     }
 
@@ -194,7 +172,7 @@ mod tests {
     fn discovery_rechecks_the_system_item_without_reading_its_secret() -> Result<()> {
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
         let path = dir.path().join("upstreams.json");
-        let vault = Vault::default();
+        let vault = Vault::new(dir.path());
         let mut keys = DiscoveryKeys::default();
         let mut sources = Upstreams::open(&path)?;
         sources.set_key(&path, &vault, None, Some("first-fixture"), true)?;

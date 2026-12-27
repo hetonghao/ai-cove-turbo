@@ -1027,6 +1027,14 @@
 
   function liveRecovery(noWebsocketModels) {
     const configState = String(state.configState).toLowerCase();
+    if (state.vaultIssue) {
+      return {
+        title: state.vaultIssue === "migration" ? "旧版密钥等待迁移" : "密钥需要处理",
+        message: "请前往配置页处理钥匙串授权，再继续会话。",
+        action: "open-config",
+        label: "查看配置",
+      };
+    }
     if (configState === "starting" && !state.technicalDetail) return null;
     if (configState === "needs_https") {
       return {
@@ -2551,7 +2559,7 @@
       button.disabled = !address || address === "—";
     });
     renderUpstreamMarker();
-    routing?.observe(state.recentRequests,state.serviceHealthy);
+    routing?.observe(state.recentRequests, state.serviceHealthy, state.vaultIssue);
     renderUpdateCurrentMark();
     const updateProgress = Math.max(0, Math.min(100, Number(state.updateProgress) || 0));
     all("[data-state-progress]").forEach((target) => {

@@ -223,6 +223,7 @@ pub(crate) struct AppStatus {
     pub(crate) dock_visible: bool,
     pub(crate) dock_control_available: bool,
     pub(crate) codex_state: String,
+    pub(crate) vault_issue: Option<&'static str>,
     pub(crate) codex_config_present: bool,
     pub(crate) restart_required: bool,
     pub(crate) desktop_restarted: bool,
@@ -301,6 +302,7 @@ impl AppStatus {
             dock_visible: preferences.dock_visible,
             dock_control_available: cfg!(target_os = "macos"),
             codex_state: "checking".to_owned(),
+            vault_issue: None,
             codex_config_present: false,
             restart_required: false,
             desktop_restarted: false,
@@ -498,6 +500,11 @@ impl AppRuntime {
         self.start_session_name_task().await;
         self.start_traffic_persistence().await;
         if self.proxy.lock().await.is_none() {
+            let credentials = lock_mutex(&self.routing).prepare_credentials(false);
+            if let Err(error) = credentials {
+                self.block(&error);
+                return;
+            }
             let proxy = match self.start_listener().await {
                 Ok(proxy) => proxy,
                 Err(error) => {
@@ -871,6 +878,7 @@ impl AppRuntime {
         let traffic = self.metrics.traffic_snapshot();
         let mut status =
             self.codex_status_snapshot(&traffic.recent_requests, metrics.successful_responses);
+        status.vault_issue = lock_mutex(&self.routing).vault_issue();
         status.connection_snapshot = include_connections.then_some(connections);
         if let Some(proxy) = self.proxy.lock().await.as_ref() {
             (status.image_cache_bytes, status.image_cache_entries) = proxy.images.usage();
