@@ -19,13 +19,15 @@ zmodload zsh/system
 touch "$CARGO_TARGET_DIR/restart-local.lock"
 zsystem flock -t 0 -f lock_fd "$CARGO_TARGET_DIR/restart-local.lock" || fail 'Turbo 验收脚本正在运行。'
 
-print '正在构建工作区中的 Turbo…'
+version=$(node scripts/desktop-version.mjs)
+print "正在构建当前工作区的 Turbo $version…"
 [[ -x node_modules/.bin/tauri ]] || npm ci
 # 本地验收只需要临时签名，由系统在打包后签名，跳过 Tauri 的公证流程。
 env -u APPLE_SIGNING_IDENTITY npm run desktop:build -- --ci --bundles app
 built="$release/bundle/macos/$app_name"
 [[ -x "$built/$binary" ]] || fail '找不到本地 Turbo 可执行文件。'
 [[ $(plutil -extract CFBundleIdentifier raw "$built/Contents/Info.plist") == "$bundle_id" ]] || fail '本地应用标识与正式版不一致。'
+[[ $(plutil -extract CFBundleShortVersionString raw "$built/Contents/Info.plist") == "$version" ]] || fail '构建版本与当前工作区不一致，已取消重启。'
 codesign --force --sign - --options runtime "$built"
 codesign --verify --deep --strict "$built"
 
@@ -49,6 +51,7 @@ fi
 mkdir -p "${next_app:h}"
 rsync -a --delete --checksum "$built/" "$next_app/"
 codesign --verify --deep --strict "$next_app"
+cmp -s "$built/$binary" "$next_app/$binary" || fail '待启动程序与本次构建不一致，已取消重启。'
 
 if [[ -n $previous_pid ]]; then
   print "正在退出 Turbo（PID $previous_pid）…"
@@ -74,7 +77,7 @@ if open -n "$next_app"; then
   for attempt in {1..50}; do
     pid=$(instance_pid)
     if [[ $pid == <-> && $(ps -ww -p "$pid" -o comm=) == "$next_app/$binary" ]]; then
-      print "本地 Turbo 已启动，使用原配置目录（PID $pid）"
+      print "本地 Turbo $version 已启动，使用原配置目录（PID $pid）"
       exit 0
     fi
     sleep 0.2
