@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 
 // Only the desktop IPC boundary is simulated. No user files or remote credentials are used.
 export function install(mode) {
-  const controls = mode === "controls" || mode === "batch";
+  const references = mode === "references";
+  const controls = mode === "controls" || mode === "batch" || references;
   const layout = mode === "layout" || controls;
   if (layout) mode = "traffic";
   const row = (id, apiFormat) => ({
@@ -65,7 +66,6 @@ export function install(mode) {
                   ...(["pi", "opencode", "openclaw", "kimi", "omp"].includes(id) ? ["gemini_native"] : []),
                 ],
     allowsDefault: ![
-      "mcode",
       "dsh",
       "omp",
       "copilot",
@@ -272,6 +272,37 @@ export function install(mode) {
     status.catalog = { state: "owned", models: [], differenceCounts: { alpha: 1, beta: 1 } };
     window.agentTest.found = ["zeta", "gpt-10", "alpha-2", "deepseek-v4.1-flash", "gpt-6.2-sol", "gpt-5.2", "deepseek-v3", "alpha-11"];
   }
+  for (const app of agents) {
+    if (app.native && app.allowsDefault) {
+      app.native.defaultChoices = [...new Set(app.native.providers.flatMap((provider) => provider.models))];
+    }
+  }
+  if (references) {
+    const pi = agents.find((app) => app.id === "pi").native;
+    pi.missingDefault = true;
+    pi.providers[0].models = ["gpt-6-luna", "deepseek-v4.1-flash", "hy4-flash", "writer"];
+    pi.defaultChoices = [...pi.providers[0].models];
+    agents.find((app) => app.id === "codex").native.review = "gpt-6.3-astra";
+  }
+  const referenceRows = (app, ids) => {
+    if (!references) return [];
+    const native = app.native;
+    // The desktop command returns eligible options in candidate order.
+    const choices = app.id === "codex" ? ["gpt-6-luna", "gpt-6.1-terra"]
+      : native.providers[0].models.filter((id) => !ids.includes(id));
+    const items = [["defaultModel", "默认模型"], ["review", "审查模型"]];
+    return items.filter(([key]) => ids.includes(native[key])).map(([key, label]) => ({
+      key: app.id + "-" + key, label, modelId: native[key], choices,
+      missing: key === "defaultModel" && !!native.missingDefault, scope: "客户端原有配置",
+    }));
+  };
+  function changeReferences(app, replacements) {
+    for (const field of ["defaultModel", "review"]) {
+      const replacement = replacements?.[app.id + "-" + field];
+      if (replacement) app.native[field] = replacement;
+    }
+    if (replacements?.[app.id + "-defaultModel"]) app.native.missingDefault = false;
+  }
   window.__TAURI__ = {
     core: {
       async invoke(command, args) {
@@ -386,15 +417,18 @@ export function install(mode) {
           const ticket = String(calls.length);
           const changes = {};
           for (const app of agents) {
-            const linked = args.candidateIds.filter((id) => app.native?.providers.some((p) => p.models.includes(id)));
+            const linked = args.candidateIds.filter((id) => app.native?.providers.some((p) => p.models.includes(id)) ||
+              (references && app.native?.defaultModel === id));
             if (!linked.length) continue;
             if (window.agentTest.previewIssue === app.id) {
               changes[app.id] = { models: [], blocked: {}, files: [], issue: "YAML 配置格式不兼容，已保留原文件" };
               continue;
             }
-            const models = linked.filter((id) => id !== app.native.defaultModel);
-            const blocked = linked.includes(app.native.defaultModel) ? { [app.native.defaultModel]: "默认模型或角色仍在使用这个模型。" } : {};
-            changes[app.id] = { models, blocked, client: Boolean(models.length), release: false, files: models.length ? app.paths : [] };
+            const refs = referenceRows(app, args.candidateIds);
+            const protectedIds = references ? refs.filter((r) => !args.replacements?.[r.key]).map((r) => r.modelId) : [app.native.defaultModel];
+            const models = linked.filter((id) => !protectedIds.includes(id));
+            const blocked = Object.fromEntries(linked.filter((id) => protectedIds.includes(id)).map((id) => [id, "默认模型或角色仍在使用这个模型。"]));
+            changes[app.id] = { models, blocked, references: refs, client: Boolean(models.length), release: false, files: models.length ? app.paths : [] };
           }
           tickets.set(ticket, { ...args, changes });
           return { ticket, agents: changes };
@@ -406,6 +440,7 @@ export function install(mode) {
           window.agentTest.syncedAgents = args.agents;
           for (const id of args.agents) {
             const { models } = pending.changes[id];
+            changeReferences(agents.find((a) => a.id === id), pending.replacements);
             for (const p of agents.find((a) => a.id === id).native.providers)
               p.models = p.models.filter((model) => !models.includes(model));
           }
@@ -413,20 +448,36 @@ export function install(mode) {
           catalog.revision++;
           return;
         }
+        if (command === "preview_default_model") {
+          const ticket = String(calls.length);
+          tickets.set(ticket, args);
+          return { ticket, files: ["~/.pi/agent/settings.json"], previousDefault: agents.find((a) => a.id === args.agent).native?.defaultModel };
+        }
+        if (command === "apply_default_model") {
+          const { agent, modelId } = tickets.get(args.ticket);
+          tickets.delete(args.ticket);
+          Object.assign(agents.find((a) => a.id === agent).native, { defaultModel: modelId, missingDefault: false });
+          return;
+        }
         if (command === "preview_model_removal") {
           const { agent, modelId, targetId } = args;
           const client = agents.find((a) => a.id === agent);
           const selection = routing.targets.find((t) => t.id === targetId)?.selection;
-          if (!selection && client.native.defaultModel === modelId)
+          const refs = referenceRows(client, [modelId]);
+          if (refs.some((r) => !args.replacements?.[r.key]))
+            return { ticket: "", references: refs, files: [], entries: 0, release: false };
+          if (!references && !selection && client.native.defaultModel === modelId)
             throw Error("默认模型或角色仍在使用这个模型。请先在客户端更换引用，再重新检测。");
           const ticket = String(calls.length);
           tickets.set(ticket, args);
-          return { ticket, files: paths[agent], entries: 1, release: selection?.models.length === 1 };
+          const repair = references && client.native.missingDefault && modelId === client.native.defaultModel;
+          return { ticket, references: refs, files: repair ? ["~/.pi/agent/settings.json"] : paths[agent], entries: repair ? 0 : 1, release: selection?.models.length === 1 };
         }
         if (command === "apply_model_removal") {
-          const { agent, modelId, targetId } = tickets.get(args.ticket);
+          const { agent, modelId, targetId, replacements } = tickets.get(args.ticket);
           tickets.delete(args.ticket);
           if (window.agentTest.stale) throw Error("预览后配置已变化，请重新预览。");
+          changeReferences(agents.find((a) => a.id === agent), replacements);
           if (targetId) {
             const selection = routing.targets.find((t) => t.id === targetId).selection;
             selection.models = selection.models.filter((m) => m.rawModelId !== modelId);
@@ -1236,7 +1287,9 @@ export async function exercise(page, mode, snap) {
     const configured = dialog.locator("[data-configured-model]");
     assert.equal(await configured.count(), 7);
     assert.match(await configured.first().innerText(), /writer/);
-    assert.match(await configured.nth(1).innerText(), /gpt-6.2-sol\s*默认/);
+    assert.equal(await configured.nth(1).getAttribute("data-configured-model"), "gpt-6.2-sol");
+    assert.ok(await configured.nth(1).getByText("默认", {exact:true}).isVisible());
+    assert.equal(await configured.nth(1).locator('[data-rt="set-default"]').count(), 0);
     assert.equal(await dialog.locator("#rt-configured input[type=checkbox]").count(), 0);
     await dialog.locator("#rt-available").waitFor({ state: "hidden" });
     assert.equal(await dialog.locator("#rt-available").getAttribute("inert"), "");

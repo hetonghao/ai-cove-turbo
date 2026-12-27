@@ -122,6 +122,15 @@ impl Group<'_> {
     fn mcode(&self, doc: &mut Document) -> Result<()> {
         let config = self.custom_provider();
         providers::mcode(self.key, &config)?;
+        if let Some(default) = self.default {
+            doc.set(
+                &["defaultModel"],
+                json!(format!(
+                    "custom_provider:{}/{}",
+                    self.key, default.raw_model_id
+                )),
+            )?;
+        }
         doc.insert(&["custom_provider", self.key], config)
     }
     fn dsh(&self, docs: &mut [Document]) -> Result<()> {

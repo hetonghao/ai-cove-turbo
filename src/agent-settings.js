@@ -92,6 +92,7 @@
     // Some clients store the selected model separately from the provider's model list.
     const primary = app.native?.defaultModel;
     if (primary && !models.has(primary)) models.set(primary, existing(primary, null));
+    if (primary && app.native.missingDefault) models.get(primary).missing = true;
     return [...models.values()];
   }
   function orderedModels(models, catalog, selection) {
@@ -130,7 +131,7 @@
       assignments,
       defaultModel,
       configured: rows,
-      additions: rows.filter((row) => !existing.has(row.rawModelId)),
+      additions: rows.filter((row) => !row.missing && !existing.has(row.rawModelId)),
       available: catalog.filter((row) => !configured.has(row.rawModelId)),
     };
   }
@@ -586,16 +587,55 @@
       if (dialog.open) close();
       await reload(message);
     }
-    function candidateRemovalRow(app, change, rows) {
-      const { models, blocked, files, client: native, release, issue } = change;
+    function referenceFields(app, references, replacements, single = false) {
+      const groups = new Map();
+      for (const ref of references || []) {
+        if (!groups.has(ref.modelId)) groups.set(ref.modelId, []);
+        groups.get(ref.modelId).push(ref);
+      }
+      return [...groups].map(([modelId, refs]) => {
+        const missing = refs.find((r) => r.missing);
+        const unavailable = refs.some((r) => !r.choices.length);
+        const selected = refs.filter((r) => replacements[r.key]).length;
+        const note = unavailable ? "没有可替代的已配置模型。请先添加其他模型。"
+          : selected && selected < refs.length ? "请为其余引用选择模型，否则保留原配置。" : "";
+        const controls = refs.map((ref) => {
+          const title = refs.some((r) => r.scope !== ref.scope) ? ref.scope + " · " + ref.label : ref.label;
+          const prompt = ref.choices.length ? (single ? "选择替代模型" : "保留原配置") : "暂无可选模型";
+          return `<label><span>${esc(title)}</span>
+            <select data-reference="${esc(ref.key)}" aria-label="${esc(app.name + " · " + title + " · " + modelId)}" ${unavailable ? "disabled" : ""}>
+              ${option("", prompt, replacements[ref.key] || "")}
+              ${ref.choices.map((id) => option(id, id, replacements[ref.key])).join("")}
+            </select></label>`;
+        }).join("");
+        return `<div class="rt-reference">
+          ${single && !missing ? "" : `<div class="rt-ref-source"><code>${esc(modelId)}</code>${missing ? `<small>${missing.label === "默认模型" ? "默认模型已不存在" : "引用的模型已不存在"}</small>` : ""}</div>`}
+          ${controls}${note ? `<p>${note}</p>` : ""}</div>`;
+      }).join("");
+    }
+    function updateReplacement(select, replacements) {
+      const key = select.dataset.reference;
+      if (select.value) replacements[key] = select.value;
+      else delete replacements[key];
+      return key;
+    }
+    function restoreReferenceFocus(key, content) {
+      if (key) fields("[data-reference]", content).find((el) => el.dataset.reference === key)?.focus({ preventScroll: true });
+    }
+    function candidateRemovalRow(app, change, rows, replacements) {
+      const { models, blocked, files, client: native, release, issue, references = [] } = change;
       const removable = rows.filter((row) => models.includes(row.rawModelId));
-      const selected = removable.map((row) => row.rawModelId).join("、");
-      const protectedModels = Object.entries(blocked).map(([name, reason]) =>
+      const selected = removable.map((row) => row.rawModelId)
+        .filter((id) => !references.some((ref) => ref.modelId === id)).join("、");
+      const protectedModels = Object.entries(blocked)
+        .filter(([name]) => !references.some((ref) => ref.modelId === name && !replacements[ref.key]))
+        .map(([name, reason]) =>
         `<div class="rt-delete-protected">保留 <code>${esc(name)}</code>。${problem(reason)}</div>`,
       ).join("");
       const notes = [];
       if (app.visible === false) notes.push("已在列表中隐藏");
-      if (native) notes.push(app.id === "codex" ? "从 Codex 可选列表隐藏，保留模型定义" : "包含客户端原有配置");
+      if (native && (selected || !references.every((r) => r.missing)))
+        notes.push(app.id === "codex" ? "从 Codex 可选列表隐藏，保留模型定义" : "包含客户端原有配置");
       if (release) notes.push("移除最后一个模型后，解除对应分配并恢复原配置");
       const details = issue
         ? `<p>这组模型无法一起安全移除。可减少勾选数量后重试，也可继续删除候选。</p>
@@ -603,13 +643,13 @@
         : files.length
         ? `<details><summary>查看 ${files.length} 个配置文件</summary>${files.map((file) => `<code>${esc(file)}</code>`).join("")}</details>`
         : "";
-      return `<section class="rt-delete-agent">
+      return `<section class="rt-delete-agent" data-sync-source="${esc(app.id)}">
         <label>${icon(app)}<b>${esc(app.name)}</b>
           <small>保留配置</small>
-          <input type="checkbox" name="syncAgent" aria-label="同步从 ${esc(app.name)} 移除" value="${esc(app.id)}" ${selected ? "checked" : "disabled"}>
+          <input type="checkbox" name="syncAgent" aria-label="同步从 ${esc(app.name)} 移除" value="${esc(app.id)}" ${removable.length ? "checked" : "disabled"}>
         </label>
-        <div>${selected && rows.length > 1 ? `<code>${esc(selected)}</code>` : ""}
-          ${notes.length ? `<p>${esc(notes.join("。"))}。</p>` : ""}${protectedModels}${details}</div>
+        <div>${selected && rows.length > 1 ? `<p>移除 <code>${esc(selected)}</code></p>` : ""}
+          ${notes.length ? `<p>${esc(notes.join("。"))}。</p>` : ""}${referenceFields(app, references, replacements)}${protectedModels}${details}</div>
       </section>`;
     }
     function removeCandidates(rows, batch = false) {
@@ -646,53 +686,100 @@
           ui('[data-rt="start-pick"]:enabled, [data-rt="cancel-pick"], [data-search]', catalog)?.focus({ preventScroll: true });
         },
       );
-      const version = requestVersion;
       const accept = ui('[type="submit"]');
       const note = ui("header p");
-      accept.disabled = true;
+      const content = ui("[data-delete-preview]");
+      const replacements = Object.create(null);
+      const retained = new Set();
       note.setAttribute("role", "status");
-      void call("preview_candidate_removal", {
-        revision: state.catalog.revision,
-        candidateIds: rows.map((row) => row.candidateId),
-      }).then((data) => {
-        if (version !== requestVersion) return;
+      const render = (data) => {
         const linked = availableAgents().filter((app) => Object.hasOwn(data.agents, app.id));
-        const content = ui("[data-delete-preview]");
         if (linked.length) {
+          const opened = new Set(fields("[data-sync-source]:has(details[open])", content).map((el) => el.dataset.syncSource));
           content.innerHTML = `<div class="rt-delete-heading"><b>同步从智能体移除</b>${button("toggle-sync", "取消全选", "plain")}</div>` +
-            linked.map((app) => candidateRemovalRow(app, data.agents[app.id], rows)).join("");
+            linked.map((app) => candidateRemovalRow(app, data.agents[app.id], rows, replacements)).join("");
+          for (const detail of fields("details", content)) {
+            if (opened.has(detail.closest("[data-sync-source]").dataset.syncSource)) detail.open = true;
+          }
           const boxes = fields('[name="syncAgent"]:enabled', content);
           const toggle = ui('[data-rt="toggle-sync"]', content);
           toggle.hidden = boxes.length < 2;
           const sync = () => {
             const count = boxes.filter((box) => box.checked).length;
+            let replacing = false;
+            let partial = false;
             for (const box of boxes) {
               const label = ui("small", box.closest("label"));
-              label.textContent = box.checked ? `移除 ${data.agents[box.value].models.length} 个` : "保留配置";
+              const change = data.agents[box.value];
+              const picks = (change.references || []).filter((r) => replacements[r.key]);
+              const active = picks.some((r) => change.models.includes(r.modelId));
+              if (box.checked) {
+                replacing ||= active;
+                partial ||= picks.some((r) => !change.models.includes(r.modelId));
+              }
+              const repair = active && change.models.every((id) => picks.some((r) => r.modelId === id && r.missing));
+              label.textContent = !box.checked ? "保留配置" : repair ? "修复引用" : `${active ? "更换并移除" : "移除"} ${change.models.length} 个`;
             }
+            accept.textContent = replacing ? "更换并移除" : "确认删除";
+            accept.disabled = partial;
             toggle.textContent = count === boxes.length ? "取消全选" : "全选";
             note.textContent = count
               ? `将从候选清单删除，并同步修改 ${count} 个智能体。取消勾选可保留对应配置。`
               : "仅从候选清单删除，智能体配置保持不变。";
           };
-          for (const box of boxes) box.onchange = sync;
+          const keepChoice = (box) => box.checked ? retained.delete(box.value) : retained.add(box.value);
+          for (const box of boxes) {
+            box.checked = !retained.has(box.value);
+            box.onchange = () => { keepChoice(box); sync(); };
+          }
           toggle.onclick = (event) => {
             event.stopPropagation();
             const all = boxes.every((box) => box.checked);
-            for (const box of boxes) box.checked = !all;
+            for (const box of boxes) {
+              box.checked = !all;
+              keepChoice(box);
+            }
             sync();
           };
           sync();
         } else {
           note.textContent = "仅从候选清单删除，之后可重新添加。";
+          content.replaceChildren();
+          accept.disabled = false;
         }
-        preview = data;
-        accept.disabled = false;
-      }).catch((error) => {
-        if (version !== requestVersion) return;
-        note.textContent = "预览未完成，候选和智能体配置均已保留。";
-        tell(error?.message || String(error), true);
-      });
+      };
+      async function prepare(focusKey) {
+        const version = ++requestVersion;
+        accept.disabled = true;
+        preview = null;
+        content.inert = true;
+        const scroll = content.parentElement.scrollTop;
+        dismissNotice();
+        try {
+          const data = await call("preview_candidate_removal", {
+            revision: state.catalog.revision,
+            candidateIds: rows.map((row) => row.candidateId),
+            replacements,
+          });
+          if (version !== requestVersion) return;
+          render(data);
+          preview = data;
+          content.parentElement.scrollTop = scroll;
+        } catch (error) {
+          if (version !== requestVersion) return;
+          note.textContent = "预览未完成，候选和智能体配置均已保留。";
+          tell(error?.message || String(error), true);
+        } finally {
+          if (version === requestVersion) {
+            content.inert = false;
+            restoreReferenceFocus(focusKey, content);
+          }
+        }
+      }
+      content.onchange = (event) => {
+        if (event.target.hasAttribute("data-reference")) void prepare(updateReplacement(event.target, replacements));
+      };
+      void prepare();
     }
     function editor(item, copy = false) {
       dismissNotice();
@@ -1270,17 +1357,35 @@
       const restart = ui('[data-action="restart-codex"]', agents);
       if (restart) renderCodexAction(restart);
     }
+    function modelSources(app, groups, modelId, forDefault = false) {
+      const sources = groups.assignments
+        .filter((t) => (t.active || t.attached) && t.selection.upstreamId === "ai-cove" &&
+          t.selection.models.some((m) => m.rawModelId === modelId && (!forDefault ||
+            !t.selection.catalogOptions?.some((o) => o.id === m.candidateId && o.visible === false))))
+        .map((t) => ({ id: t.id, label: t.selection.project ? "项目 · " + t.selection.project : "Turbo 手动分配" }));
+      const native = forDefault ? app.native?.defaultChoices?.includes(modelId)
+        : nativeModels(app).some((m) => m.rawModelId === modelId);
+      if (native) sources.push({ id: null, label: "客户端原有配置" });
+      return sources;
+    }
     function configuredRow(model, groups, app) {
       const id = esc(model.rawModelId);
-      const primary = model.rawModelId === groups.defaultModel ? tag("默认", "ready") : "";
-      const status =
+      const primary = model.rawModelId === groups.defaultModel;
+      const canSet = !model.missing && !primary && app.allowsDefault && modelSources(app, groups, model.rawModelId, true).length;
+      const action = canSet
+        ? `<button type="button" class="rt-button plain rt-default-model" data-rt="set-default" data-id="${id}" aria-label="将 ${id} 设为 ${esc(app.name)} 的默认模型" aria-haspopup="dialog">设为默认</button>`
+        : primary && !model.missing ? tag("默认", "ready") : "";
+      const status = model.missing ? "" :
         groups.additions.includes(model) && !state.problems?.catalog
           ? `<button type="button" class="rt-button plain rt-add-model" data-rt="add-configured" data-id="${id}" aria-label="将 ${id} 加入候选">加入候选</button>`
           : `<small class="rt-added">${state.problems?.catalog ? "清单只读" : "已在候选"}</small>`;
-      return `<li class="rt-configured" data-configured-model="${id}">
-        <div class="rt-model-id"><code>${id}</code>${primary}</div>
-        <small>${esc(list.formats[model.apiFormat] || "待确认端点")}</small>${status}
-        <button type="button" class="rt-button plain rt-remove-model" data-rt="remove-configured" data-id="${id}" aria-label="从 ${esc(app.name)} 移除 ${id}" aria-haspopup="dialog">移除</button></li>`;
+      const label = model.missing ? `修复 ${app.name} 的失效默认模型 ${model.rawModelId}` : `从 ${app.name} 移除 ${model.rawModelId}`;
+      return `<li class="rt-configured" data-configured-model="${id}" ${model.missing ? "data-missing-default" : ""}>
+        <div class="rt-model-id"><code>${id}</code></div>
+        <small class="rt-configured-format">${model.missing ? "默认模型已不存在" : esc(list.formats[model.apiFormat] || "待确认端点")}</small>
+        <div class="rt-configured-status">${status}</div>
+        <div class="rt-default-action">${action}</div>
+        <button type="button" class="rt-button plain ${model.missing ? "rt-repair-model" : "rt-remove-model"}" data-rt="remove-configured" data-id="${id}" aria-label="${esc(label)}" aria-haspopup="dialog">${model.missing ? "修复" : "移除"}</button></li>`;
     }
     function anchorRemoval(bubble, anchor) {
       bubble.classList.add("rt-removal-bubble");
@@ -1313,38 +1418,34 @@
       };
       position();
     }
-    function removeConfigured(anchor) {
+    function changeConfigured(anchor, setDefault = false) {
       const modelId = anchor.dataset.id;
       const agent = ui("[data-manager]").dataset.manager;
       const app = client(agent);
-      const { assignments } = groupsFor(app);
-      const sources = assignments
-        .filter((t) => (t.active || t.attached) && t.selection.upstreamId === "ai-cove" &&
-          t.selection.models.some((m) => m.rawModelId === modelId))
-        .map((t) => ({ id: t.id, label: t.selection.project ? "项目 · " + t.selection.project : "Turbo 手动分配" }));
-      if (nativeModels(app).some((m) => m.rawModelId === modelId))
-        sources.push({ id: null, label: "客户端原有配置" });
+      const groups = groupsFor(app);
+      const sources = modelSources(app, groups, modelId, setDefault);
+      const missing = groups.configured.some((m) => m.rawModelId === modelId && m.missing);
       if (!sources.length) throw new Error("配置已变化，请重新检测后再试。");
       const selected = new Set(fields('[name="chosen"]:checked').map((box) => box.value));
       const top = ui("#rt-configured").scrollTop;
       const multiple = sources.length > 1;
       const scope = multiple
-        ? `<label>来源<select name="scope" aria-label="选择要移除的配置">${sources.map((s, i) => option(String(i), s.label, "0")).join("")}</select></label>`
+        ? `<label>来源<select name="scope" aria-label="选择要修改的配置">${sources.map((s, i) => option(String(i), s.label, "0")).join("")}</select></label>`
         : "";
       let preview;
       anchor.focus({ preventScroll: true });
       show(
-        `从 ${app.name} 移除 ${modelId}？`,
+        setDefault ? `设为 ${app.name} 的默认模型？` : missing ? `修复 ${app.name} 的默认模型` : `从 ${app.name} 移除 ${modelId}？`,
         "",
         `<div class="rt-removal">${scope}<div data-removal-preview role="status"></div></div>`,
-        submit("确认移除", "danger"),
+        setDefault ? submit("确认设为默认") : submit(missing ? "确认修复" : "确认移除", missing ? "primary" : "danger"),
         async () => {
           if (!preview) return;
           const { ticket } = preview;
           preview = null;
           confirm.disabled = true;
           try {
-            await call("apply_model_removal", { ticket });
+            await call(setDefault ? "apply_default_model" : "apply_model_removal", { ticket });
           } catch (error) {
             feedback.innerHTML = button("preview-removal", "重新预览");
             throw error;
@@ -1352,7 +1453,9 @@
           await reload();
           manageAgent(agent, undefined, selected);
           ui("#rt-configured").scrollTop = top;
-          tell(`已从 ${app.name} 的所选配置移除 ${modelId}。请重新加载客户端。`);
+          tell(setDefault ? `已将 ${modelId} 设为 ${app.name} 的默认模型。请重新加载客户端。`
+            : missing ? `已修复 ${app.name} 的默认模型。请重新加载客户端。`
+            : `已从 ${app.name} 的所选配置移除 ${modelId}。请重新加载客户端。`);
           ui('[role="tab"][aria-selected="true"]').focus({ preventScroll: true });
         },
         null,
@@ -1362,7 +1465,8 @@
       const picker = ui('[name="scope"]');
       const confirm = ui('[type="submit"]');
       const feedback = ui("[data-removal-preview]");
-      async function prepare() {
+      let replacements = Object.create(null);
+      async function prepare(focusKey) {
         const source = sources[Number(picker?.value || 0)];
         const version = ++requestVersion;
         confirm.disabled = true;
@@ -1370,17 +1474,28 @@
         tell("");
         feedback.textContent = "正在核对模型引用和配置文件…";
         try {
-          const data = await call("preview_model_removal", { agent, modelId, targetId: source.id });
+          const data = await call(setDefault ? "preview_default_model" : "preview_model_removal", {
+            agent, modelId, targetId: source.id, ...(setDefault ? {} : { replacements }),
+          });
           if (version !== requestVersion) return;
-          const note = data.release
+          const references = referenceFields(app, data.references, replacements, true);
+          if (!setDefault && !missing) confirm.textContent = references ? "更换并移除" : "确认移除";
+          if (!data.ticket) {
+            feedback.innerHTML = references;
+            restoreReferenceFocus(focusKey, feedback);
+            return;
+          }
+          const note = setDefault ? `${data.previousDefault || "未指定"} → ${modelId}` : data.release
             ? "这是最后一个模型。移除后将解除分配，恢复原配置。"
+            : missing ? "仅修复当前默认值，保留模型候选。"
             : !source.id && agent === "codex"
               ? "只从可选列表移除，保留目录中的模型定义。"
               : data.entries > 1
                 ? `将移除 ${data.entries} 处同名配置，保留模型候选。`
                 : multiple ? "只移除所选来源，其他配置仍保留。" : `只修改「${source.label}」，保留模型候选。`;
           const files = data.files.map((path) => `<code>${esc(path)}</code>`).join("");
-          feedback.innerHTML = `<p>${esc(note)}</p><div class="rt-removal-files">将修改<div>${files}</div></div>`;
+          feedback.innerHTML = `${references}<p>${esc(note)}</p><div class="rt-removal-files">将修改<div>${files}</div></div>`;
+          restoreReferenceFocus(focusKey, feedback);
           preview = data;
           confirm.disabled = false;
         } catch (error) {
@@ -1390,7 +1505,13 @@
             : configPaths(app) + (app.paths.length ? button("copy-path", "复制配置路径", "", agent) : "")}`;
         }
       }
-      if (picker) picker.onchange = prepare;
+      if (picker) picker.onchange = () => {
+        replacements = Object.create(null);
+        void prepare();
+      };
+      feedback.onchange = (event) => {
+        if (event.target.hasAttribute("data-reference")) void prepare(updateReplacement(event.target, replacements));
+      };
       feedback.onclick = (event) => {
         if (event.target.dataset.rt !== "preview-removal") return;
         event.stopPropagation();
@@ -1467,7 +1588,7 @@
       </div>`;
       show(
         "管理 " + app.name,
-        groups.defaultModel ? "默认模型　" + groups.defaultModel : "",
+        groups.defaultModel ? esc((app.native?.missingDefault && groups.defaultModel === app.native.defaultModel ? "待修复　" : "默认模型　") + groups.defaultModel) : "",
         body,
         submit("下一步"),
         (form) => {
@@ -1839,7 +1960,8 @@
           manageAgent(id);
           break;
         case "remove-configured":
-          removeConfigured(control);
+        case "set-default":
+          changeConfigured(control, action === "set-default");
           break;
         case "add-configured":
         case "add-all-configured":

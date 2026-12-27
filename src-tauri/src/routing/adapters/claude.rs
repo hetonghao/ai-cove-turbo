@@ -2,7 +2,7 @@
 //! Restrict the environment projection to opted-in aliases and local authentication.
 use super::{BTreeMap, Document, Result, Selection, Value, external_proxy, json};
 
-const ALIASES: [(&str, &str); 5] = [
+pub(super) const ALIASES: [(&str, &str); 5] = [
     ("sonnet", "ANTHROPIC_DEFAULT_SONNET_MODEL"),
     ("haiku", "ANTHROPIC_DEFAULT_HAIKU_MODEL"),
     ("opus", "ANTHROPIC_DEFAULT_OPUS_MODEL"),

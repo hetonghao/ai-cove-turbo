@@ -1,5 +1,6 @@
 //! A candidate is independent of its applied copies. A confirmation can remove
 //! copies from a subset of the previewed clients, never from a new client.
+use super::references::Reference;
 use super::{
     Agent, BTreeSet, Change, FileRevisions, Manager, PRESET, PathBuf, PendingRemoval, Receipt,
     Result, STALE, Serialize, random_id,
@@ -17,6 +18,7 @@ pub(crate) struct CandidateRemovalPreview {
 #[serde(rename_all = "camelCase")]
 struct AgentPreview {
     models: BTreeSet<String>,
+    references: Vec<Reference>,
     blocked: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     issue: Option<String>,
@@ -82,11 +84,15 @@ impl Manager {
         &self,
         agent: Agent,
         selected: &BTreeSet<&str>,
+        replacements: &BTreeMap<String, String>,
     ) -> Result<(AgentPreview, Vec<Change>)> {
         let mut summary = AgentPreview::default();
         let mut proposed = Vec::new();
         for (target, models) in self.related_sources(agent, selected) {
-            let plan = self.plan_removal(agent, &models, target.as_deref());
+            let references = self.removal_references(agent, target.as_deref(), selected)?;
+            let edits = Reference::selected(&references, replacements)?;
+            summary.references.extend(references);
+            let plan = self.plan_removal(agent, &models, target.as_deref(), &edits);
             if let Err(reason) = &plan {
                 // A default or role protects that model across all sources of
                 // this client. Keep unrelated rows in the same batch selectable.
@@ -94,19 +100,24 @@ impl Manager {
                     let error = if models.len() == 1 {
                         Some(reason.clone())
                     } else {
-                        self.plan_removal(agent, std::slice::from_ref(model), target.as_deref())
-                            .err()
+                        self.plan_removal(
+                            agent,
+                            std::slice::from_ref(model),
+                            target.as_deref(),
+                            &edits,
+                        )
+                        .err()
                     };
                     if let Some(error) = error {
                         summary.blocked.insert(model.clone(), error);
                     }
                 }
             }
-            proposed.push((target, models, plan));
+            proposed.push((target, models, plan, edits));
         }
 
         let mut changes = Vec::new();
-        for (target, mut models, plan) in proposed {
+        for (target, mut models, plan, edits) in proposed {
             let count = models.len();
             models.retain(|id| !summary.blocked.contains_key(id));
             if models.is_empty() {
@@ -115,7 +126,7 @@ impl Manager {
             let change = if models.len() == count {
                 plan?
             } else {
-                self.plan_removal(agent, &models, target.as_deref())?
+                self.plan_removal(agent, &models, target.as_deref(), &edits)?
             };
             summary.client |= target.is_none();
             summary.release |= change.release;
@@ -130,6 +141,15 @@ impl Manager {
         &mut self,
         revision: u64,
         ids: BTreeSet<String>,
+    ) -> Result<CandidateRemovalPreview> {
+        self.preview_replacing_candidates(revision, ids, &BTreeMap::new())
+    }
+
+    pub(crate) fn preview_replacing_candidates(
+        &mut self,
+        revision: u64,
+        ids: BTreeSet<String>,
+        replacements: &BTreeMap<String, String>,
     ) -> Result<CandidateRemovalPreview> {
         self.removal = None;
         let catalog = self.catalog()?;
@@ -147,7 +167,7 @@ impl Manager {
         let mut agents = BTreeMap::new();
         let mut changes = Vec::new();
         for agent in Agent::ALL.into_iter().filter(|a| a.available_in_release()) {
-            match self.candidate_changes(agent, &selected) {
+            match self.candidate_changes(agent, &selected, replacements) {
                 Ok((preview, plans)) => {
                     if !preview.models.is_empty() || !preview.blocked.is_empty() {
                         agents.insert(agent, preview);
@@ -166,6 +186,14 @@ impl Manager {
                     );
                 }
             }
+        }
+        if replacements.keys().any(|key| {
+            !agents
+                .values()
+                .flat_map(|a| &a.references)
+                .any(|r| &r.key == key)
+        }) {
+            return Err(STALE.into());
         }
         self.removal = Some(PendingRemoval::Candidates {
             ticket: ticket.clone(),
@@ -235,6 +263,13 @@ impl Manager {
             for change in &changes {
                 self.check_change(change)?;
             }
+        }
+        if changes.iter().any(|c| !c.edits.is_empty()) {
+            self.commit_reference_edits(changes, kept)?;
+            for &agent in agents {
+                on_change(self, agent);
+            }
+            return Ok(());
         }
         let mut written = FileRevisions::new();
         let mut updated = BTreeSet::new();

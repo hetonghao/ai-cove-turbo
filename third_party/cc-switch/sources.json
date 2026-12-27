@@ -508,7 +508,7 @@
       ],
       "local": "src-tauri/src/cc_switch/providers.rs",
       "anchor": "fn mcode",
-      "changes": "复用原生校验、配置目录和目录锁，单独改 custom_provider 下的 Turbo 项。",
+      "changes": "复用原生校验、配置目录和目录锁，使用 custom_provider 的模型 ID 设置 MiniMax 默认项。",
       "testFile": "src-tauri/src/routing/client_matrix_tests.rs",
       "tests": {
         "additive_changes_preserve_other_providers_and_settings": "minimax_and_dsh_keep_other_providers_and_settings"
@@ -550,7 +550,7 @@
       ],
       "local": "src-tauri/src/cc_switch/yaml.rs",
       "anchor": "fn edit_provider",
-      "changes": "保留块编辑器与引用检查，扩展到 MiniMax 和 DeepSeek 凭据分段。MiniMax 原位替换 options 中的连接字段，支持按模型 ID 一次移除多个 YAML 块，保留其他模型和注释，通过全文重读校验共享引用。原生校验见 providers.rs。",
+      "changes": "保留块编辑器与引用检查，扩展到 MiniMax 和 DeepSeek 凭据分段。MiniMax 原位替换 options 中的连接字段，支持按模型 ID 一次移除多个 YAML 块以及原位修改 defaultModel 和已有角色的标量值，保留其他模型和注释，通过全文重读校验共享引用。原生校验见 providers.rs。",
       "testFile": "src-tauri/src/cc_switch/yaml.rs",
       "tests": {
         "surgical_edits_preserve_every_untouched_byte": "surgical_edits_preserve_every_untouched_byte"

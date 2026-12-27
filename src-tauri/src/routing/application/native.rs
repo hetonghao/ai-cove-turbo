@@ -406,7 +406,7 @@ impl Manager {
 
     // A manual pre-upgrade loopback URL has no recovery record. Only on an
     // explicit switch to direct do we restore the matching official API path.
-    pub(crate) fn direct_manual_urls(&self, agent: Agent) -> Result<()> {
+    pub(crate) fn direct_manual_urls(&mut self, agent: Agent) -> Result<()> {
         let Some(local) = &self.endpoint else {
             return Ok(());
         };
@@ -440,7 +440,7 @@ impl Manager {
     }
 
     pub(super) fn commit_client_edits(
-        &self,
+        &mut self,
         agent: Agent,
         docs: Vec<super::Document>,
     ) -> Result<FileRevisions> {
@@ -450,6 +450,11 @@ impl Manager {
             .collect::<Result<Vec<_>>>()?;
         if plans.is_empty() {
             return Ok(FileRevisions::new());
+        }
+        if let Some(stage) = &mut self.staged_edits {
+            let revisions = super::lifecycle::written_revisions(&plans);
+            stage.add(agent, plans)?;
+            return Ok(revisions);
         }
         let _locks = super::native_locks::acquire(
             agent,

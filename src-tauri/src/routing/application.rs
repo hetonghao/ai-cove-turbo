@@ -133,6 +133,7 @@ pub(crate) struct Manager {
     targets: BTreeMap<String, Receipt>,
     previews: BTreeMap<String, PendingPreview>,
     removal: Option<removal::PendingRemoval>,
+    staged_edits: Option<removal::StagedEdits>,
     key_notes: BTreeMap<Agent, String>,
     problems: BTreeMap<String, String>,
 }
@@ -188,6 +189,7 @@ impl Manager {
             targets: BTreeMap::new(),
             previews: BTreeMap::new(),
             removal: None,
+            staged_edits: None,
             key_notes: BTreeMap::new(),
             problems,
         }
@@ -731,6 +733,11 @@ impl Manager {
     fn docs(&self, selection: &Selection, release: bool) -> Result<(Vec<Document>, bool)> {
         let id = selection.id();
         let mut docs = selection.documents(&self.home, false)?;
+        if let Some(stage) = &self.staged_edits
+            && !stage.contains_target(&id)
+        {
+            stage.overlay(&mut docs)?;
+        }
         let mut conflict = false;
         if let Some(r) = self.targets.get(&id) {
             if r.selection.native
@@ -970,7 +977,7 @@ mod lifecycle;
 mod native;
 mod native_locks;
 mod removal;
-pub(crate) use removal::{CandidateRemovalPreview, RemovalPreview};
+pub(crate) use removal::{CandidateRemovalPreview, DefaultPreview, RemovalPreview};
 
 #[cfg(test)]
 impl Manager {

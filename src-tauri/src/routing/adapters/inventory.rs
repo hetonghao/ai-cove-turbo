@@ -22,7 +22,7 @@ impl Agent {
         )
     }
 
-    pub(super) const fn allows_default(self) -> bool {
+    pub(in crate::routing) const fn allows_default(self) -> bool {
         matches!(
             self,
             Self::Codex
@@ -33,6 +33,7 @@ impl Agent {
                 | Self::Agy
                 | Self::GrokBuild
                 | Self::Kimi
+                | Self::Mcode
                 | Self::OpenClaw
                 | Self::Qoder
         )

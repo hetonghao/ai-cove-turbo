@@ -285,6 +285,64 @@ fn remove_mcode_models(
     Some(output)
 }
 
+// MiniMax stores preferences outside custom_provider. Only edit plain
+// top-level defaultModel and existing scalar role values, keeping comments.
+pub(crate) fn edit_mcode_references(text: &str, before: &Value, next: &Value) -> Result<String> {
+    let mut output = String::with_capacity(text.len());
+    let mut role_indent = None;
+    let mut roles = false;
+    let mut found = false;
+    for line in text.split_inclusive('\n') {
+        let content = line.trim_start();
+        let depth = line.len() - content.len();
+        if content.is_empty() || content.starts_with('#') || content.trim_end() == "---" {
+            output.push_str(line);
+            continue;
+        }
+        let (old, new) = if depth == 0 {
+            let key = mapping_key(content)?;
+            roles = key == "roles";
+            if key != "defaultModel" {
+                output.push_str(line);
+                continue;
+            }
+            found = true;
+            (before.get(&key), next.get(&key))
+        } else if roles && depth == *role_indent.get_or_insert(depth) {
+            let role = mapping_key(content)?;
+            (before["roles"].get(&role), next["roles"].get(&role))
+        } else {
+            output.push_str(line);
+            continue;
+        };
+        if old == new {
+            output.push_str(line);
+            continue;
+        }
+        let raw = content
+            .split_once(':')
+            .ok_or_else(manual_edit)?
+            .1
+            .trim_start();
+        let previous = old.and_then(Value::as_str).ok_or_else(manual_edit)?;
+        if let Some(value) = new.and_then(Value::as_str) {
+            output.push_str(&replace_scalar(line, raw, previous, value).ok_or_else(manual_edit)?);
+        } else if depth != 0 || new.is_some() || has_yaml_reference_tokens(line) {
+            return Err(manual_edit());
+        }
+    }
+    if !found && let Some(value) = next.get("defaultModel").and_then(Value::as_str) {
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push('\n');
+        }
+        let literal = serde_json::to_string(value).map_err(|_| manual_edit())?;
+        output.push_str("defaultModel: ");
+        output.push_str(&literal);
+        output.push('\n');
+    }
+    Ok(output)
+}
+
 fn replace_scalar(line: &str, raw: &str, old: &str, new: &str) -> Option<String> {
     let (tail, token) = if raw.starts_with('"') {
         (

@@ -32,6 +32,7 @@ node scripts/agent-ui-qa.mjs setup
 node scripts/agent-ui-qa.mjs modes
 node scripts/agent-ui-qa.mjs states
 node scripts/agent-ui-qa.mjs batch
+node scripts/agent-ui-qa.mjs references
 node scripts/agent-ui-qa.mjs shell-conflict
 node scripts/agent-client-qa.mjs isolation-faults
 npm run desktop:build -- --no-bundle

@@ -3,6 +3,7 @@
 use super::{Agent, ApiFormat, BTreeMap, Document, Kind, Path, PathBuf, Result, Serialize, Value};
 use crate::routing::{LOCAL_PREFIX, document::YamlFile};
 use std::collections::BTreeSet;
+mod references;
 mod removal;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -119,6 +120,8 @@ impl ProviderSummary {
 pub(in crate::routing) struct Inspection {
     pub providers: Vec<ProviderSummary>,
     pub default_model: Option<String>,
+    pub missing_default: bool,
+    pub default_choices: Vec<String>,
     pub official_login: bool,
     pub external_key: bool,
     #[serde(skip)]
@@ -704,6 +707,7 @@ impl Reader<'_> {
                 "/model",
                 "/default_model",
                 "/agents/defaults/model/primary",
+                "/agents/defaults/model",
                 "/model/name",
             ],
         ) && let Some((id, name)) = default
@@ -711,6 +715,13 @@ impl Reader<'_> {
             .split_once('/')
         {
             self.select(id, Some(name));
+        }
+        if self.app == Agent::Kimi
+            && let Some(key) = text(root, &["/default_model"])
+            && let Some(model) = root.get("models").and_then(|m| m.get(key))
+            && let Some(provider) = text(model, &["/provider"])
+        {
+            self.select(provider, text(model, &["/model", "/id"]));
         }
         for section in sections {
             for (id, node) in entries(root, section) {
@@ -863,6 +874,14 @@ impl Agent {
         let docs = self.native_documents(home, read_keys)?;
         let mut view = self.inspect_documents(&docs, local, read_keys);
         view.providers.retain(|p| p.route.is_some());
+        if let Some(field) = view
+            .model_fields(self, &docs)
+            .into_iter()
+            .find(|f| f.name == "default")
+        {
+            view.missing_default = field.missing;
+            view.default_choices = field.choices;
+        }
         Ok(view)
     }
     #[cfg(test)]

@@ -390,13 +390,13 @@ impl AppRuntime {
         let runtime = self.clone();
         self.with_routing(move |m| {
             let agent = m.apply_model_removal(&ticket)?;
-            runtime.after_model_removal(m, agent);
+            runtime.after_model_change(m, agent);
             Ok(())
         })
         .await
     }
 
-    pub(crate) fn after_model_removal(
+    pub(crate) fn after_model_change(
         &self,
         m: &crate::routing::Manager,
         agent: crate::routing::Agent,

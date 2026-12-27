@@ -139,6 +139,8 @@ pub fn run() -> tauri::Result<()> {
             routing::commands::apply_application,
             routing::commands::preview_model_removal,
             routing::commands::apply_model_removal,
+            routing::commands::preview_default_model,
+            routing::commands::apply_default_model,
             routing::commands::preview_candidate_removal,
             routing::commands::apply_candidate_removal,
             routing::commands::export_application,

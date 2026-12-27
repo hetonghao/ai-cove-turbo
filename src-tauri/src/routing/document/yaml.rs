@@ -176,6 +176,13 @@ impl YamlFile {
                 }
             }
         }
+        let preferences = ["defaultModel", "roles"]
+            .into_iter()
+            .filter(|key| self == Self::Mcode && before.get(*key) != desired.get(*key))
+            .collect::<Vec<_>>();
+        if !preferences.is_empty() {
+            text = crate::cc_switch::yaml::edit_mcode_references(&text, &before, desired)?;
+        }
         if raw.contains("\r\n") && !raw.replace("\r\n", "").contains('\n') {
             text = text.replace("\r\n", "\n").replace('\n', "\r\n");
         }
@@ -193,6 +200,12 @@ impl YamlFile {
                 doc.as_mapping_mut()
                     .ok_or(INVALID)?
                     .remove(Yaml::from(field));
+                // parse() above has already compared these complete sections.
+                for key in &preferences {
+                    doc.as_mapping_mut()
+                        .ok_or(INVALID)?
+                        .remove(Yaml::from(*key));
+                }
                 Ok(doc)
             };
             if !(self == Self::DshCredentials && raw.trim().is_empty())

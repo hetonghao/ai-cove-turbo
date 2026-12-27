@@ -37,6 +37,13 @@ impl Manager {
         if prior.as_ref().map(|r| &r.version) != self.targets.get(&id).map(|r| &r.version) {
             return Err("本机接入记录已变化，请重试".into());
         }
+        if let Some(stage) = &mut self.staged_edits {
+            let revisions = written_revisions(&plans);
+            let agent = receipt.selection.agent;
+            stage.target(id, receipt, Plan::new(path, pre, Some(bytes)));
+            stage.add(agent, plans)?;
+            return Ok(revisions);
+        }
         let _locks = super::native_locks::acquire(
             receipt.selection.agent,
             plans.iter().filter(|p| !p.is_noop()).map(|p| &p.path),
@@ -164,7 +171,11 @@ impl Manager {
             },
             plans,
         )?;
-        self.registry.publish(&id, binding);
+        if let Some(stage) = &mut self.staged_edits {
+            stage.binding(id, binding);
+        } else {
+            self.registry.publish(&id, binding);
+        }
         Ok(revisions)
     }
     pub(super) fn detach(&mut self, id: &str, keep: bool) -> Result<()> {
@@ -209,6 +220,9 @@ impl Manager {
             ..saved
         };
         let revisions = self.write_target(next, plans)?;
+        if self.staged_edits.is_some() {
+            return Ok(revisions);
+        }
         self.registry.publish(id, None);
         if conflict {
             self.problems
@@ -340,6 +354,11 @@ impl Manager {
         Ok(())
     }
     pub(crate) fn recover(&mut self) {
+        if let Err(error) = self.recover_reference_edits() {
+            self.problems.insert("references".into(), error);
+            return;
+        }
+        self.problems.remove("references");
         for folder in ["intent", "targets"] {
             let dir = self.root.join(folder);
             let entries = match fs::read_dir(&dir) {

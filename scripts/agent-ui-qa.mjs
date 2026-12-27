@@ -8,12 +8,13 @@ import { install, exercise } from "../tests/e2e/routing-ui.mjs";
 import { checkLayout } from "../tests/e2e/layout.mjs";
 import { checkControls } from "../tests/e2e/controls.mjs";
 import { checkBatch } from "../tests/e2e/batch.mjs";
+import { checkReferences } from "../tests/e2e/references.mjs";
 
 const mode = process.argv[2] ?? "assignment";
 const browserName = process.env.TURBO_QA_BROWSER || "chromium";
 assert.ok(["chromium", "webkit"].includes(browserName));
 assert.ok(
-  ["shell", "shell-conflict", "assignment", "conflict", "setup", "modes", "states", "traffic", "actions", "transport", "efforts", "layout", "controls", "batch"].includes(mode),
+  ["shell", "shell-conflict", "assignment", "conflict", "setup", "modes", "states", "traffic", "actions", "transport", "efforts", "layout", "controls", "batch", "references"].includes(mode),
 );
 const transport = mode === "transport" && await import("../tests/e2e/transport-settings.mjs");
 const root = await realpath(fileURLToPath(new URL("../src/", import.meta.url)));
@@ -63,6 +64,7 @@ try {
       layout: [1180, 360, 375, 520, 611, 640, 721, 768, 820, 821, 980, 1280],
       controls: [1180, 360, 768, 1280],
       batch: [1180, 360, 520, 768, 1280],
+      references: [1180, 360, 520, 630, 768, 1280],
       states: [1180, 360],
       actions: [1440, 390, 375, 360, 768, 1280],
     }[mode] ?? (["traffic", "transport", "efforts"].includes(mode)
@@ -101,6 +103,7 @@ try {
         if (mode === "layout") await checkLayout(page, snap);
         else if (mode === "controls") await checkControls(page, snap);
         else if (mode === "batch") await checkBatch(page, snap);
+        else if (mode === "references") await checkReferences(page, snap);
         else await (transport ? transport.exercise : exercise)(page, mode, snap);
         assert.deepEqual(errors, []);
         console.log(mode, width, "通过");

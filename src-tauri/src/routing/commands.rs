@@ -1,10 +1,15 @@
 use super::{
     Agent, Candidate, Discovery, PRESET, Result,
-    application::{CandidateRemovalPreview, Preview, RemovalPreview, Request, State},
+    application::{
+        CandidateRemovalPreview, DefaultPreview, Preview, RemovalPreview, Request, State,
+    },
 };
 use crate::runtime::AppRuntime;
 use serde_json::Value;
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 type Runtime<'a> = tauri::State<'a, Arc<AppRuntime>>;
 
@@ -158,14 +163,44 @@ pub(crate) async fn export_application(
         .await
 }
 #[tauri::command]
+pub(crate) async fn preview_default_model(
+    runtime: Runtime<'_>,
+    agent: Agent,
+    model_id: String,
+    target_id: Option<String>,
+) -> Result<DefaultPreview> {
+    runtime
+        .with_routing(move |m| m.preview_default_model(agent, &model_id, target_id.as_deref()))
+        .await
+}
+#[tauri::command]
+pub(crate) async fn apply_default_model(runtime: Runtime<'_>, ticket: String) -> Result<()> {
+    let app = runtime.inner().clone();
+    runtime
+        .with_routing(move |m| {
+            let agent = m.apply_default_model(&ticket)?;
+            app.after_model_change(m, agent);
+            Ok(())
+        })
+        .await
+}
+#[tauri::command]
 pub(crate) async fn preview_model_removal(
     runtime: Runtime<'_>,
     agent: Agent,
     model_id: String,
     target_id: Option<String>,
+    replacements: Option<BTreeMap<String, String>>,
 ) -> Result<RemovalPreview> {
     runtime
-        .with_routing(move |m| m.preview_model_removal(agent, &model_id, target_id.as_deref()))
+        .with_routing(move |m| {
+            m.preview_removing_model(
+                agent,
+                &model_id,
+                target_id.as_deref(),
+                &replacements.unwrap_or_default(),
+            )
+        })
         .await
 }
 #[tauri::command]
@@ -177,9 +212,13 @@ pub(crate) async fn preview_candidate_removal(
     runtime: Runtime<'_>,
     revision: u64,
     candidate_ids: BTreeSet<String>,
+    replacements: Option<BTreeMap<String, String>>,
 ) -> Result<CandidateRemovalPreview> {
     runtime
-        .with_routing(move |m| m.preview_candidate_removal(revision, candidate_ids))
+        .with_routing(move |m| match replacements {
+            Some(choices) => m.preview_replacing_candidates(revision, candidate_ids, &choices),
+            None => m.preview_candidate_removal(revision, candidate_ids),
+        })
         .await
 }
 #[tauri::command]
@@ -192,7 +231,7 @@ pub(crate) async fn apply_candidate_removal(
     runtime
         .with_routing(move |m| {
             m.apply_candidate_removal(&ticket, &agents, |manager, agent| {
-                app.after_model_removal(manager, agent);
+                app.after_model_change(manager, agent);
             })
         })
         .await

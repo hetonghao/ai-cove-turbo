@@ -356,6 +356,10 @@ impl Document {
         let bytes = read_current(path)?;
         Self::parse(path, kind, bytes)
     }
+    pub(super) fn use_staged(&mut self, bytes: Option<Vec<u8>>) -> Result<()> {
+        *self = Self::parse(&self.path, self.kind, bytes)?;
+        Ok(())
+    }
     pub(crate) fn blank(path: &Path, kind: Kind) -> Result<Self> {
         let mut doc = Self::parse(path, kind, None)?;
         doc.exporting = true;
