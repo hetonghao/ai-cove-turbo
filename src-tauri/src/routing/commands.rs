@@ -15,10 +15,12 @@ type Runtime<'a> = tauri::State<'a, Arc<AppRuntime>>;
 
 #[tauri::command]
 pub(crate) async fn unlock_routing_vault(runtime: Runtime<'_>) -> Result<()> {
-    runtime
+    if runtime
         .with_routing(super::Manager::unlock_credentials)
-        .await?;
-    runtime.initialize().await;
+        .await?
+    {
+        runtime.initialize().await;
+    }
     Ok(())
 }
 

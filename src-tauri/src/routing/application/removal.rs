@@ -197,7 +197,7 @@ impl Manager {
             let next = self.without_models(saved, models, &edits)?;
             let release = next.models.is_empty();
             let docs = if release {
-                self.docs(&saved.selection, false)?.0
+                self.docs(&saved.selection)?
             } else {
                 self.render(&next, "TURBO_LOCAL_PLACEHOLDER")?
             };
@@ -326,7 +326,7 @@ impl Manager {
         }
         // A preference-only edit leaves the client's connection and key alone.
         let mut docs = if let Some(r) = prior.filter(|_| !models.is_empty()) {
-            self.docs(&r.selection, false)?.0
+            self.docs(&r.selection)?
         } else {
             let mut docs = agent.native_documents(&self.home, false)?;
             if let Some(stage) = &self.staged_edits {
@@ -365,7 +365,7 @@ impl Manager {
             .values()
             .filter(|r| r.selection.agent == agent && !r.selection.native && !r.files.is_empty())
         {
-            let (mut restored, _) = self.docs(&manual.selection, false)?;
+            let mut restored = self.docs(&manual.selection)?;
             // The explicit reference change is part of the new baseline. Check
             // the restored view with that change, never a hidden old default.
             Self::redirect_client_fields(agent, &mut restored, local, edits)?;
@@ -442,7 +442,7 @@ impl Manager {
             if !next.models.is_empty() {
                 return self.install(next, Some(&plan.revisions));
             }
-            let (docs, _) = self.docs(&saved.selection, false)?;
+            let docs = self.docs(&saved.selection)?;
             verify(&docs)?;
             return self.commit_detach(saved, docs, false, false);
         }

@@ -5,7 +5,6 @@ use super::{
     VisibleApps, json, random_id, read_json, save_json,
 };
 use crate::routing::{
-    LOCAL_PREFIX,
     adapters::{Inspection, Route},
     transaction,
 };
@@ -285,10 +284,7 @@ impl Manager {
         }
         let selection = Selection::native(agent);
         let local = self.endpoint.clone().ok_or("本机通道未启动")?;
-        let (docs, conflict) = self.docs(&selection, false)?;
-        if conflict {
-            return Err("连接已在外部修改，保留客户端设置".into());
-        }
+        let docs = self.docs(&selection)?;
         let info = agent.inspect_documents(&docs, &local, !self.manages_key_field(agent));
         if info.links.is_empty() {
             return Ok(false);
@@ -319,11 +315,6 @@ impl Manager {
         let id = selection.id();
         let local = self.endpoint.as_deref().ok_or("本机通道未启动")?;
         let source = self.sources.effective(PRESET, Some(agent))?;
-        let token = if replace {
-            format!("{LOCAL_PREFIX}{}", random_id()?)
-        } else {
-            String::new()
-        };
         let auth = if source.credential_version.is_some() {
             source.headers(&self.vault)?
         } else {
@@ -344,17 +335,18 @@ impl Manager {
         }
         selection.websockets = agent == Agent::Codex && self.websockets;
         let base = format!("{local}/t/{id}");
-        redirect(&mut docs, agent, &base, &token, info)?;
+        let token = self.local_token(&selection, &credential_version, &docs)?;
+        redirect(&mut docs, agent, &base, &token.value, info)?;
         let version = random_id()?;
         let binding = Binding::new(
             &selection,
-            version.clone(),
+            version,
             source,
             self.vault.clone(),
             &auth,
-            &token,
+            &token.value,
         );
-        self.commit_documents(selection, docs, version, credential_version, Some(binding))
+        self.commit_documents(selection, docs, token, credential_version, binding)
     }
 
     pub(crate) fn connect_existing(&mut self, agent: Agent, legacy_codex: bool) -> Result<()> {

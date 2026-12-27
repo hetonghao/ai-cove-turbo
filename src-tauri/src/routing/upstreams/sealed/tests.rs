@@ -187,3 +187,34 @@ async fn upgrade_imports_referenced_credentials_and_recovers_an_interrupted_clie
     assert_eq!(old.entries.lock().map_err(|_| "mock")?.len(), 1);
     Ok(())
 }
+
+#[test]
+fn migration_limits_each_click_to_one_protected_item() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let vault = Vault::new(dir.path());
+    let mut ids = BTreeSet::new();
+    for n in 0..18 {
+        let id = if n < 4 {
+            digest(format!("agent-{n}").as_bytes())
+        } else {
+            format!("previous-{}", random_id()?)
+        };
+        vault.raw_set(&id, "legacy-fixture")?;
+        ids.insert(id);
+    }
+    *vault.requires_permission.lock().map_err(|_| "mock")? = ids.clone();
+    assert!(vault.prepare(&ids, false).is_err());
+    assert_eq!(vault.prompts.load(Ordering::Relaxed), 0);
+    assert_eq!(vault.migration_pending(), ids.len());
+    for step in 1..=ids.len() {
+        vault.prepare(&ids, true)?;
+        assert_eq!(vault.prompts.load(Ordering::Relaxed), step);
+        assert_eq!(vault.migration_pending(), ids.len() - step);
+        assert_eq!(vault.issue().is_none(), step == ids.len());
+    }
+    for id in &ids {
+        assert_eq!(vault.get(id)?, "legacy-fixture");
+    }
+    assert_eq!(vault.issue(), None);
+    Ok(())
+}

@@ -148,6 +148,7 @@ struct SavedKey {
 
 #[cfg_attr(test, derive(Default))]
 pub(crate) struct Registry {
+    transitioning: AtomicBool,
     bindings: RwLock<BTreeMap<String, Arc<Binding>>>,
     keys: RwLock<BTreeMap<Option<Agent>, SavedKey>>,
     vault: Option<Arc<Vault>>,
@@ -159,9 +160,29 @@ impl std::fmt::Debug for Registry {
     }
 }
 
+struct Transition(Arc<Registry>);
+
+impl Drop for Transition {
+    fn drop(&mut self) {
+        self.0.transitioning.store(false, Ordering::Release);
+    }
+}
+
 impl Registry {
+    // AppRuntime serializes startup/shutdown with its lifecycle lock. The
+    // listener can be reachable before the restored bindings are published.
+    pub(crate) fn transition(self: &Arc<Self>) -> impl Drop + use<> {
+        self.transitioning.store(true, Ordering::Release);
+        Transition(self.clone())
+    }
+
+    pub(crate) fn transitioning(&self) -> bool {
+        self.transitioning.load(Ordering::Acquire)
+    }
+
     pub(super) fn new(sources: &Upstreams, vault: Arc<Vault>) -> Self {
         let registry = Self {
+            transitioning: AtomicBool::new(false),
             bindings: RwLock::default(),
             keys: RwLock::default(),
             vault: Some(vault),

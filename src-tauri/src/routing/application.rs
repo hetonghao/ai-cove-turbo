@@ -59,6 +59,9 @@ impl Default for Request {
 #[serde(rename_all = "camelCase")]
 struct Receipt {
     schema_version: u32,
+    #[cfg(any(test, target_os = "macos"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    codex_token: Option<super::upstreams::SealedToken>,
     credential_version: String,
     selection: Selection,
     version: String,
@@ -81,6 +84,7 @@ pub(crate) struct TargetStatus {
 pub(crate) struct State {
     pub(super) catalog: Catalog,
     vault_issue: Option<&'static str>,
+    migration_pending: usize,
     global_key: bool,
     setup_required: bool,
     pub(super) targets: Vec<TargetStatus>,
@@ -414,6 +418,7 @@ impl Manager {
         State {
             catalog,
             vault_issue: self.vault_issue(),
+            migration_pending: self.vault.migration_pending(),
             global_key,
             setup_required: !global_key
                 && self.endpoint.is_some()
@@ -759,37 +764,53 @@ impl Manager {
     fn journal(&self, id: &str) -> PathBuf {
         self.root.join("pending").join(format!("{id}.json"))
     }
-    fn docs(&self, selection: &Selection, release: bool) -> Result<(Vec<Document>, bool)> {
-        let id = selection.id();
+    fn client_documents(&self, selection: &Selection) -> Result<Vec<Document>> {
         let mut docs = selection.documents(&self.home, false)?;
         if let Some(stage) = &self.staged_edits
-            && !stage.contains_target(&id)
+            && !stage.contains_target(&selection.id())
         {
             stage.overlay(&mut docs)?;
         }
+        Ok(docs)
+    }
+
+    fn restore_documents(&self, docs: &mut [Document], receipt: &Receipt) -> Result<bool> {
         let mut conflict = false;
-        if let Some(r) = self.targets.get(&id) {
-            if r.selection.native
-                && !r.credential_version.is_empty()
-                && r.files.iter().any(|f| !f.matches_disk())
+        for owned in &receipt.files {
+            let doc = docs
+                .iter_mut()
+                .find(|d| d.path == owned.path)
+                .ok_or("配置路径已发生变化，需先恢复原目标")?;
+            if receipt.selection.native
+                && !receipt.credential_version.is_empty()
+                && !owned.matches_document(doc)
             {
                 return Err("地址或认证已在外部修改。请核对原地址与密钥的归属后再恢复。".into());
             }
-            for owned in &r.files {
-                let doc = docs
-                    .iter_mut()
-                    .find(|d| d.path == owned.path)
-                    .ok_or("配置路径已发生变化，需先恢复原目标")?;
-                conflict |= doc.restore(owned, &self.vault)?;
-            }
+            conflict |= doc.restore(owned, &self.vault)?;
         }
-        if conflict && !release {
+        Ok(conflict)
+    }
+
+    fn docs(&self, selection: &Selection) -> Result<Vec<Document>> {
+        let mut docs = self.client_documents(selection)?;
+        if let Some(receipt) = self.targets.get(&selection.id())
+            && self.restore_documents(&mut docs, receipt)?
+        {
             return Err("所管理的字段已被外部修改，已保留外部值。请先解除接入".into());
         }
-        Ok((docs, conflict))
+        Ok(docs)
     }
     fn render(&self, s: &Selection, token: &str) -> Result<Vec<Document>> {
-        let (mut docs, _) = self.docs(s, false)?;
+        let docs = self.docs(s)?;
+        self.render_documents(s, docs, token)
+    }
+    fn render_documents(
+        &self,
+        s: &Selection,
+        mut docs: Vec<Document>,
+        token: &str,
+    ) -> Result<Vec<Document>> {
         if s.agent == Agent::Dsh {
             // DSH applies the home patch after its profile. A later override wins even
             // when a profile was just written. Exports and release stay available.

@@ -12,7 +12,7 @@ use std::{
     path::PathBuf,
     sync::{
         Mutex, MutexGuard,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU8, AtomicUsize, Ordering},
     },
 };
 use zeroize::Zeroizing;
@@ -33,8 +33,8 @@ struct File {
     items: BTreeMap<String, Record>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct Record {
+#[derive(Clone, Serialize, Deserialize)]
+pub(in crate::routing) struct Record {
     nonce: [u8; aead::NONCE_LEN],
     ciphertext: String,
 }
@@ -114,6 +114,7 @@ pub(super) struct Store {
     path: PathBuf,
     session: Mutex<Session>,
     issue: AtomicU8,
+    pub(super) pending: AtomicUsize,
 }
 
 fn fingerprint(value: &str) -> bool {
@@ -136,6 +137,7 @@ impl Store {
             path,
             session: Mutex::default(),
             issue: AtomicU8::new(READY),
+            pending: AtomicUsize::new(0),
         }
     }
 
@@ -253,6 +255,28 @@ impl Store {
         Ok(())
     }
 
+    // Keep the encrypted token with the receipt so a rollback or release also
+    // rolls back or releases the token. Never prompt when restoring a client.
+    pub(super) fn codex_token(
+        &self,
+        vault: &Vault,
+        context: &str,
+        previous: Option<&Record>,
+    ) -> Result<(String, Record)> {
+        let mut session = self.lock()?;
+        let file = self.load()?.ok_or(STORE_ERROR)?;
+        let key = self.unlock(vault, &mut session, &file.account, KeyAccess::Silent)?;
+        if let Some(record) = previous {
+            let token = key
+                .open(context, record)
+                .map_err(|_| self.report(INVALID, DAMAGED))?;
+            return Ok((token, record.clone()));
+        }
+        let token = format!("{}{}", super::LOCAL_PREFIX, super::random_id()?);
+        let record = key.seal(context, &token)?;
+        Ok((token, record))
+    }
+
     pub(super) fn prepare(
         &self,
         vault: &Vault,
@@ -267,7 +291,15 @@ impl Store {
             KeyAccess::Silent
         };
         session.startup_attempted = true;
+        let mut may_prompt = interactive;
         if let Some(existing) = &file {
+            // An unlock and a legacy ACL prompt must never share one click.
+            let access = if session.master.is_some() {
+                KeyAccess::Silent
+            } else {
+                may_prompt = false;
+                access
+            };
             let key = self.unlock(vault, &mut session, &existing.account, access)?;
             for (id, record) in &existing.items {
                 if ids.contains(id) {
@@ -278,6 +310,7 @@ impl Store {
                 }
             }
         }
+        let mut pending = 0;
         for id in ids {
             if !legacy_id(id) || file.as_ref().is_some_and(|f| f.items.contains_key(id)) {
                 continue;
@@ -285,10 +318,16 @@ impl Store {
             // Old items have independent ACLs. Only an explicit migration may prompt.
             let legacy = match vault.raw_read(id, KeyAccess::Silent) {
                 Ok(value) => value,
-                Err(_) if interactive => vault
-                    .raw_read(id, KeyAccess::Authorized)
-                    .map_err(|_| self.report(MIGRATION, MIGRATE))?,
-                Err(_) => return Err(self.report(MIGRATION, MIGRATE)),
+                Err(_) if may_prompt => {
+                    may_prompt = false;
+                    vault
+                        .raw_read(id, KeyAccess::Authorized)
+                        .map_err(|_| self.report(MIGRATION, MIGRATE))?
+                }
+                Err(_) => {
+                    pending += 1;
+                    continue;
+                }
             };
             let Some(value) = legacy.map(Zeroizing::new) else {
                 continue;
@@ -304,6 +343,15 @@ impl Store {
                 &value,
             )?;
             let _ = vault.raw_remove(id);
+        }
+        self.pending.store(pending, Ordering::Release);
+        if pending > 0 {
+            self.issue.store(MIGRATION, Ordering::Release);
+            return if interactive {
+                Ok(())
+            } else {
+                Err(MIGRATE.into())
+            };
         }
         self.issue.store(READY, Ordering::Release);
         drop(session);

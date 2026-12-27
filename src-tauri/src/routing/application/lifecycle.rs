@@ -24,7 +24,64 @@ pub(super) fn written_revisions(plans: &[Plan]) -> FileRevisions {
         .collect()
 }
 
+#[derive(Default)]
+pub(super) struct LocalToken {
+    pub(super) value: String,
+    #[cfg(any(test, target_os = "macos"))]
+    sealed: Option<crate::routing::upstreams::SealedToken>,
+}
+
 impl Manager {
+    pub(super) fn local_token(
+        &self,
+        selection: &Selection,
+        credential_version: &str,
+        docs: &[Document],
+    ) -> Result<LocalToken> {
+        #[cfg(not(any(test, target_os = "macos")))]
+        let _ = (selection, docs);
+        if credential_version.is_empty() {
+            return Ok(LocalToken::default());
+        }
+        #[cfg(any(test, target_os = "macos"))]
+        if selection.agent == super::Agent::Codex {
+            let id = selection.id();
+            // Only a detached, resumable receipt can carry authorization across
+            // restarts. Active edits and changes of credential always rotate.
+            let saved = self.targets.get(&id).filter(|r| {
+                r.resume
+                    && r.files.is_empty()
+                    && r.selection == *selection
+                    && r.credential_version == credential_version
+                    && r.codex_token.is_some()
+            });
+            let previous = if let Some(r) = saved
+                && r.restored.len() == docs.len()
+                && docs.iter().all(|doc| {
+                    r.restored.get(&doc.path).is_some_and(|fields| {
+                        fields
+                            .iter()
+                            .all(|(key, value)| doc.matches_field(key, value))
+                    })
+                }) {
+                r.codex_token.as_ref()
+            } else {
+                None
+            };
+            let context = format!("codex-local/{id}/{}/{credential_version}", selection.native);
+            let (value, sealed) = self.vault.codex_token(&context, previous)?;
+            return Ok(LocalToken {
+                value,
+                sealed: Some(sealed),
+            });
+        }
+        Ok(LocalToken {
+            value: format!("{LOCAL_PREFIX}{}", random_id()?),
+            #[cfg(any(test, target_os = "macos"))]
+            sealed: None,
+        })
+    }
+
     pub(crate) fn prepare_credentials(&self, interactive: bool) -> Result<()> {
         #[cfg(not(any(test, target_os = "macos")))]
         let _ = interactive;
@@ -61,8 +118,11 @@ impl Manager {
         Ok(())
     }
 
-    pub(crate) fn unlock_credentials(&mut self) -> Result<()> {
+    pub(crate) fn unlock_credentials(&mut self) -> Result<bool> {
         self.prepare_credentials(true)?;
+        if self.vault_issue() == Some("migration") {
+            return Ok(false);
+        }
         self.sources
             .check_current(&self.root.join("upstreams.json"))?;
         for (id, receipt) in &self.targets {
@@ -73,7 +133,7 @@ impl Manager {
                 self.problems.remove(id);
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn intent(&self, id: &str) -> PathBuf {
@@ -148,8 +208,9 @@ impl Manager {
         self.check_access(&source)?;
         let auth = source.headers(&self.vault)?;
         let credential_version = source.credential_version.clone().ok_or("请先设置密钥")?;
-        let token = format!("{LOCAL_PREFIX}{}", random_id()?);
-        let docs = self.render(&selection, &token)?;
+        let docs = self.docs(&selection)?;
+        let token = self.local_token(&selection, &credential_version, &docs)?;
+        let docs = self.render_documents(&selection, docs, &token.value)?;
         if let Some(expected) = expect
             && docs
                 .iter()
@@ -170,22 +231,24 @@ impl Manager {
         let version = random_id()?;
         let binding = Binding::new(
             &selection,
-            version.clone(),
+            version,
             source,
             self.vault.clone(),
             &auth,
-            &token,
+            &token.value,
         );
-        self.commit_documents(selection, docs, version, credential_version, Some(binding))
+        self.commit_documents(selection, docs, token, credential_version, binding)
     }
     pub(super) fn commit_documents(
         &mut self,
         selection: Selection,
         docs: Vec<Document>,
-        version: String,
+        token: LocalToken,
         credential_version: String,
-        binding: Option<Binding>,
+        binding: Binding,
     ) -> Result<FileRevisions> {
+        #[cfg(not(any(test, target_os = "macos")))]
+        drop(token);
         let id = selection.id();
         let mut plans = vec![];
         let mut files: Vec<Ownership> = vec![];
@@ -224,9 +287,11 @@ impl Manager {
         let revisions = self.write_target(
             Receipt {
                 schema_version: 1,
+                #[cfg(any(test, target_os = "macos"))]
+                codex_token: token.sealed,
                 credential_version,
                 selection,
-                version,
+                version: binding.version.clone(),
                 files,
                 resume: true,
                 restored: BTreeMap::new(),
@@ -234,21 +299,43 @@ impl Manager {
             plans,
         )?;
         if let Some(stage) = &mut self.staged_edits {
-            stage.binding(id, binding);
+            stage.binding(id, Some(binding));
         } else {
-            self.registry.publish(&id, binding);
+            self.registry.publish(&id, Some(binding));
         }
         Ok(revisions)
     }
     pub(super) fn detach(&mut self, id: &str, keep: bool) -> Result<()> {
-        let Some(saved) = self.targets.get(id).cloned() else {
+        let Some(mut saved) = self.targets.get(id).cloned() else {
             return Err("未找到此目标".into());
         };
-        let (docs, conflict) = self.docs(&saved.selection, true).inspect_err(|e| {
+        let (docs, conflict) = self.prepare_detach(&mut saved).inspect_err(|e| {
             self.registry.publish(id, None);
             self.problems.insert(id.to_owned(), e.clone());
         })?;
         self.commit_detach(saved, docs, keep, conflict).map(drop)
+    }
+
+    fn prepare_detach(&self, saved: &mut Receipt) -> Result<(Vec<Document>, bool)> {
+        let mut docs = self.client_documents(&saved.selection)?;
+        if saved.selection.agent == super::Agent::Codex
+            && saved.selection.native
+            && !saved.credential_version.is_empty()
+        {
+            for file in &mut saved.files {
+                if let Some(doc) = docs.iter().find(|d| d.path == file.path)
+                    && !file.matches_document(doc)
+                {
+                    file.skip_returned_codex_fields(doc, &self.vault)?;
+                    #[cfg(any(test, target_os = "macos"))]
+                    {
+                        saved.codex_token = None;
+                    }
+                }
+            }
+        }
+        let conflict = self.restore_documents(&mut docs, saved)?;
+        Ok((docs, conflict))
     }
     pub(super) fn commit_detach(
         &mut self,
@@ -278,6 +365,8 @@ impl Manager {
             files: vec![],
             restored,
             resume: keep && !conflict,
+            #[cfg(any(test, target_os = "macos"))]
+            codex_token: saved.codex_token.filter(|_| keep && !conflict),
             version: random_id()?,
             ..saved
         };

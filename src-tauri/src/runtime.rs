@@ -499,7 +499,9 @@ impl AppRuntime {
         }
         self.start_session_name_task().await;
         self.start_traffic_persistence().await;
+        let _transition;
         if self.proxy.lock().await.is_none() {
+            _transition = lock_mutex(&self.routing).registry.transition();
             let credentials = lock_mutex(&self.routing).prepare_credentials(false);
             if let Err(error) = credentials {
                 self.block(&error);
@@ -2089,6 +2091,7 @@ impl AppRuntime {
     pub(crate) async fn shutdown(&self) -> Result<(), ConfigError> {
         let _guard = self.lifecycle_lock.lock().await;
         let _catalog_guard = self.catalog_write_lock.lock().await;
+        let _transition = lock_mutex(&self.routing).registry.transition();
         let detached = lock_mutex(&self.routing).shutdown();
         if let Err(error) = detached {
             self.update_status(|s| {
@@ -3171,6 +3174,184 @@ supports_websockets = false
         assert!(restored.contains("https://api.ai-cove.com/v1"));
         assert!(restored.contains("supports_websockets = false"));
         assert!(!restored.contains("http://127.0.0.1:"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn codex_runtime_restart_keeps_a_running_t3_client_authorized()
+    -> Result<(), Box<dyn Error>> {
+        let root = tempdir()?;
+        let cfg = root.path().join(".codex/config.toml");
+        fs::create_dir_all(root.path().join(".codex"))?;
+        let port = std::net::TcpListener::bind("127.0.0.1:0")?
+            .local_addr()?
+            .port();
+        let make = || {
+            AppRuntime::with_listen_port(
+                RuntimePaths {
+                    config_path: cfg.clone(),
+                    data_dir: root.path().join("data"),
+                },
+                port,
+            )
+        };
+        fs::write(
+            &cfg,
+            format!(
+                r#"model_provider = "ai-cove"
+model = "writer"
+[model_providers.ai-cove]
+base_url = "https://api.ai-cove.com/v1"
+wire_api = "responses"
+env_key = "TEST_CODEX_KEY"
+[model_providers.custom]
+base_url = "http://127.0.0.1:{port}/v1"
+wire_api = "responses"
+experimental_bearer_token = "PROXY_MANAGED"
+"#
+            ),
+        )?;
+        let first = make();
+        lock_mutex(&first.routing)
+            .set_key(Some(crate::routing::Agent::Codex), Some("sk-fixture"))?;
+        first.initialize().await;
+        let config = fs::read_to_string(&cfg)?.parse::<toml_edit::DocumentMut>()?;
+        let cached = config["model_providers"]["custom"]["experimental_bearer_token"]
+            .as_str()
+            .ok_or("token")?;
+        assert!(cached.starts_with(crate::routing::LOCAL_PREFIX));
+        first.shutdown().await?;
+        drop(first);
+        let next = make();
+        next.initialize().await;
+        let restored = lock_mutex(&next.routing)
+            .codex_binding()
+            .ok_or("binding")??;
+        assert!(restored.accepts(cached));
+        assert!(restored.authorize().await.is_ok());
+        next.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn codex_startup_recovers_stale_native_and_legacy_records_together()
+    -> Result<(), Box<dyn Error>> {
+        check_stale_codex_recovery(false).await
+    }
+
+    #[tokio::test]
+    async fn codex_upgrade_without_saved_token_keeps_t3_authorized_after_recovery_and_restart()
+    -> Result<(), Box<dyn Error>> {
+        check_stale_codex_recovery(true).await
+    }
+
+    async fn check_stale_codex_recovery(without_saved_token: bool) -> Result<(), Box<dyn Error>> {
+        use crate::routing::{Agent, Manager};
+        let root = tempdir()?;
+        let config_path = root.path().join(".codex/config.toml");
+        let data_dir = root.path().join("data");
+        fs::create_dir_all(root.path().join(".codex"))?;
+        fs::create_dir_all(&data_dir)?;
+        let port = std::net::TcpListener::bind("127.0.0.1:0")?
+            .local_addr()?
+            .port();
+        let local = format!("http://127.0.0.1:{port}/v1");
+        fs::write(
+            &config_path,
+            format!(
+                r#"model_provider = "ai-cove"
+model = "writer"
+[model_providers.ai-cove]
+base_url = "https://api.ai-cove.com/v1"
+wire_api = "responses"
+env_key = "TEST_CODEX_KEY"
+[model_providers.custom]
+base_url = "{local}"
+wire_api = "responses"
+experimental_bearer_token = "PROXY_MANAGED"
+"#
+            ),
+        )?;
+        let paths = RuntimePaths {
+            config_path: config_path.clone(),
+            data_dir,
+        };
+        take_over(
+            &preflight(&config_path)?,
+            &local,
+            true,
+            &paths.recovery_path(),
+        )?;
+        let returned = fs::read_to_string(&config_path)?;
+        let mut prior = Manager::new(root.path().into(), &paths.data_dir);
+        prior.listen(&local);
+        prior.set_key(Some(Agent::Codex), Some("sk-fixture"))?;
+        prior.auto_connect(true, false);
+        let id = prior
+            .codex_binding()
+            .ok_or("初次接管失败")??
+            .target_id
+            .clone();
+        drop(prior);
+        if without_saved_token {
+            // Older Turbo builds left both recovery records but no reusable token.
+            let path = paths.data_dir.join(format!("routing/targets/{id}.json"));
+            let mut receipt: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+            receipt
+                .as_object_mut()
+                .ok_or("接管记录格式错误")?
+                .remove("codexToken")
+                .ok_or("测试接管记录缺少令牌")?;
+            fs::write(path, serde_json::to_vec(&receipt)?)?;
+        }
+        let (active, custom) = returned
+            .split_once("[model_providers.custom]")
+            .ok_or("custom")?;
+        let external = custom.replace(&local, "http://127.0.0.1:15721/v1");
+        fs::write(
+            &config_path,
+            format!("{active}[model_providers.custom]{external}"),
+        )?;
+
+        let runtime = AppRuntime::with_listen_port(paths.clone(), port);
+        runtime.initialize().await;
+        let binding = lock_mutex(&runtime.routing)
+            .codex_binding()
+            .ok_or("未接管")??;
+        assert!(binding.authorize().await.is_ok());
+        assert_eq!(runtime.status().await.config_state, "managed");
+        let inventory = serde_json::to_value(lock_mutex(&runtime.routing).refresh())?;
+        let row = inventory["agents"]
+            .as_array()
+            .ok_or("agents")?
+            .iter()
+            .find(|row| row["id"] == "codex")
+            .ok_or("codex")?;
+        assert!(row["modeProblem"].is_null());
+        assert_eq!(row["nativeVersion"], binding.version);
+        let managed = fs::read_to_string(&config_path)?;
+        assert!(managed.contains("/t/codex-") && managed.ends_with(&external));
+        let config = managed.parse::<toml_edit::DocumentMut>()?;
+        let cached = config["model_providers"]["ai-cove"]["experimental_bearer_token"]
+            .as_str()
+            .ok_or("缺少恢复后令牌")?;
+        assert!(cached.starts_with(crate::routing::LOCAL_PREFIX) && binding.accepts(cached));
+        runtime.shutdown().await?;
+        drop(runtime);
+        let restored = fs::read_to_string(&config_path)?;
+        assert!(restored.contains("https://api.ai-cove.com/v1"));
+        assert!(restored.ends_with(&external) && !restored.contains("turbo_local_"));
+
+        let next = AppRuntime::with_listen_port(paths, port);
+        next.initialize().await;
+        let resumed = lock_mutex(&next.routing)
+            .codex_binding()
+            .ok_or("重启后未接管")??;
+        assert_eq!(resumed.target_id, id);
+        assert!(resumed.accepts(cached) && resumed.authorize().await.is_ok());
+        assert!(fs::read_to_string(&config_path)?.ends_with(&external));
+        next.shutdown().await?;
+        assert_eq!(fs::read_to_string(&config_path)?, restored);
         Ok(())
     }
 

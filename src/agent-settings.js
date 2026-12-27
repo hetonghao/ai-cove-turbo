@@ -397,7 +397,11 @@
       dismissNotice();
       setup.hidden = true;
       const [title, note, label] = issue === "migration"
-        ? ["迁移旧版密钥", "旧密钥和恢复备份将共用一把钥匙串主密钥。首次迁移时，macOS 可能逐项确认。取消后可继续。", "授权迁移"]
+        ? [
+            "迁移旧版密钥",
+            `${state.migrationPending ? `还剩 ${state.migrationPending} 项。` : ""}每次点击只授权一项，取消后可继续。全部迁移后，密钥和恢复备份共用一次解锁。`,
+            "授权迁移一项",
+          ]
         : issue === "invalid"
           ? ["无法验证密钥文件", "请检查本机密钥文件和钥匙串中的主密钥。Turbo 已保留原文件。", "重试读取"]
           : ["解锁 Turbo 密钥", "请在 macOS 中允许 Turbo 读取主密钥。解锁后，所有智能体共用本次授权。", "解锁密钥"];

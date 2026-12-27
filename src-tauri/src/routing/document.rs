@@ -48,6 +48,16 @@ struct OwnedField {
     model_fields: BTreeMap<String, BTreeMap<String, String>>,
 }
 impl OwnedField {
+    fn previous(&self, vault: &Vault) -> Result<Option<Value>> {
+        match &self.before {
+            Original::Missing => Ok(None),
+            Original::Plain(v) => Ok(Some(v.clone())),
+            Original::Protected(id) => serde_json::from_str(&vault.get(id)?)
+                .map(Some)
+                .map_err(|_| "原凭据不可用".into()),
+        }
+    }
+
     fn shared_header(&self, kind: Kind) -> bool {
         if !matches!(self.before, Original::Missing) {
             return false;
@@ -148,11 +158,74 @@ pub(super) struct Ownership {
 impl Ownership {
     pub(super) fn matches_disk(&self) -> bool {
         self.fields.is_empty()
-            || Document::load(&self.path, self.kind).is_ok_and(|doc| {
-                self.fields
-                    .iter()
-                    .all(|f| doc.matches_field(&f.path, &f.written))
-            })
+            || Document::load(&self.path, self.kind).is_ok_and(|doc| self.matches_document(&doc))
+    }
+
+    pub(super) fn matches_document(&self, doc: &Document) -> bool {
+        self.fields
+            .iter()
+            .all(|f| doc.matches_field(&f.path, &f.written))
+    }
+
+    // An external manager may have already restored one or both providers.
+    // Ignore only entire returned groups. A mixed URL/token pair still fails
+    // the normal ownership check, before any file or receipt is committed.
+    pub(super) fn skip_returned_codex_fields(
+        &mut self,
+        doc: &Document,
+        vault: &Vault,
+    ) -> Result<()> {
+        if self.kind != Kind::Toml || doc.kind != self.kind {
+            return Ok(());
+        }
+        let mut returned = BTreeSet::new();
+        for field in &self.fields {
+            let [root, provider, key] = field.path.as_slice() else {
+                return Ok(());
+            };
+            if root != "model_providers"
+                || key != "base_url"
+                || doc.matches_field(&field.path, &field.written)
+            {
+                continue;
+            }
+            let group = self
+                .fields
+                .iter()
+                .filter(|f| f.path.get(..2) == field.path.get(..2));
+            let mut token_returned = false;
+            for item in group {
+                let current = at(&doc.value, &item.path);
+                let before = item.previous(vault)?;
+                if item.path == field.path
+                    && provider == "custom"
+                    && doc.value["model_provider"] != "custom"
+                    && doc.value["model_providers"]["custom"]["experimental_bearer_token"]
+                        == super::CC_SWITCH_PLACEHOLDER
+                    && current
+                        .and_then(Value::as_str)
+                        .is_some_and(external_loopback)
+                {
+                    continue;
+                }
+                if current != before.as_ref() {
+                    return Ok(());
+                }
+                token_returned |= item
+                    .path
+                    .last()
+                    .is_some_and(|k| k == "experimental_bearer_token");
+            }
+            if token_returned {
+                returned.insert(provider.clone());
+            }
+        }
+        self.fields.retain(|f| {
+            !f.path
+                .get(1)
+                .is_some_and(|provider| returned.contains(provider))
+        });
+        Ok(())
     }
     pub(crate) fn cleanup(&self, vault: &Vault) {
         for id in self.backup_ids() {
@@ -232,6 +305,12 @@ fn matches_hash(value: Option<&Value>, expected: &str) -> bool {
 }
 // A native provider is an atomic entry. An external edit cannot leave half of a
 // connection in another profile when the shared credential is removed.
+fn external_loopback(raw: &str) -> bool {
+    raw.strip_prefix("http://127.0.0.1:")
+        .and_then(|s| s.strip_suffix("/v1"))
+        .and_then(|port| port.parse::<u16>().ok())
+        .is_some_and(|port| port != 0)
+}
 fn references_local_gateway(node: &Value) -> bool {
     [
         "/apiKey",
@@ -504,13 +583,7 @@ impl Document {
                 }
                 continue;
             }
-            let previous = match &f.before {
-                Original::Missing => None,
-                Original::Plain(v) => Some(v.clone()),
-                Original::Protected(id) => {
-                    Some(serde_json::from_str(&vault.get(id)?).map_err(|_| "原凭据不可用")?)
-                }
-            };
+            let previous = f.previous(vault)?;
             apply(&mut self.value, &self.path, &f.path, previous)?;
             self.touched.insert(f.path.clone());
         }

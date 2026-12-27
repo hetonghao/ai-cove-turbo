@@ -1258,3 +1258,177 @@ async fn unlock_resumes_only_unchanged_credential_routes() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn codex_cached_token_survives_turbo_restart_but_not_key_rotation() -> Result<()> {
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let home = tmp.path();
+    let data = home.join("data");
+    let endpoint = "http://127.0.0.1:44175/v1";
+    let id = Agent::Codex.native_id();
+    let config = r#"model_provider = "ai-cove"
+model = "writer"
+[model_providers.ai-cove]
+base_url = "http://127.0.0.1:44175/v1"
+wire_api = "responses"
+env_key = "TEST_CODEX_KEY"
+[model_providers.custom]
+name = "custom"
+base_url = "http://127.0.0.1:44175/v1"
+wire_api = "responses"
+experimental_bearer_token = "PROXY_MANAGED"
+"#;
+    write(home, ".codex/config.toml", config)?;
+    let read =
+        || -> Result<Value> { Ok(Agent::Codex.native_documents(home, false)?.remove(0).value) };
+    let original = read()?;
+    let mut app = Manager::new(home.into(), &data);
+    app.listen(endpoint);
+    app.set_key(Some(Agent::Codex), Some("sk-fixture-1"))?;
+    app.auto_connect(true, false);
+    let client = read()?;
+    let cached = field(&client, "/model_providers/custom/experimental_bearer_token")?
+        .as_str()
+        .ok_or("token")?;
+    assert!(cached.starts_with(super::super::LOCAL_PREFIX));
+    for clean in [true, false, true] {
+        if clean {
+            app.shutdown()?;
+            assert_eq!(read()?, original);
+        }
+        drop(app);
+        let saved = fs::read_to_string(data.join(format!("routing/targets/{id}.json")))
+            .map_err(|e| e.to_string())?;
+        assert!(!saved.contains(cached));
+        app = Manager::new(home.into(), &data);
+        app.prepare_credentials(false)?;
+        app.listen(endpoint);
+        app.recover();
+        app.auto_connect(true, false);
+        let route = app.registry.find(&id).ok_or("未恢复 Codex")?;
+        assert!(route.accepts(cached), "T3 仍持有重启前的令牌");
+        assert!(!route.accepts("PROXY_MANAGED") && !route.accepts("turbo_local_invalid"));
+        assert_eq!(
+            route.authorize().await.map_err(|()| "auth")?["authorization"],
+            "Bearer sk-fixture-1"
+        );
+    }
+    app.set_key(Some(Agent::Codex), Some("sk-fixture-2"))?;
+    assert!(!app.registry.find(&id).ok_or("新绑定")?.accepts(cached));
+    let rotated = read()?;
+    let rotated_token = field(
+        &rotated,
+        "/model_providers/custom/experimental_bearer_token",
+    )?
+    .as_str()
+    .ok_or("新令牌")?;
+    app.shutdown()?;
+    write(
+        home,
+        ".codex/config.toml",
+        &config.replace("TEST_CODEX_KEY", "OTHER_CODEX_KEY"),
+    )?;
+    app.listen(endpoint);
+    app.recover();
+    app.auto_connect(true, false);
+    assert!(
+        !app.registry
+            .find(&id)
+            .ok_or("配置已更新")?
+            .accepts(rotated_token)
+    );
+    app.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn stale_codex_receipt_preserves_external_custom_and_recovers_only_complete_pairs() -> Result<()> {
+    let original = r#"model_provider = "ai-cove"
+model = "writer"
+[model_providers.ai-cove]
+base_url = "http://127.0.0.1:44175/v1"
+wire_api = "responses"
+env_key = "TEST_CODEX_KEY"
+[model_providers.custom]
+name = "custom"
+base_url = "http://127.0.0.1:44175/v1"
+wire_api = "responses"
+experimental_bearer_token = "PROXY_MANAGED"
+"#;
+    let (active, custom) = original
+        .split_once("[model_providers.custom]")
+        .ok_or("fixture")?;
+    let external = custom.replace(":44175/", ":15721/");
+    for scenario in [
+        "returned",
+        "still-managed",
+        "partial-custom",
+        "partial-active",
+        "changed-auth",
+    ] {
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let home = tmp.path();
+        let data = home.join("data");
+        let path = ".codex/config.toml";
+        let endpoint = "http://127.0.0.1:44175/v1";
+        write(home, path, original)?;
+        let mut first = Manager::new(home.into(), &data);
+        first.listen(endpoint);
+        first.set_key(Some(Agent::Codex), Some("sk-fixture"))?;
+        first.auto_connect(true, false);
+        let id = Agent::Codex.native_id();
+        let target = data.join(format!("routing/targets/{id}.json"));
+        let mut receipt: Value = super::super::read_json(&target)?.ok_or("receipt")?;
+        receipt
+            .as_object_mut()
+            .ok_or("object")?
+            .remove("codexToken");
+        super::super::save_json(&target, &receipt)?;
+        drop(first);
+        let managed = fs::read_to_string(home.join(path)).map_err(|e| e.to_string())?;
+        let (current, previous) = managed
+            .split_once("[model_providers.custom]")
+            .ok_or("custom")?;
+        let expected = format!("{active}[model_providers.custom]{external}");
+        let config = match scenario {
+            "returned" => expected.clone(),
+            "still-managed" => format!("{current}[model_providers.custom]{external}"),
+            "partial-custom" => format!(
+                "{active}[model_providers.custom]{}",
+                previous.replace(&format!(":44175/t/{id}/"), ":15721/")
+            ),
+            "partial-active" => format!(
+                "{}[model_providers.custom]{external}",
+                current.replace(&format!(":44175/t/{id}/"), ":44175/")
+            ),
+            _ => expected.replace("TEST_CODEX_KEY", "OTHER_KEY"),
+        };
+        write(home, path, &config)?;
+        let mut next = Manager::new(home.into(), &data);
+        next.prepare_credentials(false)?;
+        next.listen(endpoint);
+        next.recover();
+        next.auto_connect(true, false);
+        let state = json!(next.refresh());
+        let row = agent(&state, "codex")?;
+        let read = || fs::read_to_string(home.join(path)).map_err(|e| e.to_string());
+        if matches!(scenario, "returned" | "still-managed") {
+            assert!(
+                row["modeProblem"].is_null(),
+                "{scenario} {}",
+                row["modeProblem"]
+            );
+            assert!(next.registry.find(&id).is_some());
+            assert!(read()?.contains(&format!(":44175/t/{id}/v1")));
+            assert!(read()?.ends_with(&external));
+            next.shutdown()?;
+            assert!(read()?.ends_with(&external));
+            assert!(!read()?.contains("turbo_local_"));
+        } else {
+            assert!(row["modeProblem"].is_string(), "{scenario}");
+            assert!(next.registry.find(&id).is_none());
+            assert_eq!(read()?, config);
+        }
+    }
+    Ok(())
+}

@@ -189,6 +189,7 @@ export function install(mode) {
   const status = {};
   if (mode === "vault") {
     routing.vaultIssue = "migration";
+    routing.migrationPending = 2;
     routing.endpoint = null;
     Object.assign(status, { serviceHealthy: false, vaultIssue: "migration" });
     window.agentTest.status = status;
@@ -343,6 +344,7 @@ export function install(mode) {
         if (command === "get_skills") return { skills: [], catalogState: "fresh" };
         if (command === "unlock_routing_vault") {
           if (window.agentTest.deny) throw Error("已取消钥匙串授权");
+          if (routing.vaultIssue === "migration" && --routing.migrationPending > 0) return;
           routing.endpoint = "http://127.0.0.1:44175";
           routing.vaultIssue = null;
           Object.assign(status, { vaultIssue: null, serviceHealthy: true, configState: "managed" });
@@ -583,12 +585,16 @@ export async function exercise(page, mode, snap) {
     await noOverflow();
     await snap("migration");
     assert.equal(await calls(), 0);
-    await button("授权迁移").click();
+    await panel.getByText(/还剩 2 项/).waitFor();
+    await button("授权迁移一项").click();
     await page.getByText("已取消钥匙串授权").waitFor();
     await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
     assert.equal(await calls(), 1);
     await page.evaluate(() => { window.agentTest.deny = false; });
-    await button("授权迁移").click();
+    await button("授权迁移一项").click();
+    await panel.getByText(/还剩 1 项/).waitFor();
+    assert.equal(await calls(), 2);
+    await button("授权迁移一项").click();
     await panel.waitFor({ state: "hidden" });
     await page.evaluate(() => {
       window.agentTest.status.vaultIssue = "locked";
@@ -598,10 +604,10 @@ export async function exercise(page, mode, snap) {
     await button("解锁密钥").waitFor();
     await noOverflow();
     await snap("unlock");
-    assert.equal(await calls(), 2);
+    assert.equal(await calls(), 3);
     await button("解锁密钥").click();
     await panel.waitFor({ state: "hidden" });
-    assert.equal(await calls(), 3);
+    assert.equal(await calls(), 4);
     return;
   }
   if (mode === "efforts") {

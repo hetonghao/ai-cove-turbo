@@ -125,6 +125,12 @@ pub(super) fn resolve(state: &mut ProxyState, request: &mut AxumRequest) -> Resu
         }
         return Ok(());
     };
+    if state.registry.transitioning() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Turbo 正在切换接入，请稍后重试",
+        ));
+    }
     let (id, suffix) = rest.split_once('/').ok_or(AUTH_ERROR)?;
     let binding = state.registry.find(id).ok_or(AUTH_ERROR)?;
     if auth.next().is_some() || !binding.accepts(first.unwrap_or_default()) {

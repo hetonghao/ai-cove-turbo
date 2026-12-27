@@ -118,6 +118,25 @@ impl Vault {
         self.store.prepare(self, ids, interactive)
     }
 
+    #[cfg(any(test, target_os = "macos"))]
+    pub(in crate::routing) fn codex_token(
+        &self,
+        context: &str,
+        previous: Option<&super::SealedToken>,
+    ) -> Result<(String, super::SealedToken)> {
+        self.store.codex_token(self, context, previous)
+    }
+
+    pub(in crate::routing) fn migration_pending(&self) -> usize {
+        #[cfg(any(test, target_os = "macos"))]
+        return self
+            .store
+            .pending
+            .load(std::sync::atomic::Ordering::Acquire);
+        #[cfg(not(any(test, target_os = "macos")))]
+        0
+    }
+
     pub(in crate::routing) fn issue(&self) -> Option<&'static str> {
         #[cfg(any(test, target_os = "macos"))]
         return self.store.issue();

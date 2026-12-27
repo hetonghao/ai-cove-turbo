@@ -445,9 +445,33 @@ experimental_bearer_token = "PROXY_MANAGED"
     app.listen(proxy.endpoint());
     app.recover();
     app.auto_connect(true, false);
+    // T3's long-lived Codex server keeps both provider URLs and tokens in memory.
     let current = read()?;
-    let providers = field(&current, "/model_providers")?;
+    let cached = field(&current, "/model_providers/custom")?;
+    let cached_url = format!(
+        "{}/responses",
+        field(cached, "/base_url")?.as_str().ok_or("url")?
+    );
+    let cached_token = field(cached, "/experimental_bearer_token")?
+        .as_str()
+        .ok_or("token")?;
     let client = reqwest::Client::new();
+    let retry = || {
+        client
+            .post(&cached_url)
+            .bearer_auth(cached_token)
+            .body(r#"{"model":"writer","input":"fixture"}"#)
+            .send()
+    };
+    let restart = app.registry.transition();
+    app.shutdown()?;
+    assert_eq!(retry().await?.status(), StatusCode::SERVICE_UNAVAILABLE);
+    app.prepare_credentials(false)?;
+    app.listen(proxy.endpoint());
+    app.recover();
+    app.auto_connect(true, false);
+    drop(restart);
+    let providers = field(&current, "/model_providers")?;
     for name in ["custom", "ai-cove"] {
         let provider = providers.get(name).ok_or("missing provider")?;
         let base = field(provider, "/base_url")?.as_str().ok_or("url")?;
@@ -472,6 +496,8 @@ experimental_bearer_token = "PROXY_MANAGED"
         );
     }
     assert!(!fs::read_to_string(&path)?.contains("sk-codex-saved"));
+    app.disconnect(Agent::Codex)?;
+    assert_eq!(retry().await?.status(), StatusCode::UNAUTHORIZED);
     app.shutdown()?;
     assert_eq!(read()?, original);
     proxy.stop().await;
