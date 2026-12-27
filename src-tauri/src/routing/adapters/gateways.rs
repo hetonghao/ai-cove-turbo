@@ -6,7 +6,35 @@ use super::{
 };
 use crate::cc_switch::providers::is_claude_safe_model_id;
 
+// CC Switch 4.0.63 agy_config.rs:445–481. An enabled administrator
+// gateway takes precedence over a per-user gateway or a Google login.
+pub(super) fn admin_gateway_enabled() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    let path = if cfg!(target_os = "macos") {
+        std::path::PathBuf::from("/Library/Application Support/Antigravity/admin_settings.json")
+    } else if cfg!(windows) {
+        std::env::var_os("ProgramData")
+            .map_or_else(
+                || std::path::PathBuf::from(r"C:\ProgramData"),
+                std::path::PathBuf::from,
+            )
+            .join("Antigravity/admin_settings.json")
+    } else {
+        std::path::PathBuf::from("/etc/antigravity/admin_settings.json")
+    };
+    crate::routing::read_json::<Value>(&path)
+        .ok()
+        .flatten()
+        .and_then(|doc| doc.pointer("/gateway/enabled").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
 pub(super) fn agy(s: &Selection, doc: &mut Document, base: &str, token: &str) -> Result<()> {
+    if !doc.exporting && admin_gateway_enabled() {
+        return Err("Antigravity 正在使用管理员设置的网关，请保留系统配置。".into());
+    }
     let chosen = s.model(
         s.default_id
             .as_deref()

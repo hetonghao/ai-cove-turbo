@@ -109,11 +109,11 @@ async function upstreamHarness({ aiCove = true } = {}) {
   };
 }
 
-test("实时页的上游入口只导航，不直接改写地址或认证", async () => {
+test("实时页的 AI Cove 地址导航到运行偏好，保留原认证", async () => {
   const harness = await upstreamHarness();
   harness.click(harness.elements.trigger);
-  assert.equal(harness.view(), "upstreams");
-  assert.equal(harness.calls.some(call => /set_api_key|set_upstream_override|persist_api_key|save_upstream/.test(call.command)), false);
+  assert.equal(harness.view(), "settings");
+  assert.equal(harness.calls.some(call => /set_cove_key|set_agent_mode|save_upstream/.test(call.command)), false);
 });
 
 test("非 AI Cove 上游显示标记，AI Cove 上游不显示标记", async () => {

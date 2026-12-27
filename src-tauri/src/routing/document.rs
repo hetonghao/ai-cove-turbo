@@ -257,6 +257,8 @@ fn protected(key: &[String]) -> bool {
             k.as_str(),
             "apiKey"
                 | "api_key"
+                | "env_key"
+                | "apiKeyEnv"
                 | "gateway"
                 | "inferenceGatewayApiKey"
                 | "inferenceGatewayBaseUrl"
@@ -298,9 +300,36 @@ fn read_toml(item: &toml_edit::Item) -> Value {
     Value::Null
 }
 fn at<'a>(doc: &'a Value, path: &[String]) -> Option<&'a Value> {
-    path.iter().try_fold(doc, |node, k| node.get(k))
+    path.iter().try_fold(doc, |node, k| {
+        if let Some(items) = node.as_array() {
+            return items
+                .iter()
+                .find(|row| row.get("id").is_some_and(|id| id == k));
+        }
+        node.get(k)
+    })
 }
 fn apply(doc: &mut Value, path: &Path, keys: &[String], value: Option<Value>) -> Result<()> {
+    // Pi can override baseUrl per model. Identify the element by model ID so
+    // reordering models does not redirect or restore a different entry.
+    if let [group, provider, models, id, field] = keys
+        && group == "providers"
+        && models == "models"
+        && let Some(rows) = doc
+            .get_mut(group)
+            .and_then(|v| v.get_mut(provider))
+            .and_then(|v| v.get_mut(models))
+            .and_then(Value::as_array_mut)
+    {
+        let mut matches = rows
+            .iter_mut()
+            .filter(|row| row.get("id").is_some_and(|v| v == id));
+        let row = matches.next().ok_or("Pi 模型已移除，请重新检测")?;
+        if matches.next().is_some() {
+            return Err("Pi 模型 ID 重复，已保留原配置".into());
+        }
+        return apply(row, path, std::slice::from_ref(field), value);
+    }
     let mut edits = JsonPatch::default();
     let key = KeyPath(keys.to_vec());
     if let Some(value) = value {

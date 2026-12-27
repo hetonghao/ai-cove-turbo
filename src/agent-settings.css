@@ -27,18 +27,8 @@
 .rt-card [hidden],
 .rt-dialog [hidden],
 .rt-card[hidden],
-[data-routing-catalog][hidden],
-[data-codex-catalog][hidden] {
+[data-routing-catalog][hidden] {
   display: none !important;
-}
-[data-codex-catalog] {
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-}
-.rt-back {
-  align-self: flex-start;
-  margin-bottom: 12px;
 }
 .rt-header,
 .rt-dialog form > header,
@@ -65,11 +55,6 @@
 }
 .rt-header {
   flex-wrap: wrap;
-}
-.rt-header .eyebrow {
-  color: var(--rt-action);
-  font: 600 10px var(--font-mono);
-  letter-spacing: 0.14em;
 }
 .rt-card h2,
 .rt-dialog h2 {
@@ -224,7 +209,7 @@
   color: var(--rt-muted);
   border-radius: 6px;
   background: var(--turbo-accent-soft);
-  font-size: 0.6875rem;
+  font-size: var(--turbo-type-status);
   padding: 4px 8px;
   overflow-wrap: anywhere;
 }
@@ -459,7 +444,7 @@
   align-self: flex-start;
 }
 .rt-live-filter {
-  font-size: 0.6875rem;
+  font-size: var(--turbo-type-status);
   min-height: 28px;
   padding: 4px 6px;
 }
@@ -640,4 +625,268 @@
 .rt-provider b {
   font-weight: 600;
   font-size: var(--turbo-model-editor-value);
+}
+
+.b-key-heading,
+.rt-key,
+.rt-mode,
+.rt-model-detail,
+.rt-name .rt-model-summary,
+.rt-setup-clients,
+.rt-setup-clients > div,
+.rt-setup-form footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.b-key-heading {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.b-key-heading h2 {
+  margin-top: 0;
+}
+.b-key-heading p {
+  margin: 6px 0 0;
+  font-size: var(--turbo-type-status);
+  line-height: 1.5;
+  color: var(--b-muted);
+}
+.rt-key {
+  gap: 6px;
+}
+.rt-key svg,
+.rt-close svg,
+.rt-model-summary svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.rt-key:focus-visible {
+  outline: 2px solid var(--rt-action);
+  outline-offset: 3px;
+}
+.rt-close {
+  display: grid;
+  place-items: center;
+}
+.rt-mode {
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--turbo-radius-md);
+  border: 1px solid var(--rt-edge);
+  background: var(--rt-bg);
+}
+.rt-mode button {
+  padding: 6px 10px;
+  font: 500 var(--turbo-type-status) / 1.4 var(--font-sans);
+  border-radius: var(--turbo-radius-sm);
+  color: var(--rt-muted);
+  white-space: nowrap;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+.rt-mode button[aria-pressed="true"] {
+  font-weight: 650;
+  color: var(--turbo-ink);
+  background: color-mix(in srgb, var(--turbo-ink) 12%, var(--rt-bg));
+  opacity: 1;
+  -webkit-text-fill-color: currentColor;
+  cursor: default;
+}
+.rt-mode button[data-rt="managed"][aria-pressed="true"] {
+  background: var(--turbo-accent-ring);
+  color: var(--rt-action);
+}
+.rt-mode button:hover:enabled {
+  background: var(--turbo-accent-soft);
+  color: var(--turbo-ink);
+}
+.rt-mode button:disabled:not([aria-pressed="true"]) {
+  opacity: 0.55;
+  cursor: default;
+}
+.rt-agent > .rt-line {
+  gap: 14px;
+}
+.rt-agent .rt-line .rt-name {
+  min-width: min(240px, 72%);
+  gap: 2px;
+}
+.rt-agent .rt-actions {
+  gap: 12px;
+}
+.rt-agent .rt-key {
+  justify-content: center;
+  min-width: 94px;
+}
+.rt-name .rt-model-summary {
+  gap: 3px;
+  justify-self: start;
+  padding: 1px 0;
+  min-width: 0;
+  max-width: 100%;
+  cursor: pointer;
+  text-align: start;
+  background: transparent;
+  border: 0;
+  font: 500 var(--turbo-type-status) / 1.55 var(--font-sans);
+  color: var(--rt-action);
+}
+.rt-model-summary svg {
+  width: 13px;
+}
+.rt-model-summary:hover span {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.rt-model-summary small {
+  margin-left: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 400;
+}
+.rt-model-detail {
+  padding-block: 3px;
+}
+.rt-dialog .rt-model-detail code {
+  color: var(--turbo-ink);
+}
+.rt-model-detail small {
+  margin-inline-start: auto;
+  white-space: nowrap;
+}
+.rt-paths {
+  border-top: 1px solid var(--rt-edge);
+  padding-block: 12px;
+}
+.rt-paths code {
+  display: block;
+}
+.rt-maintenance {
+  padding: 12px 0;
+  font-size: var(--turbo-type-status);
+  color: var(--b-muted);
+}
+.rt-maintenance summary {
+  cursor: pointer;
+  margin-bottom: 10px;
+}
+.b-config-page:has([data-cove-setup]:not([hidden]))
+  > :is(.b-config-page__header, .b-config-view, .rt-notice) {
+  display: none;
+}
+.rt-setup {
+  max-width: 552px;
+  margin: auto;
+  padding: clamp(24px, 4vw, 40px);
+  max-height: 100%;
+}
+.rt-setup-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.rt-setup-form > img {
+  border-radius: 12px;
+}
+.rt-setup h2 {
+  margin: 20px 0 8px;
+  font-size: 1.5rem;
+}
+.rt-setup p {
+  margin: 0;
+  color: var(--rt-muted);
+  line-height: 1.65;
+  text-wrap: pretty;
+}
+.rt-setup label {
+  margin-top: 24px;
+  font-weight: 600;
+}
+.rt-card .rt-setup-form input[type="password"] {
+  width: 100%;
+  min-height: 42px;
+  margin: 8px 0;
+  padding: 9px 12px;
+}
+.rt-setup small,
+.rt-setup-clients {
+  font-size: var(--turbo-type-status);
+}
+.rt-setup-clients {
+  margin: 22px 0;
+  padding-block: 16px;
+  gap: 12px;
+  border-block: 1px solid var(--rt-edge);
+}
+.rt-setup-clients > div {
+  gap: 6px;
+}
+.rt-setup-clients img {
+  width: 20px;
+  height: 20px;
+}
+.rt-setup-form footer {
+  justify-content: flex-end;
+  gap: 12px;
+  margin-block: 6px 12px;
+}
+.rt-setup-form footer + small {
+  text-align: end;
+}
+.rt-setup [aria-busy="true"] {
+  cursor: progress;
+}
+.rt-setup input::placeholder,
+.rt-dialog input::placeholder {
+  color: var(--rt-muted);
+}
+@media (max-width: 810px) {
+  .rt-agent .rt-line {
+    display: grid;
+    grid-template-columns: 26px minmax(0, 1fr);
+    gap: 9px 12px;
+  }
+  .rt-agent .rt-actions {
+    grid-column: 2 / -1;
+    gap: 8px;
+  }
+  .rt-agent .rt-line .rt-name {
+    min-width: 0;
+  }
+  .rt-key {
+    justify-self: start;
+  }
+}
+@media (max-width: 510px) {
+  .rt-agent .rt-actions {
+    grid-column: 1 / -1;
+    gap: 4px;
+    justify-content: space-between;
+  }
+  .rt-mode button {
+    padding-inline: 6px;
+  }
+  .rt-agent .rt-key {
+    min-width: 32px;
+  }
+  .rt-agent .rt-key span {
+    display: none;
+  }
+  .rt-setup-clients {
+    flex-wrap: wrap;
+  }
+  .rt-setup-form footer {
+    flex-wrap: wrap-reverse;
+  }
+  .rt-target .rt-name > small {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }

@@ -1,4 +1,4 @@
-use super::{Result, digest, read_json, save_json};
+use super::{Result, adapters::Agent, digest, read_json, save_json};
 use axum::http::{HeaderMap, HeaderValue, header};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -108,6 +108,7 @@ pub(crate) enum Auth {
     Anthropic,
     Google,
 }
+#[cfg(test)]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct NewUpstream {
@@ -125,18 +126,32 @@ pub(crate) struct Upstream {
     pub root: String,
     pub auth: Auth,
     pub credential_version: Option<String>,
+    #[serde(skip)]
+    pub owner: Option<Agent>,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
 }
 
 impl Upstream {
+    pub(super) fn scope(&self) -> String {
+        self.owner.map_or_else(
+            || self.id.clone(),
+            |agent| format!("{}@{}", self.id, agent.id()),
+        )
+    }
     fn credential_id(&self) -> Result<String> {
         let version = self
             .credential_version
             .as_deref()
-            .ok_or("请先在上游设置中保存 API 密钥")?;
+            .ok_or("请先设置 AI Cove 全局密钥或智能体专属密钥")?;
         Ok(digest(
-            format!("{}\0{}\0{:?}\0{version}", self.id, self.root, self.auth).as_bytes(),
+            format!(
+                "{}\0{}\0{:?}\0{version}",
+                self.scope(),
+                self.root,
+                self.auth
+            )
+            .as_bytes(),
         ))
     }
     pub(super) fn headers(&self, vault: &Vault) -> Result<HeaderMap> {
@@ -169,6 +184,10 @@ impl Upstream {
 pub(super) struct Upstreams {
     schema_version: u32,
     pub items: Vec<Upstream>,
+    #[serde(default)]
+    pub agent_keys: BTreeMap<Agent, String>,
+    #[serde(default)]
+    pub key_choices: std::collections::BTreeSet<Agent>,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
 }
@@ -214,6 +233,8 @@ impl Upstreams {
     pub(super) const fn empty() -> Self {
         Self {
             schema_version: 1,
+            agent_keys: BTreeMap::new(),
+            key_choices: std::collections::BTreeSet::new(),
             items: Vec::new(),
             extra: BTreeMap::new(),
         }
@@ -228,16 +249,20 @@ impl Upstreams {
                 if !seen.insert(&source.id)
                     || source.id.is_empty()
                     || normalize_root(&source.root)? != source.root
-                    || (source.id == PRESET && !source.is_preset())
+                    || (source.id == PRESET && (!source.is_preset() || source.auth != Auth::Bearer))
                 {
                     return Err("上游地址已变化，需重新授权".into());
                 }
             }
+            sources.get(PRESET)?;
             return Ok(sources);
         }
         Ok(Self {
             schema_version: 1,
+            agent_keys: BTreeMap::new(),
+            key_choices: std::collections::BTreeSet::new(),
             items: vec![Upstream {
+                owner: None,
                 id: PRESET.into(),
                 name: "AI Cove".into(),
                 root: normalize_root(crate::config::AI_COVE_UPSTREAM)?,
@@ -258,6 +283,75 @@ impl Upstreams {
         }
         Ok(())
     }
+    pub(super) fn effective(&self, id: &str, agent: Option<Agent>) -> Result<Upstream> {
+        let mut source = self.get(id)?.clone();
+        if id == PRESET
+            && let Some(app) = agent
+            && let Some(version) = self.agent_keys.get(&app)
+        {
+            source.credential_version = Some(version.clone());
+            source.owner = Some(app);
+        }
+        Ok(source)
+    }
+
+    pub(super) fn set_key(
+        &mut self,
+        path: &Path,
+        vault: &Vault,
+        agent: Option<Agent>,
+        key: Option<&str>,
+        user_choice: bool,
+    ) -> Result<()> {
+        self.check_current(path)?;
+        let key = key.map(str::trim);
+        if let Some(value) = key
+            && (value.is_empty()
+                || value.len() > 2048
+                || value.starts_with(LOCAL_PREFIX)
+                || !value.bytes().all(|c| c.is_ascii_graphic()))
+        {
+            return Err("请输入有效的 AI Cove API 密钥".into());
+        }
+        let previous = self.effective(PRESET, agent)?;
+        let mut next = self.clone();
+        let version = key.map(|_| random_id()).transpose()?;
+        if let Some(app) = agent {
+            if user_choice {
+                next.key_choices.insert(app);
+            }
+            if let Some(v) = version {
+                next.agent_keys.insert(app, v);
+            } else {
+                next.agent_keys.remove(&app);
+            }
+        } else {
+            next.items
+                .iter_mut()
+                .find(|item| item.id == PRESET)
+                .ok_or("缺少 AI Cove 设置")?
+                .credential_version = version;
+        }
+        let replacement = next.effective(PRESET, agent)?;
+        let new_ref = key.map(|_| replacement.credential_id()).transpose()?;
+        if let (Some(id), Some(value)) = (&new_ref, key) {
+            vault.set(id, value)?;
+        }
+        if let Err(error) = save_json(path, &next) {
+            if let Some(id) = new_ref {
+                let _ = vault.remove(&id);
+            }
+            return Err(error);
+        }
+        *self = next;
+        if previous.owner == agent
+            && let Ok(id) = previous.credential_id()
+        {
+            let _ = vault.remove(&id);
+        }
+        Ok(())
+    }
+    #[cfg(test)]
     pub(super) fn remove(&mut self, path: &Path, vault: &Vault, id: &str) -> Result<()> {
         if self.get(id)?.is_preset() {
             return Err("AI Cove 是内置上游，可单独撤销密钥".into());
@@ -275,6 +369,7 @@ impl Upstreams {
             .find(|u| u.id == id)
             .ok_or_else(|| "未找到该上游，请重新选择".into())
     }
+    #[cfg(test)]
     pub(crate) fn save(
         &mut self,
         path: &Path,
@@ -306,6 +401,7 @@ impl Upstreams {
             None => random_id()?,
         };
         let mut source = Upstream {
+            owner: None,
             id: id.clone(),
             name: name.to_owned(),
             root,
@@ -332,6 +428,7 @@ impl Upstreams {
         }
         Ok(id)
     }
+    #[cfg(test)]
     pub(crate) fn revoke(&mut self, path: &Path, vault: &Vault, id: &str) -> Result<()> {
         self.check_current(path)?;
         let mut next = self.clone();

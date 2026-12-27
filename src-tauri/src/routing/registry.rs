@@ -21,6 +21,8 @@ pub(crate) struct Binding {
     pub version: String,
     pub source: Upstream,
     pub websockets: bool,
+    pub native: bool,
+    pub passthrough: bool,
     pub models: BTreeMap<String, ApiFormat>,
     pub genai_models: Vec<serde_json::Value>,
     vault: Arc<Vault>,
@@ -50,6 +52,8 @@ impl Binding {
             target_id: selection.id(),
             agent: selection.agent,
             websockets: selection.websockets,
+            native: selection.native,
+            passthrough: selection.native && token.is_empty(),
             version,
             source,
             genai_models: selection.genai_model_list(),
@@ -75,6 +79,9 @@ impl Binding {
         if !self.active.load(Ordering::Acquire) {
             return Err(());
         }
+        if self.passthrough {
+            return Ok(HeaderMap::new());
+        }
         let binding = Arc::clone(self);
         let result =
             tokio::task::spawn_blocking(move || binding.source.headers(&binding.vault)).await;
@@ -88,12 +95,22 @@ impl Binding {
         Err(())
     }
     pub(crate) fn accepts(&self, token: &str) -> bool {
+        if self.passthrough {
+            return self.active.load(Ordering::Acquire)
+                && !token.is_empty()
+                && !token.contains(LOCAL_PREFIX);
+        }
         self.active.load(Ordering::Acquire)
             && token.starts_with(LOCAL_PREFIX)
             && digest(token.as_bytes()) == self.token_digest
     }
     pub(crate) fn allows(&self, model: &str, api: ApiFormat) -> bool {
-        self.active.load(Ordering::Acquire) && self.models.get(model) == Some(&api)
+        self.active.load(Ordering::Acquire)
+            && (if self.native {
+                api.native_value(self.agent).is_some() && api.accepts_model(model)
+            } else {
+                self.models.get(model) == Some(&api)
+            })
     }
     // A new binding starts with an empty continuation history. Keep only identifiers
     // for successful turns, with bounded memory and no response text on disk.
@@ -157,7 +174,7 @@ impl Registry {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         entries.retain(|_, item| {
-            if item.source.id == source {
+            if item.source.scope() == source {
                 item.active.store(false, Ordering::Release);
                 false
             } else {

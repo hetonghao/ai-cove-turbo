@@ -229,3 +229,98 @@ async fn wire_matrix_rejects_cross_protocol_and_replay() -> TestResult {
     }
     f.finish([1, 0]).await
 }
+
+#[tokio::test]
+async fn native_proxy_forwards_original_auth_then_uses_scoped_key_without_leaks() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let router=Router::new().fallback(move |uri:Uri,headers:HeaderMap|{
+        let _=tx.send((uri.path().to_owned(),headers.get("authorization").and_then(|h|h.to_str().ok()).unwrap_or("").to_owned()));
+        async {axum::Json(json!({"id":"chat-result","object":"chat.completion","model":"writer","choices":[]}))}
+    });
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let mut manager = prepared(temp.path())?;
+    manager.point_to_fixture(addr, true)?;
+    let metrics = Arc::new(Metrics::default());
+    let proxy = proxy::start_proxy_with_routes(
+        ProxyOptions {
+            upstream: format!("http://{addr}/v1").parse()?,
+            compression_enabled: Arc::new(AtomicBool::new(false)),
+            websocket_enabled: Arc::new(AtomicBool::new(false)),
+            ai_cove_private_websocket_zstd: false,
+            metrics: metrics.clone(),
+            listen_port: 0,
+        },
+        ModelPolicyStore::automatic(temp.path().join("policy")),
+        None,
+        manager.registry.clone(),
+    )
+    .await?;
+    manager.listen(proxy.endpoint());
+    let path = temp.path().join(".pi/agent/models.json");
+    let initial = json!({"providers":{"cove":{"api":"openai-completions","baseUrl":"https://api.ai-cove.com/v1","apiKey":"sk-pi-test-credential","models":[{"id":"writer"}]}}});
+    crate::routing::save_json(&path, &initial)?;
+    manager.auto_connect(false, false);
+    let client = reqwest::Client::new();
+    let read = || -> TestResult<Value> {
+        let data: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        Ok(data.pointer("/providers/cove").ok_or("cove")?.clone())
+    };
+    for key in [
+        "sk-pi-test-credential",
+        "sk-override-test",
+        "fake-upstream-secret",
+    ] {
+        let config = read()?;
+        let base = config
+            .get("baseUrl")
+            .and_then(Value::as_str)
+            .ok_or("base")?;
+        assert!(base.starts_with("http://127.0.0.1:") && base.ends_with("/t/pi-native/v1"));
+        let secret = config.get("apiKey").and_then(Value::as_str).ok_or("key")?;
+        let response = client
+            .post(format!("{base}/chat/completions"))
+            .bearer_auth(secret)
+            .body(json!({"model":"writer","messages":[]}).to_string())
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            rx.recv().await,
+            Some(("/v1/chat/completions".to_owned(), format!("Bearer {key}")))
+        );
+        let list = client
+            .get(format!("{base}/models"))
+            .bearer_auth(secret)
+            .send()
+            .await?;
+        assert_eq!(list.status(), StatusCode::OK);
+        assert_eq!(
+            rx.recv().await,
+            Some(("/v1/models".to_owned(), format!("Bearer {key}")))
+        );
+        if key.starts_with("sk-pi") {
+            manager.set_key(Some(Agent::Pi), Some("sk-override-test"))?;
+        } else if key.starts_with("sk-override") {
+            manager.set_key(Some(Agent::Pi), None)?;
+        } else {
+            manager.disconnect(Agent::Pi)?;
+        }
+        let stale = client
+            .get(format!("{base}/models"))
+            .bearer_auth(secret)
+            .send()
+            .await?;
+        assert_eq!(stale.status(), StatusCode::UNAUTHORIZED);
+        assert!(rx.try_recv().is_err());
+    }
+    assert_eq!(crate::routing::read_json::<Value>(&path)?, Some(initial));
+    manager.shutdown()?;
+    proxy.stop().await;
+    server.abort();
+    Ok(())
+}

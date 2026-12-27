@@ -72,15 +72,17 @@ pub(super) fn resolve(state: &mut ProxyState, request: &mut AxumRequest) -> Resu
             || request.method() != Method::GET
             || !binding.websockets
             || !binding.source.is_preset()
-            || !binding
-                .models
-                .values()
-                .any(|f| *f == ApiFormat::OpenAiResponses)
+            || !binding.native
+                && !binding
+                    .models
+                    .values()
+                    .any(|f| *f == ApiFormat::OpenAiResponses)
         {
             return Err(WRONG_ENDPOINT);
         }
     } else if !(request.method() == Method::GET
-        && (path == "/v1/models" || (path == "/v1beta/models" && !binding.genai_models.is_empty()))
+        && (path == "/v1/models"
+            || (path == "/v1beta/models" && (binding.native || !binding.genai_models.is_empty())))
         || request.method() == Method::POST && path_format(&path).is_some())
     {
         return Err(WRONG_ENDPOINT);
@@ -110,8 +112,10 @@ pub(super) fn resolve(state: &mut ProxyState, request: &mut AxumRequest) -> Resu
         header::ACCEPT_ENCODING,
         header::HeaderValue::from_static("identity"),
     );
-    for key in CREDENTIALS {
-        headers.remove(key);
+    if !binding.passthrough {
+        for key in CREDENTIALS {
+            headers.remove(key);
+        }
     }
     for key in [
         "proxy-authorization",
@@ -179,6 +183,9 @@ pub(super) fn validate(
     let Some(binding) = &state.binding else {
         return Ok(());
     };
+    if binding.native && matches!(path, "/v1/models" | "/v1beta/models") {
+        return Ok(());
+    }
     let (api, from_path) = path_format(path).ok_or(WRONG_ENDPOINT)?;
     let envelope = serde_json::from_slice::<Envelope>(body).map_err(|_| WRONG_ENDPOINT)?;
     if envelope.model.as_deref() != model.as_deref() {

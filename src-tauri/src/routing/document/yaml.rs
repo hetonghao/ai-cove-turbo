@@ -64,6 +64,11 @@ impl YamlFile {
             return Err("DeepSeek Harness 凭据文件版本无法识别".into());
         }
         let mut result = serde_json::Map::new();
+        if self == Self::Mcode
+            && let Some(value) = native.get("defaultModel").and_then(Yaml::as_str)
+        {
+            result.insert("defaultModel".into(), json!(value));
+        }
         let field = self.section();
         if let Some(section) = native.get(field).filter(|v| !v.is_null()) {
             let value = serde_json::to_value(section).map_err(|_| INVALID)?;

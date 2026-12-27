@@ -1352,12 +1352,14 @@ async fn proxy_request(
         request.headers_mut().extend(headers);
     }
     if let Some(binding) = &state.binding
+        && !binding.native
         && request.method() == Method::GET
         && request.uri().path() == "/v1beta/models"
     {
         return axum::Json(serde_json::json!({"models":binding.genai_models})).into_response();
     }
     if let Some(binding) = &state.binding
+        && !binding.native
         && request.method() == Method::GET
         && request.uri().path() == "/v1/models"
     {

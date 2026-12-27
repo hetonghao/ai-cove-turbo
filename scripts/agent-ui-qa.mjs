@@ -7,7 +7,7 @@ import { chromium } from "playwright";
 import { install, exercise } from "../tests/e2e/routing-ui.mjs";
 
 const mode = process.argv[2] ?? "assignment";
-assert.ok(["shell", "shell-conflict", "assignment", "conflict"].includes(mode));
+assert.ok(["shell", "shell-conflict", "assignment", "conflict", "setup", "modes"].includes(mode));
 const root = await realpath(fileURLToPath(new URL("../src/", import.meta.url)));
 const evidence = path.resolve(process.env.E || ".omo/evidence/agent-routing", mode);
 await mkdir(evidence, { recursive: true });

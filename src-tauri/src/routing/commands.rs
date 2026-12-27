@@ -1,5 +1,5 @@
 use super::{
-    Candidate, Discovery, NewUpstream, Result,
+    Agent, Candidate, Discovery, PRESET, Result,
     application::{Preview, Request, State},
 };
 use crate::runtime::AppRuntime;
@@ -9,16 +9,14 @@ use std::sync::Arc;
 type Runtime<'a> = tauri::State<'a, Arc<AppRuntime>>;
 
 #[tauri::command]
-pub(crate) async fn get_routing_state(runtime: Runtime<'_>) -> Result<State> {
-    runtime.with_routing(|m| Ok(m.refresh())).await
-}
-#[tauri::command]
-pub(crate) async fn list_client_providers(
-    runtime: Runtime<'_>,
-    agent: super::adapters::Agent,
-) -> Result<Vec<super::adapters::ProviderSummary>> {
+pub(crate) async fn get_routing_state(runtime: Runtime<'_>, rescan: Option<bool>) -> Result<State> {
     runtime
-        .with_routing(move |m| m.client_providers(agent))
+        .with_routing(move |m| {
+            if rescan == Some(true) {
+                m.rescan();
+            }
+            Ok(m.refresh())
+        })
         .await
 }
 #[tauri::command]
@@ -27,24 +25,41 @@ pub(crate) async fn save_visible_agents(
     visible: crate::cc_switch::apps::VisibleApps,
 ) -> Result<()> {
     runtime
-        .with_routing(move |m| m.save_visible_agents(&visible))
+        .with_routing(move |m| {
+            m.save_visible_agents(&visible)?;
+            m.rescan();
+            Ok(())
+        })
         .await
 }
 #[tauri::command]
-pub(crate) async fn save_upstream(runtime: Runtime<'_>, input: NewUpstream) -> Result<String> {
-    runtime.with_routing(move |m| m.save_upstream(input)).await
+pub(crate) async fn set_agent_mode(
+    runtime: Runtime<'_>,
+    agent: Agent,
+    managed: bool,
+) -> Result<()> {
+    runtime.set_agent_mode(agent, managed).await
 }
 #[tauri::command]
-pub(crate) async fn remove_upstream(runtime: Runtime<'_>, id: String) -> Result<()> {
-    runtime.with_routing(move |m| m.remove_upstream(&id)).await
+pub(crate) async fn set_cove_key(
+    runtime: Runtime<'_>,
+    agent: Option<Agent>,
+    api_key: Option<String>,
+) -> Result<()> {
+    runtime
+        .with_routing(move |m| m.set_key(agent, api_key.as_deref()))
+        .await
 }
 #[tauri::command]
-pub(crate) async fn revoke_credential(runtime: Runtime<'_>, id: String) -> Result<()> {
-    runtime.with_routing(move |m| m.revoke(&id)).await
+pub(crate) async fn finish_setup(runtime: Runtime<'_>) -> Result<()> {
+    runtime.with_routing(|m| m.finish_setup()).await
 }
 #[tauri::command]
-pub(crate) async fn discover_models(runtime: Runtime<'_>, id: String) -> Result<Discovery> {
-    let (source, headers, seq) = runtime.with_routing(move |m| m.discovery(&id)).await?;
+pub(crate) async fn discover_models(
+    runtime: Runtime<'_>,
+    agent: Option<Agent>,
+) -> Result<Discovery> {
+    let (source, headers, seq) = runtime.with_routing(move |m| m.discover_for(agent)).await?;
     let result = super::discover(&source, headers).await;
     runtime
         .with_routing(move |m| m.finish_discovery(&source, &seq, result))
@@ -56,12 +71,18 @@ pub(crate) async fn save_candidates(
     revision: u64,
     models: Vec<Candidate>,
 ) -> Result<()> {
+    if models.iter().any(|m| m.upstream_id != PRESET) {
+        return Err("模型候选仅支持 AI Cove".into());
+    }
     runtime
         .with_routing(move |m| m.save_candidates(revision, models))
         .await
 }
 #[tauri::command]
 pub(crate) async fn preview_application(runtime: Runtime<'_>, request: Request) -> Result<Preview> {
+    if request.upstream_id != PRESET {
+        return Err("仅支持 AI Cove".into());
+    }
     runtime.with_routing(move |m| m.preview(&request)).await
 }
 #[tauri::command]
@@ -73,6 +94,9 @@ pub(crate) async fn export_application(
     runtime: Runtime<'_>,
     request: Request,
 ) -> Result<Vec<Value>> {
+    if request.upstream_id != PRESET {
+        return Err("仅支持 AI Cove".into());
+    }
     runtime.with_routing(move |m| m.export(&request)).await
 }
 #[tauri::command]

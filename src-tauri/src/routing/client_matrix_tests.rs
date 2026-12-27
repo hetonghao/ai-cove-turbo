@@ -373,10 +373,10 @@ fn releasing_one_provider_keeps_other_accounts_and_shared_native_fields() -> Res
         app.listen("http://127.0.0.1:34910/v1");
         app.resume();
         assert!(
-            app.registry.find(&b).is_some(),
-            "{agent:?} resume {}",
-            json!(app.state())["problems"]
+            app.registry.find(&b).is_none(),
+            "{agent:?} resumed a legacy upstream"
         );
+        assert!(app.retry(&b).is_err());
         app.release(&b)?;
         for (path, _) in files {
             if path.ends_with("headless/cordis.patch.yml") {
@@ -559,5 +559,91 @@ fn buddy_allow_lists_and_external_models_survive_reordering() -> Result<()> {
         assert_eq!(restored["unknown"], true);
         assert!(!restored.to_string().contains(LOCAL_PREFIX));
     }
+    Ok(())
+}
+
+#[test]
+fn auto_recognition_and_upgrade_round_trip_all_native_protocols() -> Result<()> {
+    use ApiFormat::{Anthropic, GeminiNative, OpenAiChat, OpenAiResponses};
+    let mut scenarios = 0;
+    let mut errors = Vec::new();
+    for agent in Agent::ALL {
+        for api in [Anthropic, GeminiNative, OpenAiChat, OpenAiResponses] {
+            if api.native_value(agent).is_none() {
+                continue;
+            }
+            let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let home = tmp.path();
+            let mut app = fixture(home)?;
+            let req = test_request(&app, agent, api)?;
+            let mut run = || -> Result<()> {
+                let exported = app.export(&req)?;
+                for fragment in &exported {
+                    let text = fragment
+                        .get("content")
+                        .ok_or("fixture content")?
+                        .as_str()
+                        .ok_or("content")?
+                        .replace("http://127.0.0.1:34910", "https://api.ai-cove.com")
+                        .replace("YOUR_API_KEY", "sk-stub-credential");
+                    write(
+                        home,
+                        fragment
+                            .get("path")
+                            .ok_or("fixture path")?
+                            .as_str()
+                            .ok_or("file")?,
+                        &text,
+                    )?;
+                }
+                let read = || {
+                    agent
+                        .native_documents(home, true)
+                        .map(|docs| docs.into_iter().map(|d| d.value).collect::<Vec<_>>())
+                };
+                let original = read()?;
+                let scan = agent.inspection(home, "http://127.0.0.1:34910", false)?;
+                if !scan
+                    .providers
+                    .iter()
+                    .any(|provider| provider.formats.values().any(|f| *f == api))
+                {
+                    return Err("model/protocol not recognized".into());
+                }
+                app.auto_connect(false, false);
+                if !app.native_active(agent) {
+                    return Err(format!(
+                        "auto failed {}",
+                        json!(app.state()).get("problems").ok_or("problems")?
+                    ));
+                }
+                let scan = agent.inspection(home, "http://127.0.0.1:34910", false)?;
+                if scan.providers.is_empty()
+                    || scan
+                        .providers
+                        .iter()
+                        .any(|p| p.route != Some(crate::routing::adapters::Route::Turbo))
+                {
+                    return Err("address not updated".into());
+                }
+                app.set_key(Some(agent), Some("sk-replacement-test"))?;
+                let route = app.registry.find(&agent.native_id()).ok_or("route")?;
+                if route.passthrough {
+                    return Err("agent credential not selected".into());
+                }
+                app.shutdown()?;
+                if read()? != original {
+                    return Err("client settings did not round trip".into());
+                }
+                Ok(())
+            };
+            if let Err(error) = run() {
+                errors.push(format!("{agent:?} {api:?} {error}"));
+            }
+            scenarios += 1;
+        }
+    }
+    assert_eq!(scenarios, 47);
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
     Ok(())
 }

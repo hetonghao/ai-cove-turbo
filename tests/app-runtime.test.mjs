@@ -214,12 +214,12 @@ async function catalogHarness({ context, failSave = false, failDiscovery = false
   const repairControl = element({ action: "repair-model-catalog" });
   repairControl.hidden = true;
   repairControl.closest = (selector) => selector === "[data-action]" ? repairControl : null;
-  const configViewButtons = ["settings", "catalog", "agents", "upstreams", "skills"].map((configView) => {
+  const configViewButtons = ["settings", "catalog", "agents", "skills"].map((configView) => {
     const target = element({ configView });
     target.closest = (selector) => selector === '[data-config-view][role="tab"]' || selector === "[data-config-view]" ? target : null;
     return target;
   });
-  const configViewPanels = ["settings", "catalog", "agents", "upstreams", "skills"].map((configView) => {
+  const configViewPanels = ["settings", "catalog", "agents", "skills"].map((configView) => {
     const panel = motionElement({ configViewPanel: configView });
     const rows = Array.from({ length: 8 }, () => motionElement());
     panel.clientWidth = 980;
@@ -543,7 +543,7 @@ async function catalogHarness({ context, failSave = false, failDiscovery = false
 }
 
 test("进入配置页即激活 Skills 加载，无需选中 Skills 标签", async () => {
-  for (const initialConfigView of ["settings", "catalog", "agents", "upstreams", "skills"]) {
+  for (const initialConfigView of ["settings", "catalog", "agents", "skills"]) {
     const harness = await catalogHarness({ initialConfigView });
     assert.equal(harness.skillsActive(), true, initialConfigView);
     harness.setHidden(true);
@@ -577,8 +577,6 @@ test("配置工作区通过顶部 Tab 切换并同步 URL 与键盘状态", asyn
   harness.keydownConfig("End");
   assert.equal(harness.configView(), "skills");
   harness.keydownConfig("ArrowLeft");
-  assert.equal(harness.configView(), "upstreams");
-  harness.keydownConfig("ArrowLeft");
   assert.equal(harness.configView(), "agents");
   harness.keydownConfig("ArrowLeft");
   assert.equal(harness.configView(), "catalog");
@@ -598,7 +596,7 @@ test("配置面板切换可中断，同一标签和状态刷新不重播动画",
   harness.keydownConfig("ArrowLeft");
   assert.equal(skills[0].cancelled, true);
   assert.ok(rows.every((animation) => animation.cancelled));
-  assert.equal(harness.configView(), "upstreams");
+  assert.equal(harness.configView(), "agents");
   harness.selectConfigView("catalog");
   assert.match(catalog[0].keyframes[0].transform, /translate3d\(-76px, 0, -64px\) rotateY\(-5deg\)/);
 
@@ -744,7 +742,7 @@ test("禁用删除按钮使用标准 data-tooltip 而不是原生 title", async 
   assert.match(css, /\.b-model-row__delete-hint\[data-tooltip\]::after/);
   assert.match(css, /\.b-model-row__delete-hint\[data-tooltip\]:hover::after/);
   assert.match(css, /\.b-model-row__delete-hint\[data-tooltip\]:focus-visible::after/);
-  assert.match(html, /data-model-catalog-list/);
+  assert.match(html, /data-routing-catalog/);
 });
 
 test("模型候选区将根目录来源和读取生命周期收进信息提示", async () => {

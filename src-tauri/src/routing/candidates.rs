@@ -16,6 +16,7 @@ pub(crate) struct Candidate {
     pub upstream_id: String,
     pub raw_model_id: String,
     pub display_name: String,
+    pub description: String,
     pub api_format: Option<ApiFormat>,
     pub advertised_formats: Vec<String>,
     pub context_window: Option<u64>,
@@ -67,7 +68,8 @@ impl Candidate {
                 .get("supports_parallel_tool_calls")
                 .and_then(Value::as_bool),
             source: source.to_owned(),
-            ..Self::default()
+            description: text("description").unwrap_or_default(),
+            extra: BTreeMap::new(),
         }
     }
     fn id(upstream: &str, id: &str) -> String {
@@ -195,6 +197,35 @@ impl Catalog {
         }
         save_json(path, &book)?;
         Ok(book)
+    }
+    // Candidates are preferences, not authorization. Keep the user's list even
+    // if it came from an old source. Never retarget a live binding or its key.
+    pub(super) fn unified(self, path: &Path) -> Result<Self> {
+        if self.models.iter().all(|m| m.upstream_id == super::PRESET) {
+            return Ok(self);
+        }
+        let mut seen = self
+            .models
+            .iter()
+            .filter(|m| m.upstream_id == super::PRESET)
+            .map(|m| m.raw_model_id.clone())
+            .collect::<HashSet<_>>();
+        let mut models = Vec::new();
+        for mut model in self.models.clone() {
+            if model.upstream_id != super::PRESET {
+                if !seen.insert(model.raw_model_id.clone()) {
+                    continue;
+                }
+                super::PRESET.clone_into(&mut model.upstream_id);
+                model.advertised_formats.clear();
+            }
+            models.push(model);
+        }
+        let backup = path.with_file_name("candidates.before-ai-cove.json");
+        if !backup.exists() {
+            save_json(&backup, &self)?;
+        }
+        self.replace(path, self.revision, models)
     }
     pub(super) fn check_current(&self, path: &Path) -> Result<()> {
         if read_json::<Self>(path)?.as_ref() != Some(self) {

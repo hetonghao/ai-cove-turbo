@@ -24,11 +24,13 @@ test("桌面壳按实时、统计、配置三页承载观测与控制", async ()
 
   // Then: 实时、统计和配置页可访问，业务控制仍只出现在配置页。
   assert.equal((html.match(/data-tab="/g) ?? []).length, 3);
-  assert.equal(tabs.length, 8);
+  assert.equal(tabs.length, 7);
   assert.match(configPanel, /data-config-view="agents"/);
-  assert.match(configPanel, /data-config-view="upstreams"/);
+  assert.doesNotMatch(configPanel, /data-config-view="upstreams"|data-routing-upstreams/);
+  assert.match(configPanel,/data-global-key-status/);
+  assert.match(configPanel,/data-cove-setup/);
   assert.match(statisticsPanel, /data-filter="agent"/);
-  assert.match(statisticsPanel, /data-filter="upstream"/);
+  assert.doesNotMatch(statisticsPanel, /data-filter="upstream"/);
   assert.match(html, /data-tab="live"/);
   assert.match(html, /data-tab="statistics"/);
   assert.match(html, /data-tab="config"/);
@@ -269,7 +271,7 @@ test("Tauri 前端通过约定命令读取和修改真实状态", async () => {
   assert.match(app, /"set-ai-cove-upstream": \["set_ai_cove_upstream"\]/);
 });
 
-test("模型目录页面保留 Codex 可见性语义并提供稳定拖拽保存", async () => {
+test("模型候选共用一份清单和编辑表单，保留紧凑行、拖拽和独立应用流程", async () => {
   const html = await readFile(new URL("index.html", sourceUrl), "utf8");
   const css = await readFile(new URL("styles.css", sourceUrl), "utf8");
   const app = await readFile(new URL("app.js", sourceUrl), "utf8");
@@ -284,35 +286,22 @@ test("模型目录页面保留 Codex 可见性语义并提供稳定拖拽保存"
   assert.match(configPanel, /aria-selected="false"[^>]*data-config-view="catalog"/);
   assert.match(configPanel, /data-config-view-panel="settings"/);
   assert.match(configPanel, /data-config-view-panel="catalog"[^>]*hidden/);
-  assert.match(configPanel, /data-model-catalog-list/);
-  assert.doesNotMatch(configPanel, /data-model-catalog-root-meta/);
+  const routing = await readFile(new URL("agent-settings.js",sourceUrl),"utf8");
+  assert.equal((configPanel.match(/data-routing-catalog/g) || []).length, 1);
+  assert.doesNotMatch(configPanel + routing,/data-codex-catalog|Codex 目录设置|data-model-catalog-list/);
+  assert.doesNotMatch(globalSettings, /data-routing-catalog/);
   assert.match(configPanel, /b-model-catalog b-model-catalog--wide/);
-  assert.doesNotMatch(globalSettings, /data-model-catalog-list/);
-  assert.match(configPanel, /data-model-catalog-info/);
-  assert.match(configPanel, /选择显示给 Codex 的模型，拖动调整优先级。/);
-  assert.match(configPanel, /data-action="save-model-settings"[^>]*disabled/);
-  assert.match(configPanel, /data-action="undo-model-settings"[^>]*disabled/);
   assert.match(configPanel, /data-model-catalog-restart/);
   assert.match(configPanel, /data-model-catalog-actions[^>]*hidden/);
-  assert.match(configPanel, /data-model-catalog-draft-actions[^>]*hidden/);
-  assert.match(configPanel, /class="c-route-reset-popover c-model-delete-popover turbo-tilt-bubble" data-model-delete-popover/);
-  assert.match(configPanel, /data-model-delete-popover data-tilt-glare="true"/);
-  assert.doesNotMatch(configPanel, /data-model-delete-popover[\s\S]*?turbo-update-bubble__tail/);
-  assert.match(configPanel, /class="turbo-bubble-action turbo-bubble-action--danger"[^>]*data-action="confirm-model-delete"/);
-  assert.doesNotMatch(app, /已删除，需要重启 Codex 后生效/);
-  assert.match(configPanel, /data-action="cancel-model-delete"/);
-  assert.match(configPanel, /data-action="confirm-model-delete"/);
-  assert.match(app, /Codex 新版本已删除此模型，建议用户删除/);
-  assert.match(app, /此模型为 Codex 预设模型，暂不支持删除/);
-  assert.match(app, /modelRootPresence/);
-  assert.match(app, /disabled aria-disabled="true"/);
-  assert.match(css, /\.b-model-row__root-status\s*\{[\s\S]*?color:\s*var\(--turbo-danger\);/);
-  assert.match(css, /\.b-model-row__delete:disabled\s*\{[\s\S]*?cursor:\s*not-allowed;[\s\S]*?opacity:\s*0\.45;/);
-  assert.doesNotMatch(configPanel, /同步根目录|手动同步/);
-  assert.match(configPanel, /data-action="save-model-settings"[^>]*disabled hidden/);
-  assert.match(configPanel, /data-action="undo-model-settings"[^>]*disabled hidden/);
   assert.match(configPanel, /data-action="restart-codex"[^>]*data-catalog-restart/);
-  assert.match(app, /data-model-visibility-toggle/);
+  assert.match(routing, /data-rt="start-pick"/);
+  assert.match(routing, /拖动调整优先级/);
+  assert.match(routing, /list.move\(state.catalog.models/);
+  assert.match(routing, /case "remove"/);
+  assert.match(routing, /只从候选清单移除/);
+  assert.match(app, /data-rt="copy"/);
+  assert.match(app, /data-rt="edit"/);
+  assert.doesNotMatch(routing, /data-model-visibility-toggle/);
   assert.match(app, /data-model-drag-handle/);
   assert.match(app, /b-model-row__actions/);
   assert.match(app, /catalog\?\.path \|\| "~\/\.codex\/model-catalogs\/ai_cove_turbo\.json"/);
@@ -397,10 +386,14 @@ test("模型目录支持上游发现、编辑向导与完整能力字段", async
 
   // When: 检查前端和原生命令是否暴露完整闭环。
   // Then: 用户能发现、创建、编辑、复制模型，并配置上下文与 reasoning。
-  assert.match(html, /data-action="discover-models"/);
-  assert.match(html, /data-model-discovery-filter/);
-  assert.match(css, /\.b-model-discovery__filter/);
-  assert.match(html, /data-action="import-all-models"/);
+  const routing = await readFile(new URL("agent-settings.js", sourceUrl), "utf8");
+  assert.match(routing, /data-rt="discover"/);
+  assert.match(routing, /data-find/);
+  assert.match(routing, /discover_models/);
+  assert.match(routing, /openModelEditor\(model/);
+  assert.match(css, /\.b-model-editor__field/);
+  assert.equal((html.match(/data-model-editor-form/g)||[]).length,1);
+  assert.match(html, /name="apiFormat"/);
   assert.match(html, /data-model-editor/);
   assert.match(html, /data-model-field="context-window"/);
   assert.doesNotMatch(html, /data-model-field="max-context-window"/);
@@ -438,19 +431,14 @@ test("模型目录支持上游发现、编辑向导与完整能力字段", async
   assert.match(rust, /CatalogModelUpdate/);
 });
 
-test("模型发现支持单项导入并保护已存在模型", async () => {
-  const html = await readFile(new URL("index.html", sourceUrl), "utf8");
-  const app = await readFile(new URL("app.js", sourceUrl), "utf8");
-
-  assert.match(app, /importDiscoveredModels\(importButton\.dataset\.modelImport\)/);
-  assert.match(app, /data-model-import=/);
-  assert.match(app, /escapeHtml\(model\.slug\)/);
-  assert.match(app, /data-existing="true"/);
-  assert.match(app, /!existing\.has\(slug\)/);
-  assert.match(html, /disabled data-action="import-all-models"/);
-  assert.match(html, /data-model-select-all/);
-  assert.match(app, /editorTouchedFields/);
-  assert.match(app, /result\.fieldSources\[field\] = changed/);
+test("从 AI Cove 发现模型使用已保存的密钥并保护已有候选", async () => {
+  const routing = await readFile(new URL("agent-settings.js",sourceUrl),"utf8");
+  assert.match(routing,/name="credential"/);
+  assert.doesNotMatch(routing,/name="upstream"|name="baseUrl"|save_upstream|remove_upstream/);
+  assert.match(routing,/list.same\(row, m\)/);
+  assert.match(routing,/exists \? "disabled"/);
+  assert.match(routing,/results.filter/);
+  assert.match(routing,/list.add/);
 });
 
 test("模型编辑器收敛为必需字段与高级配置", async () => {

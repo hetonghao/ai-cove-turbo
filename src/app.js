@@ -313,6 +313,7 @@
   let discoveryRequest = 0;
   const selectedModelIds = new Set();
   let discoveryQuery = "";
+  let candidateSave = null;
   let editorDraft = null;
   let editorMode = "create";
   let editorOriginal = null;
@@ -328,7 +329,7 @@
     return "live";
   }
 
-  const CONFIG_VIEWS = ["settings", "catalog", "agents", "upstreams", "skills"];
+  const CONFIG_VIEWS = ["settings", "catalog", "agents", "skills"];
 
   function readConfigView() {
     const requestedView = new URL(window.location.href).searchParams.get("view");
@@ -506,6 +507,7 @@
     if (state.codexState === "assigned") return "已写入";
     const labels = {
       active: "已生效",
+      direct: "原生直连",
       healthy: "已生效",
       managed: "已生效",
       starting: "检查中",
@@ -521,7 +523,7 @@
   }
 
   function configReady() {
-    return ["active", "healthy", "managed"].includes(String(state.configState).toLowerCase());
+    return ["active", "healthy", "managed", "direct"].includes(String(state.configState).toLowerCase());
   }
 
   function formatVerification() {
@@ -596,6 +598,7 @@
     if (!configReady()) return "等待 Turbo 完成配置";
     const codex = String(state.codexState).toLowerCase();
     const pending = {
+      direct: "Codex 正在使用原生直连",
       checking: "正在检查 Codex 状态",
       assigned: "请在智能体中查看 Codex 的验证状态",
       restart_required: "需要重启 Codex 才会生效",
@@ -861,6 +864,7 @@
       restarting: "正在重启",
       waiting_request: "等待请求",
       active: "已生效",
+      direct: "原生直连",
       restart_failed: "重启失败",
     };
     return labels[String(state.codexState).toLowerCase()] ?? "待确认";
@@ -868,6 +872,7 @@
 
   function codexStatus() {
     const codex = String(state.codexState).toLowerCase();
+    if (codex === "direct") return "disabled";
     if (codex === "active") return "verified";
     if (codex === "restart_required") return "required";
     if (codex === "restart_failed") return "blocked";
@@ -1224,8 +1229,7 @@
       }
     });
     const showDraftActions = dirtyModelSettings && !modelSettingsBusy;
-    const catalog = $("[data-codex-catalog] .b-model-catalog");
-    if (catalog) catalog.dataset.dirty = String(showDraftActions);
+
     const draftActions = $("[data-model-catalog-draft-actions]");
     if (draftActions) draftActions.hidden = !showDraftActions;
     const catalogActions = $("[data-model-catalog-actions]");
@@ -1546,7 +1550,9 @@
   function renderModelCatalog(force = false) {
     const catalog = state.catalog ?? desktopStatus.catalog;
     renderContextNotice(catalog);
-    if (editorDraft && $("[data-model-editor]")?.open) renderWindowPreview(editorContext().values);
+    if (editorDraft && !candidateSave && $("[data-model-editor]")?.open) renderWindowPreview(editorContext().values);
+    const maintenance = $("[data-codex-maintenance]");
+    if (maintenance) maintenance.hidden = !routing?.canMaintainCodex?.() || !(catalog.problem || catalog.context?.requiresChoice || Object.values(catalog.differenceCounts || {}).some(Boolean));
     const info = $("[data-model-catalog-info]");
     const list = $("[data-model-catalog-list]");
     const message = $("[data-model-catalog-message]");
@@ -1751,6 +1757,10 @@
   }
 
   function editorContext() {
+    if (candidateSave) {
+      const raw = modelEditorElement('[data-model-field="context-window"]')?.value;
+      return { cap: null, capped: false, values: { contextWindow: raw ? Number(raw) : null } };
+    }
     const cap = codexContextLimit(modelEditorElement('[data-model-field="slug"]')?.value.trim());
     const value = Number(modelEditorElement('[data-model-field="context-window"]')?.value);
     const edited = editorTouchedFields.has("contextWindow");
@@ -1798,6 +1808,19 @@
     if (!field) return;
     const { cap, capped, values } = editorContext();
     const { contextWindow } = values;
+    if (candidateSave) {
+      all("[data-model-context-preset]").forEach((button) => {
+        button.setAttribute("aria-pressed", String(Number(button.dataset.modelContextPreset) === contextWindow));
+      });
+      field.min = "1";
+      field.max = "";
+      field.required = false;
+      const help = modelEditorElement("#model-context-help");
+      if (help) help.textContent = "留空时沿用智能体的默认窗口。";
+      const save = modelEditorElement('[data-model-editor-action="save"]');
+      if (save) save.textContent = "保存候选";
+      return;
+    }
     renderWindowPreview(values);
     const minimum = contextMinimum(cap);
     field.max = cap === null ? "" : String(cap);
@@ -1845,7 +1868,8 @@
     select.innerHTML = values.length
       ? values.map((effort) => '<option value="' + escapeHtml(effort) + '">' + escapeHtml(effort) + "</option>").join("")
       : '<option value="">待确认</option>';
-    select.value = values.includes(current) ? current : values[0] || "";
+    if (candidateSave && values.length) select.innerHTML = '<option value="">跟随智能体</option>' + select.innerHTML;
+    select.value = values.includes(current) ? current : candidateSave ? "" : values[0] || "";
   }
 
   function renderEditorEffortOptions() {
@@ -1869,6 +1893,10 @@
     syncEditorName();
     setEditorField("description", editorDraft.description || "");
     setEditorField("context-window", editorDraft.contextWindow);
+    if (candidateSave) {
+      setEditorField("apiFormat", editorDraft.apiFormat);
+      setEditorField("inputs", (editorDraft.inputModalities || []).join(", "));
+    }
     renderEditorEffortOptions();
     syncEditorReasoningOptions();
     const slugField = modelEditorElement('[data-model-field="slug"]');
@@ -1883,7 +1911,8 @@
     ["slug", "displayName", "description", "contextWindow", "supportedReasoningLevels", "defaultReasoningLevel"].forEach((field) => {
       const source = modelEditorElement('[data-model-source-for="' + field + '"]');
       if (!source) return;
-      const value = editorDraft.fieldSources?.[field] || "模板";
+      const value = editorDraft.fieldSources?.[field] || (candidateSave ? "" : "模板");
+      if (!value) {source.textContent = ""; return;}
       source.textContent = "来源：" + value;
       source.dataset.source = value;
     });
@@ -1937,8 +1966,9 @@
     ], 680);
   }
 
-  function openModelEditor(model, mode, sourceSlug = "") {
-    const draftKey = `${mode}:${sourceSlug || model?.slug || "new"}`;
+  function openModelEditor(model, mode, sourceSlug = "", onCandidateSave = null) {
+    candidateSave = onCandidateSave;
+    const draftKey = `${candidateSave ? "candidate" : "model"}:${mode}:${sourceSlug || model?.slug || "new"}`;
     const reuseDraft = editorDraftKey === draftKey && editorDraftDirty();
     editorMode = mode;
     if (!reuseDraft) {
@@ -1956,6 +1986,7 @@
       : mode === "edit" ? "模型 ID 固定。需要更换 ID 时，可以复制模型。" : "只需填写上游的模型 ID，其他设置可稍后调整。";
     const dialog = $("[data-model-editor]");
     dialog.dataset.mode = mode;
+    if (candidateSave && summary) summary.textContent = mode === "copy" ? "输入新的模型 ID，其余设置沿用原候选。" : "端点决定模型的请求协议。保存后可应用到不同智能体。";
     if (!reuseDraft) {
       renderModelEditor();
       clearEditorError();
@@ -1988,12 +2019,17 @@
       ...editorDraft,
       slug,
       displayName: String(read("displayName")?.value || "").trim() || slug,
-      description: String(read("description")?.value || "").trim() || (editorMode === "edit" ? "" : `Codex 模型 ${slug}`),
+      description: String(read("description")?.value || "").trim() || (candidateSave || editorMode === "edit" ? "" : `Codex 模型 ${slug}`),
       visibility: editorMode === "edit" ? editorOriginal?.visibility || "list" : "list",
       ...editorContext().values,
       defaultReasoningLevel: effort || null,
       supportedReasoningLevels,
     };
+    if (candidateSave) {
+      result.apiFormat = read("apiFormat")?.value || null;
+      result.inputModalities = [...new Set(String(read("inputs")?.value || "").split(/[,，]/).map(v => v.trim()).filter(Boolean))];
+      return result;
+    }
     result.fieldSources = { ...(editorDraft.fieldSources || {}) };
     const presentationFields = new Set(["slug", "displayName", "description", "visibility"]);
     const arrayFields = new Set(["inputModalities", "supportedReasoningLevels", "serviceTiers", "experimentalSupportedTools"]);
@@ -2014,6 +2050,12 @@
   function validateModelEditor(model) {
     if (!model.slug) return { field: "slug", message: "请填写上游提供的模型 ID。" };
     if (editorMode !== "edit" && /\s/.test(model.slug)) return { field: "slug", message: "请去掉模型 ID 中的空格。" };
+    if (candidateSave) {
+      const field = modelEditorElement('[data-model-field="context-window"]');
+      if (field?.validity?.badInput || (model.contextWindow !== null && (!Number.isSafeInteger(model.contextWindow) || model.contextWindow < 1)))
+        return { field: "context-window", message: "请填写正整数，或留空使用默认窗口。" };
+      return null;
+    }
     if (editorMode !== "edit" && state.catalog.models.some((candidate) => candidate.slug === model.slug)) {
       return { field: "slug", message: "模型 ID 已存在，请换一个 ID 或在列表中编辑该模型。" };
     }
@@ -2126,7 +2168,7 @@
 
   async function saveModelEditor() {
     if (pendingAction || !editorDraft) return;
-    if (state.catalog?.problem) {
+    if (!candidateSave && state.catalog?.problem) {
       $("[data-model-editor-error]").textContent = state.catalog.problem.message;
       return;
     }
@@ -2149,8 +2191,10 @@
     const saveButton = modelEditorElement('[data-model-editor-action="save"]');
     if (saveButton) saveButton.textContent = "正在保存…";
     try {
-      await persistModelEntry(model);
+      if (candidateSave) await candidateSave(model);
+      else await persistModelEntry(model);
     } catch (saveError) {
+      if (candidateSave) {error.textContent = saveError?.message || String(saveError); return;}
       showModelSaveError(error, "模型未能保存，请检查设置后重试。", saveError);
       return;
     } finally {
@@ -2163,6 +2207,7 @@
     editorOriginal = null;
     editorTouchedFields = new Set();
     editorDraftKey = "";
+    if (candidateSave) {candidateSave = null;return;}
     revealSavedModel(model.slug, `${editorMode === "edit" ? "已保存" : "已添加"} ${model.displayName}。`);
   }
 
@@ -3618,10 +3663,9 @@
     const transport = $('[data-filter="transport"]')?.value ?? "all";
     const result = $('[data-filter="result"]')?.value ?? "all";
     const agent = $('[data-filter="agent"]')?.value || 'all';
-    const source = $('[data-filter="upstream"]')?.value || 'all';
-    const windowsForFilter = agent === 'all' && source === 'all' ? state.trafficWindows : state.trafficWindows.map(w => ({
+    const windowsForFilter = agent === 'all' ? state.trafficWindows : state.trafficWindows.map(w => ({
       ...w, buckets: w.buckets.map(b => ({...b, series: b.series.filter(item =>
-        (agent === 'all' || (item.agent || 'manual') === agent) && (source === 'all' || item.upstreamId === source))}))
+        (item.agent || 'manual') === agent)}))
     }));
     const chart = telemetry.selectWindow(windowsForFilter, range);
     const buckets = chart?.buckets ?? [];
@@ -3642,7 +3686,7 @@
     const transportLabel = transport === "all" ? "全部方式" : transport === "WS" ? "WebSocket" : "HTTP";
     const resultLabel = result === "all" ? "全部结果" : result === "success" ? "成功" : result === "fallback" ? "回退" : "失败";
     const summary = $("[data-stats-summary]");
-    if (summary) summary.textContent = [RANGE_LABELS[range] ?? RANGE_LABELS[1440], transportLabel, resultLabel, agent === 'all' ? '' : window.TurboAgents?.names[agent] || '手工与旧版', source === 'all' ? '' : routing?.sourceName(source)].filter(Boolean).join(' / ');
+    if (summary) summary.textContent = [RANGE_LABELS[range] ?? RANGE_LABELS[1440], transportLabel, resultLabel, agent === 'all' ? '' : window.TurboAgents?.names[agent] || '手工与旧版'].filter(Boolean).join(' / ');
     const granularity = $("[data-stat-granularity]");
     if (granularity) granularity.textContent = telemetry.granularityLabel(chart?.bucketSeconds ?? 3_600);
 
@@ -4399,7 +4443,7 @@
         renderState();
       },
     });
-    routing = window.TurboAgents?.bind({ invoke, candidateRow, navigate(view) {
+    routing = window.TurboAgents?.bind({ invoke, candidateRow, openModelEditor, navigate(view) {
       selectTab("config");
       selectConfigView(view, { focus:true });
     }});
@@ -4462,7 +4506,8 @@
       }
       if (event.target.closest?.("[data-upstream-trigger]")) {
         selectTab("config");
-        selectConfigView("upstreams", {focus:true});
+        selectConfigView("settings", {focus:true});
+        $("[data-global-key-status]")?.closest?.("button")?.focus?.();
         return;
       }
       const dialogClose = event.target.closest?.("[data-model-dialog-close]");

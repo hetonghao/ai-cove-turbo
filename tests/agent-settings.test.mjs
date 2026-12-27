@@ -2,10 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
-const { requestsFor, verification } = require("../src/agent-settings.js");
+const { requestsFor, verification, nativeModels, isManaged } = require("../src/agent-settings.js");
 const rows = [
-  { candidateId: "writer", upstreamId: "one" },
-  { candidateId: "reviewer", upstreamId: "one" },
+  { candidateId: "writer", upstreamId: "ai-cove" },
+  { candidateId: "reviewer", upstreamId: "ai-cove" },
 ];
 
 test("agent_diff_has_per_target_controls", () => {
@@ -19,7 +19,10 @@ test("agent_diff_has_per_target_controls", () => {
   assert.equal(result[1].overrides.writer, "openai_chat");
   assert.equal(result[0].overrides, undefined);
   assert.equal(result[1].revision, 5);
-  assert.throws(() => requestsFor([...rows, { upstreamId: "two" }], 5, [{ agent: "pi" }]), /同一上游/);
+  assert.throws(
+    () => requestsFor([...rows, { upstreamId: "two" }], 5, [{ agent: "pi" }]),
+    /只能应用 AI Cove/,
+  );
 });
 
 test("agent_conflict_prevents_hidden_write and false verification", () => {
@@ -74,4 +77,37 @@ test("a completed WebSocket turn verifies only its assigned protocol and version
   ]) {
     assert.equal(verification(target, [{ ...event, ...changed }]).matched, 0);
   }
+});
+
+test("已配置的模型按 ID 去重，协议不一致时保留待确认", () => {
+  const app = {
+    id: "pi",
+    native: {
+      providers: [
+        { route: "direct", models: ["a", "b"], formats: { a: "openai_responses", b: "anthropic" } },
+        { route: "turbo", models: ["a", "c"], formats: { a: "openai_chat" } },
+      ],
+    },
+  };
+  assert.deepEqual(
+    nativeModels(app).map(({ rawModelId, apiFormat }) => [rawModelId, apiFormat]),
+    [
+      ["a", null],
+      ["b", "anthropic"],
+      ["c", null],
+    ],
+  );
+  assert.equal(isManaged(app, []), true);
+  assert.equal(isManaged({ id: "agy", native: { officialLogin: true, providers: [] } }, []), false);
+  assert.equal(
+    isManaged({ id: "pi", detected: true }, [{ active: false, selection: { agent: "pi" } }]),
+    false,
+  );
+  assert.equal(isManaged({ id: "pi" }, [{ active: true, selection: { agent: "pi" } }]), true);
+});
+
+test("密钥暂停后仍可切回原生直连，恢复文件后才显示直连", () => {
+  const route = { selection: { agent: "pi" }, active: false, attached: true };
+  assert.equal(isManaged({ id: "pi" }, [route]), true);
+  assert.equal(isManaged({ id: "pi" }, [{ ...route, attached: false }]), false);
 });

@@ -43,7 +43,7 @@ export function install(mode) {
     paths: paths[id],
     installed: installed.includes(id),
     detected: installed.includes(id),
-    visible: mode !== "shell" || installed.includes(id),
+    visible: !["shell", "modes", "setup"].includes(mode) || installed.includes(id),
     icon: (id === "claude-desktop" ? "claude" : id) + (["hermes", "zcode"].includes(id) ? ".png" : ".svg"),
     formats: ["codex", "grokbuild"].includes(id)
       ? ["openai_responses"]
@@ -80,16 +80,63 @@ export function install(mode) {
     targets: [],
     problems: {},
     endpoint: "http://127.0.0.1:44175",
-    upstreams: [
-      {
-        id: "ai-cove",
-        name: "AI Cove",
-        root: "https://api.ai-cove.com",
-        auth: "bearer",
-        credentialVersion: "v",
-      },
-    ],
+    globalKey: mode !== "setup",
+    setupRequired: mode === "setup",
   };
+  for (const app of agents) {
+    app.keySource = routing.globalKey ? "global" : "none";
+    const provider = (name, models, route = "turbo", profiles = []) => ({
+      name,
+      models: Object.keys(models),
+      formats: models,
+      profiles,
+      route,
+    });
+    if (app.id === "agy") app.native = { officialLogin: true, providers: [] };
+    if (mode !== "shell" && mode !== "modes") continue;
+    if (app.id === "codex")
+      app.native = {
+        defaultModel: "gpt-6.3-astra",
+        providers: [
+          provider("AI Cove", {
+            "gpt-6.3-astra": "openai_responses",
+            "gpt-6.2-sol": "openai_responses",
+            "gpt-6.1-terra": "openai_responses",
+            "gpt-6-luna": "openai_responses",
+          }),
+        ],
+      };
+    if (app.id === "pi")
+      app.native = {
+        defaultModel: "writer",
+        providers: [provider("AI Cove", { writer: "openai_responses", reviewer: "openai_chat" })],
+      };
+    if (app.id === "mcode") {
+      app.keyImported = true;
+      app.keySource = "agent";
+      app.native = {
+        defaultModel: "hy4-flash",
+        providers: [
+          provider(
+            "AI Cove",
+            { "hy4-flash": "openai_chat", "deepseek-v4.1-flash": "openai_responses" },
+            "direct",
+          ),
+        ],
+      };
+    }
+    if (app.id === "dsh")
+      app.native = {
+        providers: [
+          provider("AI Cove", { writer: "openai_responses", reviewer: "openai_chat" }, "turbo", [
+            "web",
+            "desktop",
+          ]),
+          provider("AI Cove Anthropic", { "claude-sonnet-4-5": "anthropic" }, "turbo", ["web", "desktop"]),
+          provider("Local", { writer: "openai_responses" }, "turbo", ["acp"]),
+        ],
+      };
+  }
   const tickets = new Map();
   const calls = [];
   window.agentTest = { calls, routing };
@@ -108,22 +155,27 @@ export function install(mode) {
           };
         if (command === "get_skills") return { skills: [] };
         if (command === "get_routing_state") return structuredClone(routing);
-        if (command === "list_client_providers") {
-          return [
-            {
-              name: "AI Cove",
-              origin: "https://api.ai-cove.com",
-              models: ["writer", "reviewer"],
-              profiles: ["web", "desktop"],
-            },
-            {
-              name: "AI Cove Anthropic",
-              origin: "https://api.ai-cove.com",
-              models: ["claude-sonnet-4-5"],
-              profiles: ["web", "desktop"],
-            },
-            { name: "Local", origin: "http://127.0.0.1:44175", models: ["writer"], profiles: ["acp"] },
-          ];
+        if (command === "set_agent_mode") {
+          const client = agents.find((a) => a.id === args.agent);
+          for (const row of client.native.providers) row.route = args.managed ? "turbo" : "direct";
+          return;
+        }
+        if (command === "finish_setup") {
+          routing.setupRequired = false;
+          return;
+        }
+        if (command === "set_cove_key") {
+          if (mode === "conflict") throw Error("系统凭据库不可用");
+          if (args.agent) {
+            const app = agents.find((a) => a.id === args.agent);
+            app.keySource = args.apiKey ? "agent" : routing.globalKey ? "global" : "none";
+            app.keyImported = false;
+          } else {
+            routing.globalKey = Boolean(args.apiKey);
+            for (const app of agents.filter((a) => a.keySource !== "agent"))
+              app.keySource = routing.globalKey ? "global" : "none";
+          }
+          return;
         }
         if (command === "save_visible_agents") {
           if (!Object.values(args.visible).some(Boolean)) throw Error("请至少保留一个智能体");
@@ -137,7 +189,6 @@ export function install(mode) {
           catalog.models = args.models.map((m) => ({ ...m, candidateId: m.candidateId || m.rawModelId }));
           return;
         }
-        if (command === "save_upstream") throw Error("系统凭据库不可用");
         if (command === "preview_application") {
           const r = args.request;
           if (r.agent === "codex") {
@@ -165,7 +216,7 @@ export function install(mode) {
               model: m.rawModelId,
               apiFormat: m.apiFormat,
               url:
-                routing.upstreams[0].root +
+                "https://api.ai-cove.com" +
                 (m.apiFormat === "openai_responses" ? "/v1/responses" : "/v1/chat/completions"),
             })),
             warnings: [],
@@ -193,6 +244,98 @@ export async function exercise(page, mode, snap) {
   const role = (role, name) => page.getByRole(role, { name, exact: true });
   const button = (name) => role("button", name);
   const dialog = page.getByRole("dialog");
+  const noOverflow = async () =>
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+  if (mode === "setup") {
+    const setup = page.locator("[data-cove-setup]");
+    await setup.waitFor();
+    assert.equal(await page.locator("[data-config-view-panel]:visible").count(), 0);
+    await noOverflow();
+    await snap("first-run");
+    await setup.locator("input").fill("mock-setup-only");
+    await button("先用原生直连").click();
+    await setup.waitFor({ state: "hidden" });
+    assert.equal(await setup.locator("input").inputValue(), "");
+    assert.equal(await page.evaluate(() => window.agentTest.calls.includes("set_cove_key")), false);
+    await snap("preferences");
+    await page.reload();
+    await setup.waitFor();
+    await setup.locator("input").fill("mock-setup-only");
+    await button("保存并选择模型").click();
+    await dialog.locator("[data-rt=fetch]").waitFor();
+    assert.equal(await setup.locator("input").inputValue(), "");
+    assert.equal(await page.evaluate(() => window.agentTest.routing.globalKey), true);
+    assert.equal(await page.evaluate(() => window.agentTest.calls.includes("apply_application")), false);
+    await button("获取列表").click();
+    await dialog.locator("[name=incoming][value=editor]").check();
+    await button("加入候选").click();
+    await page.locator('[data-candidate="editor"]').waitFor();
+    return;
+  }
+  if (mode === "modes") {
+    assert.equal(await page.locator('[data-config-view="upstreams"]').count(), 0);
+    await page.locator('[data-config-view="settings"][role=tab]').click();
+    await button("设置 AI Cove 全局密钥").click();
+    await snap("key");
+    await dialog.locator("[name=apiKey]").fill("demo-global");
+    await button("保存密钥").click();
+    await dialog.waitFor({ state: "hidden" });
+    await page.locator('[data-config-view="agents"][role=tab]').click();
+    const agy = page.locator("[data-client=agy]");
+    assert.match(await agy.innerText(), /Google 官方登录/);
+    assert.equal(await agy.locator("[data-rt=direct]").getAttribute("aria-pressed"), "true");
+    await agy.locator("[data-rt=managed]").click();
+    await dialog.getByText(/Google 官方登录/).waitFor();
+    await button("取消").click();
+    assert.equal(await page.evaluate(() => window.agentTest.calls.includes("set_agent_mode")), false);
+    const mcode = page.locator('[data-client="mcode"]');
+    await mcode.locator("[data-rt=key]").click();
+    await dialog.getByText(/迁入专属密钥/).waitFor();
+    await snap("agent-key");
+    await button("改用全局密钥").click();
+    await button("改用全局密钥").click();
+    await dialog.waitFor({ state: "hidden" });
+    assert.equal(
+      await page.evaluate(() => window.agentTest.routing.agents.find((a) => a.id === "mcode").keySource),
+      "global",
+    );
+    await mcode.locator("[data-rt=key]").click();
+    await dialog.locator("[name=apiKey]").fill("demo-per-agent");
+    await button("保存密钥").click();
+    await mcode.locator('[data-rt=key][aria-label*="专属密钥"]').waitFor();
+    await mcode.locator("[data-rt=managed]").click();
+    await button("开启 Turbo 接管").click();
+    await mcode.locator('[data-rt=managed][aria-pressed="true"]').waitFor();
+    await mcode.locator("[data-rt=direct]").click();
+    await snap("direct");
+    await button("切回原生直连").click();
+    await mcode.locator('[data-rt=direct][aria-pressed="true"]').waitFor();
+    await mcode.locator("[data-rt=providers]").click();
+    await button("加入 2 个新候选").click();
+    await dialog.waitFor({ state: "hidden" });
+    await page.locator('[data-config-view="catalog"][role=tab]').click();
+    const model = page.locator('[data-candidate="hy4-flash"]');
+    await model.locator("[data-rt=edit]").click();
+    assert.equal(await dialog.locator("[name=apiFormat]").inputValue(), "openai_chat");
+    await dialog.locator('[data-model-context-preset="256000"]').click();
+    await dialog.locator('[data-model-effort="high"]').check();
+    await dialog.locator('[data-model-field="reasoning-effort"]').selectOption("high");
+    await button("撤销修改").click();
+    assert.equal(await dialog.locator("[name=contextWindow]").inputValue(), "");
+    await dialog.locator("[name=contextWindow]").fill("64000");
+    await dialog.locator('[data-model-effort="high"]').check();
+    await dialog.locator('[data-model-field="reasoning-effort"]').selectOption("high");
+    await noOverflow();
+    await button("保存候选").click();
+    await dialog.waitFor({ state: "hidden" });
+    const edited = await page.evaluate(() =>
+      window.agentTest.routing.catalog.models.find((m) => m.rawModelId === "hy4-flash"),
+    );
+    assert.equal(edited.contextWindow, 64000);
+    assert.equal(edited.reasoning, "high");
+    assert.deepEqual(edited.reasoningLevels, ["high"]);
+    return;
+  }
   await page.locator('[data-candidate="writer"]').waitFor();
   const catalog = page.locator("[data-routing-catalog]");
   const writer = catalog.locator('[data-candidate="writer"]');
@@ -363,10 +506,10 @@ export async function exercise(page, mode, snap) {
     assert.equal(await page.evaluate(() => window.agentTest.routing.targets.length), 1);
     await snap("conflict");
     await page.keyboard.press("Escape");
-    await page.locator('[data-config-view="upstreams"][role=tab]').click();
-    await button("更换密钥").click();
+    await page.locator('[data-config-view="settings"][role=tab]').click();
+    await button("设置 AI Cove 全局密钥").click();
     await dialog.locator("[name=apiKey]").fill("mock-only");
-    await button("保存并授权").click();
+    await button("保存密钥").click();
     await dialog.getByText(/系统凭据库不可用/).waitFor();
     assert.equal(await dialog.locator("[name=apiKey]").inputValue(), "");
     await snap("locked");
@@ -414,7 +557,7 @@ export async function exercise(page, mode, snap) {
   await page.waitForFunction(() => window.agentTest.routing.targets.length === 1);
   assert.equal(await page.evaluate(() => window.agentTest.routing.targets[0].id), "opencode");
   await page.locator('[data-config-view="catalog"][role=tab]').click();
-  await button("Codex 目录设置").click();
-  await button("← 返回模型候选").click();
+  assert.equal(await button("Codex 目录设置").count(), 0);
+  assert.equal(await page.locator("[data-model-editor-form]").count(), 1);
   await page.locator('[data-candidate="writer"]').waitFor();
 }

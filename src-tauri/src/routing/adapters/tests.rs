@@ -21,6 +21,7 @@ fn sample(agent: Agent) -> Result<Selection> {
         models.push(model);
     }
     Ok(Selection {
+        native: false,
         catalog_options: vec![],
         websockets: false,
         agent,

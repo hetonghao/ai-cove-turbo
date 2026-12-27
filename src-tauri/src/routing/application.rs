@@ -8,7 +8,7 @@ use super::{
     read_json,
     registry::{Binding, Registry},
     save_json,
-    upstreams::{NewUpstream, Upstream, Upstreams, Vault, random_id},
+    upstreams::{PRESET, Upstream, Upstreams, Vault, random_id},
 };
 use crate::cc_switch::apps::VisibleApps;
 use axum::http::HeaderMap;
@@ -39,7 +39,7 @@ impl Default for Request {
     fn default() -> Self {
         Self {
             agent: Agent::Codex,
-            upstream_id: String::new(),
+            upstream_id: PRESET.to_owned(),
             revision: 0,
             model_ids: vec![],
             remove_ids: vec![],
@@ -71,13 +71,15 @@ pub(crate) struct TargetStatus {
     selection: Selection,
     version: String,
     active: bool,
+    attached: bool,
     problem: Option<String>,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct State {
     pub(super) catalog: Catalog,
-    upstreams: Vec<Upstream>,
+    global_key: bool,
+    setup_required: bool,
     pub(super) targets: Vec<TargetStatus>,
     agents: Vec<Value>,
     problems: BTreeMap<String, String>,
@@ -115,6 +117,8 @@ pub(crate) struct Manager {
     home: PathBuf,
     vault: Arc<Vault>,
     websockets: bool,
+    legacy_codex: bool,
+    skip_codex: bool,
     endpoint: Option<String>,
     pub registry: Arc<Registry>,
     catalog: Option<Catalog>,
@@ -123,6 +127,7 @@ pub(crate) struct Manager {
     evidence: BTreeMap<String, DiscoveryEvidence>,
     targets: BTreeMap<String, Receipt>,
     previews: BTreeMap<String, PendingPreview>,
+    key_notes: BTreeMap<Agent, String>,
     problems: BTreeMap<String, String>,
 }
 impl std::fmt::Debug for Manager {
@@ -149,9 +154,9 @@ impl Manager {
         }))
     }
     pub(crate) fn codex_bound(&self) -> bool {
-        self.targets
-            .values()
-            .any(|r| r.selection.agent == Agent::Codex && !r.files.is_empty())
+        self.targets.values().any(|r| {
+            r.selection.agent == Agent::Codex && !r.selection.native && !r.files.is_empty()
+        })
     }
     pub(crate) fn new(home: PathBuf, data: &Path) -> Self {
         let root = data.join("routing");
@@ -165,6 +170,8 @@ impl Manager {
             root,
             vault: Arc::default(),
             websockets: true,
+            legacy_codex: false,
+            skip_codex: false,
             endpoint: None,
             registry: Arc::default(),
             catalog: None,
@@ -173,6 +180,7 @@ impl Manager {
             evidence: BTreeMap::new(),
             targets: BTreeMap::new(),
             previews: BTreeMap::new(),
+            key_notes: BTreeMap::new(),
             problems,
         }
     }
@@ -212,7 +220,7 @@ impl Manager {
             Err(reason) => self.save_pending_migration(&reason),
             Ok(book) => {
                 self.problems.remove("legacy");
-                self.set_catalog(Ok(book))
+                self.set_catalog(book.unified(&path))
             }
         }
     }
@@ -258,9 +266,15 @@ impl Manager {
         {
             self.previews.clear();
             let next = Upstreams::open(&source_path);
-            for source in &self.sources.items {
-                if !next.as_ref().is_ok_and(|n| n.get(&source.id) == Ok(source)) {
-                    self.registry.invalidate(&source.id);
+            for (id, r) in &self.targets {
+                let agent = Some(r.selection.agent);
+                let source = &r.selection.upstream_id;
+                if !next.as_ref().is_ok_and(|n| {
+                    n.effective(source, agent) == self.sources.effective(source, agent)
+                }) {
+                    self.registry.publish(id, None);
+                    self.problems
+                        .insert(id.clone(), "密钥设置已在外部更改，请重新应用".into());
                 }
             }
             match next {
@@ -290,6 +304,7 @@ impl Manager {
         }
         self.state()
     }
+    #[cfg(test)]
     pub(crate) fn client_providers(
         &self,
         agent: Agent,
@@ -311,25 +326,75 @@ impl Manager {
                 None
             },
         );
-        let agents = Agent::inventory(&self.home, saved.as_ref());
+        let mut agents = Agent::inventory(&self.home, saved.as_ref());
+        let global_key = self
+            .sources
+            .get(PRESET)
+            .is_ok_and(|source| source.credential_version.is_some());
+        let mut configured = global_key
+            || !self.sources.agent_keys.is_empty()
+            || self.targets.values().any(|r| !r.selection.native);
+        for row in &mut agents {
+            let Ok(agent) = serde_json::from_value::<Agent>(row["id"].clone()) else {
+                continue;
+            };
+            let native_id = agent.native_id();
+            let assigned = self
+                .targets
+                .get(&native_id)
+                .is_some_and(|r| !r.selection.native);
+            if !assigned {
+                row["modeProblem"] = json!(self.problems.get(&native_id));
+            }
+            row["keyNotice"] = json!(self.key_notes.get(&agent));
+            row["keySource"] = json!(if self.sources.agent_keys.contains_key(&agent) {
+                "agent"
+            } else if global_key {
+                "global"
+            } else {
+                "none"
+            });
+            row["keyImported"] = json!(
+                self.sources.agent_keys.contains_key(&agent)
+                    && !self.sources.key_choices.contains(&agent)
+            );
+            if row["detected"] == true && !assigned {
+                match agent.inspection(
+                    &self.home,
+                    self.endpoint.as_deref().unwrap_or("http://127.0.0.1:44175"),
+                    false,
+                ) {
+                    Ok(info) => {
+                        configured |= !info.providers.is_empty();
+                        row["native"] = json!(info);
+                    }
+                    Err(error) => row["error"] = json!(error),
+                }
+            }
+        }
         let catalog = self.catalog().cloned().unwrap_or_else(|error| {
             problems.insert("catalog".into(), error);
             Catalog::empty()
         });
         State {
             catalog,
-            upstreams: self.sources.items.clone(),
+            global_key,
+            setup_required: !configured
+                && self.endpoint.is_some()
+                && !self.root.join("setup-complete.json").exists(),
             agents,
             problems,
             endpoint: self.endpoint.clone(),
             targets: self
                 .targets
                 .iter()
+                .filter(|(_, r)| !r.selection.native)
                 .map(|(id, r)| TargetStatus {
                     id: id.clone(),
                     selection: r.selection.clone(),
                     version: r.version.clone(),
                     active: self.registry.find(id).is_some(),
+                    attached: !r.files.is_empty(),
                     problem: self.problems.get(id).cloned(),
                 })
                 .collect(),
@@ -349,27 +414,75 @@ impl Manager {
         self.previews.clear();
         Ok(())
     }
-    pub(crate) fn save_upstream(&mut self, input: NewUpstream) -> Result<String> {
-        if self.problems.contains_key("upstreams") {
-            return Err("请先修复上游数据".into());
-        }
-        let id = self
-            .sources
-            .save(&self.root.join("upstreams.json"), &self.vault, input)?;
-        self.invalidate_source(&id, "凭据已更新，请重新应用");
-        Ok(id)
+    pub(crate) fn finish_setup(&self) -> Result<()> {
+        save_json(&self.root.join("setup-complete.json"), &true)
     }
-    fn invalidate_source(&mut self, id: &str, reason: &str) {
-        self.registry.invalidate(id);
-        self.discovering.remove(id);
-        self.evidence.remove(id);
-        self.previews.retain(|_, p| p.source.id != id);
-        for (key, receipt) in &self.targets {
-            if receipt.selection.upstream_id == id {
+    pub(crate) fn set_key(&mut self, agent: Option<Agent>, key: Option<&str>) -> Result<()> {
+        self.sources.set_key(
+            &self.root.join("upstreams.json"),
+            &self.vault,
+            agent,
+            key,
+            true,
+        )?;
+        self.previews.retain(|_, p| {
+            self.sources
+                .effective(&p.source.id, Some(p.selection.agent))
+                .as_ref()
+                == Ok(&p.source)
+        });
+        let scope = agent.map_or_else(|| PRESET.to_owned(), |a| format!("{PRESET}@{}", a.id()));
+        self.discovering.remove(&scope);
+        self.evidence.remove(&scope);
+        for (id, r) in &self.targets {
+            if !r.selection.native
+                && r.selection.upstream_id == PRESET
+                && self
+                    .sources
+                    .effective(PRESET, Some(r.selection.agent))?
+                    .credential_version
+                    .as_ref()
+                    != Some(&r.credential_version)
+            {
+                self.registry.publish(id, None);
+                self.problems
+                    .insert(id.clone(), "密钥已更改，请重新预览并确认应用".into());
+            }
+        }
+        if let Some(agent) = agent {
+            self.key_notes.remove(&agent);
+        }
+        self.refresh_key_routes(agent)?;
+        if key.is_some() {
+            self.finish_setup()?;
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn save_upstream(&mut self, input: super::NewUpstream) -> Result<String> {
+        if input.id.as_deref() == Some(PRESET) {
+            self.set_key(None, Some(&input.api_key))?;
+            return Ok(PRESET.to_owned());
+        }
+        self.sources
+            .save(&self.root.join("upstreams.json"), &self.vault, input)
+    }
+    fn invalidate_source(&mut self, scope: &str, reason: &str) {
+        self.registry.invalidate(scope);
+        self.discovering.remove(scope);
+        self.evidence.remove(scope);
+        self.previews.retain(|_, p| p.source.scope() != scope);
+        for (key, r) in &self.targets {
+            if self
+                .sources
+                .effective(&r.selection.upstream_id, Some(r.selection.agent))
+                .is_ok_and(|u| u.scope() == scope)
+            {
                 self.problems.insert(key.clone(), reason.into());
             }
         }
     }
+    #[cfg(test)]
     pub(crate) fn remove_upstream(&mut self, id: &str) -> Result<()> {
         let book = self.catalog()?;
         book.check_current(&self.root.join("candidates.json"))?;
@@ -383,19 +496,30 @@ impl Manager {
         self.invalidate_source(id, "上游已移除");
         Ok(())
     }
+    #[cfg(test)]
     pub(crate) fn revoke(&mut self, id: &str) -> Result<()> {
         self.invalidate_source(id, "密钥已停用");
         self.sources
             .revoke(&self.root.join("upstreams.json"), &self.vault, id)
     }
+    #[cfg(test)]
     pub(crate) fn discovery(&mut self, id: &str) -> Result<(Upstream, HeaderMap, String)> {
+        if id != PRESET {
+            return Err("只支持 AI Cove".into());
+        }
+        self.discover_for(None)
+    }
+    pub(crate) fn discover_for(
+        &mut self,
+        agent: Option<Agent>,
+    ) -> Result<(Upstream, HeaderMap, String)> {
         self.sources
             .check_current(&self.root.join("upstreams.json"))?;
-        let source = self.sources.get(id)?;
+        let source = self.sources.effective(PRESET, agent)?;
         let headers = source.headers(&self.vault)?;
         let seq = random_id()?;
-        self.discovering.insert(id.into(), seq.clone());
-        Ok((source.clone(), headers, seq))
+        self.discovering.insert(source.scope(), seq.clone());
+        Ok((source, headers, seq))
     }
     pub(crate) fn finish_discovery(
         &mut self,
@@ -403,20 +527,22 @@ impl Manager {
         seq: &str,
         result: std::result::Result<Discovery, DiscoveryError>,
     ) -> Result<Discovery> {
-        if self.discovering.get(&source.id).map(String::as_str) != Some(seq)
+        if self.discovering.get(&source.scope()).map(String::as_str) != Some(seq)
             || !self.is_current(source)
         {
             return Err("发现期间上游或凭据已变更，请重新获取".into());
         }
         self.sources
             .check_current(&self.root.join("upstreams.json"))?;
-        self.discovering.remove(&source.id);
-        self.previews.retain(|_, p| p.source.id != source.id);
+        self.discovering.remove(&source.scope());
+        self.previews
+            .retain(|_, p| p.source.scope() != source.scope());
         let denied = matches!(result, Err(DiscoveryError::Unauthorized));
         if denied {
-            self.invalidate_source(&source.id, "上游拒绝了该凭据，请重新设置密钥");
+            self.invalidate_source(&source.scope(), "上游拒绝了该凭据，请重新设置密钥");
         }
-        if result.is_ok() || denied || !self.evidence.get(&source.id).is_some_and(|e| e.denied) {
+        if result.is_ok() || denied || !self.evidence.get(&source.scope()).is_some_and(|e| e.denied)
+        {
             let formats = result
                 .as_ref()
                 .ok()
@@ -425,7 +551,7 @@ impl Manager {
                 .map(|m| (m.raw_model_id.clone(), m.advertised_formats.clone()))
                 .collect();
             self.evidence.insert(
-                source.id.clone(),
+                source.scope(),
                 DiscoveryEvidence {
                     credential_version: source.credential_version.clone(),
                     observed: std::time::Instant::now(),
@@ -439,7 +565,7 @@ impl Manager {
     fn check_access(&self, source: &Upstream) -> Result<Option<&DiscoveryEvidence>> {
         let evidence = self
             .evidence
-            .get(&source.id)
+            .get(&source.scope())
             .filter(|e| e.credential_version == source.credential_version);
         if evidence.is_some_and(|e| e.denied) {
             return Err(DiscoveryError::Unauthorized.to_string());
@@ -447,7 +573,7 @@ impl Manager {
         Ok(evidence.filter(|e| e.observed.elapsed() < std::time::Duration::from_secs(300)))
     }
     pub(crate) fn is_current(&self, source: &Upstream) -> bool {
-        self.sources.get(&source.id) == Ok(source)
+        self.sources.effective(&source.id, source.owner).as_ref() == Ok(source)
     }
 
     fn selection(&self, request: &Request) -> Result<Selection> {
@@ -459,6 +585,7 @@ impl Manager {
             return Err("候选有变更，请先刷新".into());
         }
         let mut choice = Selection {
+            native: false,
             catalog_options: vec![],
             agent: request.agent,
             websockets: request.agent == Agent::Codex
@@ -474,7 +601,7 @@ impl Manager {
         if let Some(previous) = self
             .targets
             .get(&choice.id())
-            .filter(|r| r.selection.upstream_id == choice.upstream_id)
+            .filter(|r| !r.selection.native && r.selection.upstream_id == choice.upstream_id)
         {
             choice.models.clone_from(&previous.selection.models);
             choice
@@ -532,6 +659,12 @@ impl Manager {
         let mut docs = selection.documents(&self.home, false)?;
         let mut conflict = false;
         if let Some(r) = self.targets.get(&id) {
+            if r.selection.native
+                && !r.credential_version.is_empty()
+                && r.files.iter().any(|f| !f.matches_disk())
+            {
+                return Err("地址或认证已在外部修改。请核对原地址与密钥的归属后再恢复。".into());
+            }
             for owned in &r.files {
                 let doc = docs
                     .iter_mut()
@@ -605,9 +738,11 @@ impl Manager {
     }
     pub(crate) fn preview(&mut self, request: &Request) -> Result<Preview> {
         let selection = self.selection(request)?;
-        let source = self.sources.get(&selection.upstream_id)?.clone();
+        let source = self
+            .sources
+            .effective(&selection.upstream_id, Some(selection.agent))?;
         if source.credential_version.is_none() {
-            return Err("请先在上游中保存该目标的密钥，或选择仅导出".into());
+            return Err("请先设置全局密钥或智能体专属密钥，也可选择仅导出".into());
         }
         let evidence = self.check_access(&source)?;
         let id = selection.id();
@@ -622,6 +757,21 @@ impl Manager {
             }
         }
         let mut warnings = vec![];
+        if matches!(selection.agent, Agent::Agy | Agent::Gemini)
+            && selection
+                .agent
+                .inspection(
+                    &self.home,
+                    self.endpoint.as_deref().unwrap_or_default(),
+                    false,
+                )?
+                .official_login
+        {
+            warnings.push(
+                "当前使用官方登录。确认后这个智能体将改用 AI Cove，切回原生直连可恢复原配置。"
+                    .into(),
+            );
+        }
         let mut routes = vec![];
         for m in &selection.models {
             let api = m.api_format.ok_or("未选择协议")?;
@@ -720,17 +870,23 @@ impl Manager {
         self.catalog()?
             .check_current(&self.root.join("candidates.json"))?;
         if self.catalog()?.revision != preview.catalog_revision
-            || !self.is_current(&preview.source)
+            || self
+                .sources
+                .effective(&preview.source.id, Some(preview.selection.agent))?
+                != preview.source
             || self.targets.get(&id).map(|r| &r.version) != preview.previous.as_ref()
         {
             return Err("候选、凭据或已应用版本发生变化，请重新预览".into());
         }
+        let agent = preview.selection.agent;
         self.install(preview.selection, Some(&preview.revisions))?;
+        self.remember_mode(agent, true)?;
         Ok(id)
     }
 }
 
 mod lifecycle;
+mod native;
 mod native_locks;
 
 #[cfg(test)]

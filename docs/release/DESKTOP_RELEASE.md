@@ -28,6 +28,8 @@ npx playwright install chromium
 node scripts/agent-ui-qa.mjs assignment
 node scripts/agent-ui-qa.mjs conflict
 node scripts/agent-ui-qa.mjs shell
+node scripts/agent-ui-qa.mjs setup
+node scripts/agent-ui-qa.mjs modes
 node scripts/agent-ui-qa.mjs shell-conflict
 node scripts/agent-client-qa.mjs isolation-faults
 npm run desktop:build -- --no-bundle
@@ -44,6 +46,17 @@ TURBO_QA_EVIDENCE="$E" node --test tests/agent-support-docs.test.mjs
 ```
 
 最后一项按 `tests/agent-support-docs.test.mjs` 记录的 macOS arm64 客户端入口文件 SHA-256 逐条核验。更新客户端时先独立计算受测文件摘要，再更新版本和测试常量。最后一项需在已提交且干净的当前版本上运行，核对两版 OpenCode 和其他客户端的哈希、版本、角色、工具回合、协议和出站路径。证据保存在 `$E/22-native` 与 `$E/opencode-v2/22-native`。确认构建、测试和文件占用已结束后，清理本次任务的 `CARGO_TARGET_DIR`。未覆盖的系统或真实服务保持未验证标记。
+
+### 升级自动接管
+
+使用同一组隔离客户端，先在临时主目录生成含假密钥的 AI Cove 直连配置，再启动接管。所有待测地址都已指向回环代理后，才启动受沙箱保护的 CLI。独立保存两种运行方式的证据。
+
+```sh
+TURBO_QA_UPGRADE=1 E="$E/upgrade" node scripts/agent-client-qa.mjs native-matrix
+TURBO_QA_UPGRADE=1 E="$E/upgrade" node scripts/agent-client-qa.mjs local-agents
+```
+
+`inspect_local_cove_models` 是可选的只读检查，仅读取 `TURBO_INVENTORY_HOME` 下可见应用的连接与模型摘要，打印计数和登录方式。测试不初始化真实桌面进程或写入凭据库。
 
 ### 本机智能体补充验证
 

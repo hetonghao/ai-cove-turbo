@@ -14,7 +14,7 @@
   }
   function edit(rows, id, item) {
     if (rows.some((row) => row.candidateId !== id && same(row, item)))
-      throw new Error("该上游已有同名模型。");
+      throw new Error("候选清单中已有相同的模型 ID。");
     return id ? rows.map((row) => (row.candidateId === id ? item : row)) : [...rows, item];
   }
   function remove(rows, id) {
@@ -30,6 +30,7 @@
   function differs(a, b) {
     return [
       "displayName",
+      "description",
       "apiFormat",
       "contextWindow",
       "inputModalities",

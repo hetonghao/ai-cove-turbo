@@ -478,10 +478,22 @@ impl AppRuntime {
             routing.listen(&endpoint);
             routing.recover();
         }
-        if lock_mutex(&self.managed).is_none() && !lock_mutex(&self.routing).codex_bound() {
+        if lock_mutex(&self.managed).is_none()
+            && lock_mutex(&self.routing).codex_binding().is_none()
+        {
             self.attach_codex().await;
         }
-        lock_mutex(&self.routing).resume();
+        let legacy_codex = lock_mutex(&self.managed).is_some();
+        let skip_codex = self.has_upstream_override()
+            || matches!(
+                read_lock(&self.status).config_state.as_str(),
+                "error" | "conflict"
+            );
+        {
+            let mut routing = lock_mutex(&self.routing);
+            routing.auto_connect(legacy_codex, skip_codex);
+            routing.resume();
+        }
         self.transport_changes.send_replace(());
     }
 
@@ -494,6 +506,57 @@ impl AppRuntime {
         if !routing.codex_bound() {
             let _ = self.recover_stale_config(&self.paths.recovery_path());
         }
+    }
+
+    fn native_codex_status(&self) {
+        self.update_status(|status| {
+            status.config_state = "direct".into();
+            status.codex_state = "direct".into();
+            status.config_message = "Codex 使用原生直连".into();
+            status.provider = "—".into();
+            status.upstream = AI_COVE_UPSTREAM.into();
+            status.ai_cove_upstream = true;
+            status.ai_cove_upstream_fix_available = false;
+            status.restart_required = false;
+        });
+    }
+    pub(crate) async fn set_agent_mode(
+        self: &Arc<Self>,
+        agent: crate::routing::Agent,
+        managed: bool,
+    ) -> Result<(), String> {
+        let runtime = self.clone();
+        self.with_routing(move |m| {
+            if managed {
+                let codex = lock_mutex(&runtime.managed).is_some();
+                return m.connect_existing(agent, codex);
+            }
+            m.disconnect(agent)?;
+            if agent == crate::routing::Agent::Codex {
+                let mut owner = lock_mutex(&runtime.managed);
+                if let Some(managed) = owner.as_ref() {
+                    let outcome = restore(managed, &runtime.paths.recovery_path())
+                        .map_err(|e| e.to_string())?;
+                    owner.take();
+                    if outcome == RestoreOutcome::Conflict {
+                        return Err("外部已修改 Codex，保留了外部值。".into());
+                    }
+                }
+                drop(owner);
+                if lock_mutex(&runtime.catalog).state == "owned" {
+                    let restored = catalog::restore_catalog(
+                        runtime.paths.catalog_home(),
+                        &runtime.paths.config_path,
+                        &runtime.paths.catalog_recovery_path(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    runtime.publish_catalog(restored);
+                }
+                runtime.native_codex_status();
+            }
+            m.direct_manual_urls(agent)
+        })
+        .await
     }
 
     async fn attach_codex(&self) {
@@ -520,11 +583,23 @@ impl AppRuntime {
             "legacy"
         };
         let _ = lock_mutex(&self.routing).migrate(source);
+        if lock_mutex(&self.routing).prefers_direct(crate::routing::Agent::Codex) {
+            self.native_codex_status();
+            return;
+        }
         let handoff_path = self.paths.session_handoff_path();
         let (session_handoff, handoff_error) = load_session_handoff(&handoff_path);
 
         let check = match preflight(&self.paths.config_path) {
             Ok(check) => check,
+            Err(
+                ConfigError::MissingProviderSelection
+                | ConfigError::MissingProvider(_)
+                | ConfigError::MissingBaseUrl(_),
+            ) => {
+                self.native_codex_status();
+                return;
+            }
             Err(error) => {
                 if let ConfigError::InsecureUpstream {
                     provider,
@@ -555,12 +630,14 @@ impl AppRuntime {
 
         // A previous override did not identify the owner of its credential. Never
         // reuse it for another client, or silently redirect its traffic to AI Cove.
-        if self.has_upstream_override()
-            || upstream_compatibility(&check.upstream) != UpstreamCompatibility::AiCove
+        if self.has_upstream_override() {
+            self.codex_blocked("旧版上游覆盖已停用，请在智能体页核对接入。其他客户端仍可使用。");
+            return;
+        }
+        if !crate::routing::is_cove_address(check.upstream.as_str())
+            || !lock_mutex(&self.routing).legacy_codex_allowed(&self.paths.config_path)
         {
-            self.codex_blocked(
-                "旧上游需核对，请在上游和智能体设置中重新绑定。其他客户端仍可使用。",
-            );
+            self.native_codex_status();
             return;
         }
         self.update_status(|status| {
@@ -914,7 +991,9 @@ impl AppRuntime {
         let _catalog = self.catalog_write_lock.lock().await;
         let managed = {
             let mut guard = lock_mutex(&self.managed);
-            if let Some(owner) = guard.as_mut() {
+            if let Some(owner) = guard.as_mut()
+                && !lock_mutex(&self.routing).native_active(crate::routing::Agent::Codex)
+            {
                 set_managed_websocket(owner, enabled, &self.paths.recovery_path())?;
             }
             guard.is_some()
@@ -1832,7 +1911,8 @@ impl AppRuntime {
             .ok()
             .filter(|check| {
                 !self.has_upstream_override()
-                    && upstream_compatibility(&check.upstream) == UpstreamCompatibility::AiCove
+                    && !lock_mutex(&self.routing).prefers_direct(crate::routing::Agent::Codex)
+                    && crate::routing::is_cove_address(check.upstream.as_str())
             })
             .map(|_| self.paths.config_path.clone());
         let registry = lock_mutex(&self.routing).registry.clone();
@@ -2053,7 +2133,9 @@ impl AppRuntime {
     }
 
     async fn refresh_ownership(&self) {
-        if self.shutting_down.load(Ordering::Relaxed) {
+        if self.shutting_down.load(Ordering::Relaxed)
+            || lock_mutex(&self.routing).native_active(crate::routing::Agent::Codex)
+        {
             return;
         }
         let managed = lock_mutex(&self.managed).clone();
@@ -2796,7 +2878,8 @@ command="keep"
         let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = occupied.local_addr()?;
         let root = tempdir()?;
-        let config_path = root.path().join("config.toml");
+        let config_path = root.path().join(".codex/config.toml");
+        fs::create_dir_all(root.path().join(".codex"))?;
         let data_dir = root.path().join("data");
         let original = r#"model_provider = "custom"
 
@@ -2933,6 +3016,80 @@ supports_websockets = false
         assert!(restored.contains("https://api.ai-cove.com/v1"));
         assert!(restored.contains("supports_websockets = false"));
         assert!(!restored.contains("http://127.0.0.1:"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upgrading_codex_respects_active_provider_direct_choice_and_restarts()
+    -> Result<(), Box<dyn Error>> {
+        use crate::routing::Agent;
+        let root = tempdir()?;
+        let cfg = root.path().join(".codex/config.toml");
+        let data = root.path().join("data");
+        fs::create_dir_all(root.path().join(".codex"))?;
+        let login = r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":"sk-ignored-login"}"#;
+        let config = "model_provider='existing'\nmodel='writer'\n[model_providers.existing]\nbase_url='https://api.ai-cove.com/v1'\nwire_api='responses'\nrequires_openai_auth=true\n";
+        fs::write(root.path().join(".codex/auth.json"), login)?;
+        fs::write(&cfg, config)?;
+        let make = || {
+            AppRuntime::new(RuntimePaths {
+                config_path: cfg.clone(),
+                data_dir: data.clone(),
+            })
+        };
+        let runtime = make();
+        runtime.initialize().await;
+        let initial = runtime.status().await;
+        assert_eq!(initial.config_state, "managed");
+        assert!(fs::read_to_string(&cfg)?.contains(&initial.endpoint));
+        assert!(
+            runtime
+                .with_routing(|m| m.discover_for(Some(Agent::Codex)).map(|_| ()))
+                .await
+                .is_err()
+        );
+        runtime.set_agent_mode(Agent::Codex, false).await?;
+        assert_eq!(runtime.status().await.config_state, "direct");
+        assert!(fs::read_to_string(&cfg)?.contains("https://api.ai-cove.com/v1"));
+        runtime.shutdown().await?;
+        let next = make();
+        next.initialize().await;
+        assert_eq!(next.status().await.config_state, "direct");
+        assert!(!fs::read_to_string(&cfg)?.contains("127.0.0.1"));
+        next.set_agent_mode(Agent::Codex, true).await?;
+        assert_eq!(next.status().await.config_state, "managed");
+        assert!(fs::read_to_string(&cfg)?.contains("/t/codex-"));
+        next.shutdown().await?;
+        assert!(!fs::read_to_string(&cfg)?.contains("127.0.0.1"));
+        assert_eq!(
+            fs::read_to_string(root.path().join(".codex/auth.json"))?,
+            login
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn official_codex_profile_and_unrelated_hosts_stay_direct() -> Result<(), Box<dyn Error>>
+    {
+        for config in [
+            "model='writer'\n",
+            "profile='work'\nmodel_provider='cove'\n[profiles.work]\nmodel_provider='openai'\n[model_providers.cove]\nbase_url='https://api.ai-cove.com/v1'\n",
+            "model_provider='cove'\n[model_providers.cove]\nbase_url='https://other.ai-cove.com/v1'\n",
+        ] {
+            let root = tempdir()?;
+            let cfg = root.path().join(".codex/config.toml");
+            fs::create_dir_all(root.path().join(".codex"))?;
+            fs::write(&cfg, config)?;
+            let runtime = AppRuntime::new(RuntimePaths {
+                config_path: cfg.clone(),
+                data_dir: root.path().join("data"),
+            });
+            runtime.initialize().await;
+            assert_eq!(runtime.status().await.config_state, "direct");
+            assert_eq!(fs::read_to_string(&cfg)?, config);
+            runtime.shutdown().await?;
+            assert_eq!(fs::read_to_string(&cfg)?, config);
+        }
         Ok(())
     }
 
@@ -3352,7 +3509,8 @@ supports_websockets = false
     async fn activation_requires_a_successful_response_after_the_current_baseline()
     -> Result<(), Box<dyn Error>> {
         let root = tempdir()?;
-        let config_path = root.path().join("config.toml");
+        let config_path = root.path().join(".codex/config.toml");
+        fs::create_dir_all(root.path().join(".codex"))?;
         fs::write(
             &config_path,
             r#"model_provider = "custom"
@@ -3401,7 +3559,8 @@ base_url = "https://api.ai-cove.com/v1"
     #[test]
     fn shutdown_handoff_requires_loaded_codex_config() -> Result<(), Box<dyn Error>> {
         let root = tempdir()?;
-        let config_path = root.path().join("config.toml");
+        let config_path = root.path().join(".codex/config.toml");
+        fs::create_dir_all(root.path().join(".codex"))?;
         let recovery_path = root.path().join("recovery.json");
         fs::write(
             &config_path,
@@ -3432,7 +3591,8 @@ base_url = "https://api.ai-cove.com/v1"
     #[test]
     fn codex_restart_decision_requires_session_handoff() -> Result<(), Box<dyn Error>> {
         let root = tempdir()?;
-        let config_path = root.path().join("config.toml");
+        let config_path = root.path().join(".codex/config.toml");
+        fs::create_dir_all(root.path().join(".codex"))?;
         let recovery_path = root.path().join("recovery.json");
         fs::write(
             &config_path,

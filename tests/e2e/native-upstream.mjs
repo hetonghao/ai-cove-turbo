@@ -4,7 +4,13 @@ const text = "LOCAL_TURBO_OK";
 const usage = { input_tokens: 1, output_tokens: 1, total_tokens: 2 };
 export function fixtureServer(observed) {
   return createServer(async (req, res) => {
-    if (req.headers.authorization !== "Bearer fake-upstream-secret" || !req.url.startsWith("/gateway/")) {
+    const nativeAuth =
+      process.env.TURBO_QA_UPGRADE === "1" &&
+      [req.headers["x-api-key"], req.headers["x-goog-api-key"]].includes("fake-upstream-secret");
+    if (
+      (!nativeAuth && req.headers.authorization !== "Bearer fake-upstream-secret") ||
+      !req.url.startsWith("/gateway/")
+    ) {
       res.writeHead(403);
       res.end();
       return;

@@ -13,7 +13,7 @@ impl Manager {
     fn intent(&self, id: &str) -> PathBuf {
         self.root.join("intent").join(format!("{id}.json"))
     }
-    fn write_target(&mut self, receipt: Receipt, mut plans: Vec<Plan>) -> Result<()> {
+    pub(super) fn write_target(&mut self, receipt: Receipt, mut plans: Vec<Plan>) -> Result<()> {
         let id = receipt.selection.id();
         let path = self.target_path(&id);
         let bytes = serde_json::to_vec_pretty(&receipt).map_err(|e| e.to_string())?;
@@ -65,7 +65,9 @@ impl Manager {
         expect: Option<&BTreeMap<PathBuf, Option<String>>>,
     ) -> Result<()> {
         let id = selection.id();
-        let source = self.sources.get(&selection.upstream_id)?.clone();
+        let source = self
+            .sources
+            .effective(&selection.upstream_id, Some(selection.agent))?;
         self.sources
             .check_current(&self.root.join("upstreams.json"))?;
         self.check_access(&source)?;
@@ -99,6 +101,17 @@ impl Manager {
             &auth,
             &token,
         );
+        self.commit_documents(selection, docs, version, credential_version, Some(binding))
+    }
+    pub(super) fn commit_documents(
+        &mut self,
+        selection: Selection,
+        docs: Vec<Document>,
+        version: String,
+        credential_version: String,
+        binding: Option<Binding>,
+    ) -> Result<()> {
+        let id = selection.id();
         let mut plans = vec![];
         let mut files: Vec<Ownership> = vec![];
         for doc in docs {
@@ -135,10 +148,10 @@ impl Manager {
             },
             plans,
         )?;
-        self.registry.publish(&id, Some(binding));
+        self.registry.publish(&id, binding);
         Ok(())
     }
-    fn detach(&mut self, id: &str, keep: bool) -> Result<()> {
+    pub(super) fn detach(&mut self, id: &str, keep: bool) -> Result<()> {
         let Some(saved) = self.targets.get(id).cloned() else {
             return Err("未找到此目标".into());
         };
@@ -251,10 +264,11 @@ impl Manager {
             vec![]
         };
         paths.push(self.target_path(&id));
-        let can_finish = self.endpoint.is_some()
+        let can_finish = !selection.native
+            && self.endpoint.is_some()
             && self
                 .sources
-                .get(&selection.upstream_id)
+                .effective(&selection.upstream_id, Some(selection.agent))
                 .is_ok_and(|source| {
                     source.credential_version.as_ref() == Some(&receipt.credential_version)
                         && source.headers(&self.vault).is_ok()
@@ -333,12 +347,17 @@ impl Manager {
                         return Err("无法识别接入记录，已保留原文件".into());
                     }
                     let active = !saved.files.is_empty();
+                    let custom = saved.selection.upstream_id != crate::routing::PRESET;
                     self.targets.insert(id.into(), saved);
                     if self.endpoint.is_none() && self.journal(id).exists() {
                         return Ok(());
                     }
                     if active && !self.problems.contains_key(id) {
                         self.detach(id, true)?;
+                    }
+                    if custom {
+                        self.problems
+                            .insert(id.into(), "旧版自定义上游已停用，请切回原生直连。".into());
                     }
                     Ok(())
                 })();
@@ -353,10 +372,18 @@ impl Manager {
         let Some(saved) = self.targets.get(id).cloned() else {
             return Ok(());
         };
+        if saved.selection.upstream_id != crate::routing::PRESET {
+            return Err("旧版上游已停用，请切回原生直连。".into());
+        }
+        if saved.selection.native {
+            return Err("请在智能体中重新切换连接模式".into());
+        }
         if !saved.resume {
             return Err("外部已接管，请重新预览后再应用".into());
         }
-        let source = self.sources.get(&saved.selection.upstream_id)?;
+        let source = self
+            .sources
+            .effective(&saved.selection.upstream_id, Some(saved.selection.agent))?;
         if source.credential_version.as_ref() != Some(&saved.credential_version) {
             return Err("密钥已更换或撤销，请重新预览并确认应用".into());
         }
@@ -380,7 +407,11 @@ impl Manager {
             .targets
             .iter()
             .filter(|(id, r)| {
-                r.resume && !self.problems.contains_key(*id) && self.registry.find(id).is_none()
+                !r.selection.native
+                    && !self.prefers_direct(r.selection.agent)
+                    && r.resume
+                    && !self.problems.contains_key(*id)
+                    && self.registry.find(id).is_none()
             })
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();

@@ -29,7 +29,10 @@ async fn native_client_matrix() -> Result<()> {
         .map_err(|_| "invalid fixture")?;
     check_resources(home, addr)?;
     let mut app = prepared(home)?;
-    app.point_to_fixture(addr, false)?;
+    let upgrade = std::env::var("TURBO_QA_UPGRADE").as_deref() == Ok("1");
+    if !upgrade {
+        app.point_to_fixture(addr, false)?;
+    }
     let metrics = Arc::new(Metrics::default());
     let proxy = proxy::start_proxy_with_routes(
         ProxyOptions {
@@ -49,6 +52,7 @@ async fn native_client_matrix() -> Result<()> {
     .await
     .map_err(|e| e.to_string())?;
     app.listen(proxy.endpoint());
+    app.prefer_websockets(false);
     let suite = std::env::var("TURBO_QA_DIALECT").unwrap_or_default();
     let gemini = if suite == "agy-gemini" {
         std::env::var("TURBO_QA_AGY_MODEL").unwrap_or_else(|_| "gemini-4-argon".into())
@@ -109,8 +113,64 @@ async fn native_client_matrix() -> Result<()> {
                     .insert(role.to_owned(), candidate.candidate_id.clone());
             }
         }
-        let preview = app.preview(&request)?;
-        app.apply(&preview.ticket)?;
+        if upgrade {
+            for item in app.export(&request)? {
+                let path = Path::new(
+                    item.get("path")
+                        .and_then(Value::as_str)
+                        .ok_or("fixture path")?,
+                );
+                if !path.starts_with(home) {
+                    return Err("unexpected fixture path".into());
+                }
+                let text = item
+                    .get("content")
+                    .ok_or("fixture")?
+                    .as_str()
+                    .ok_or("fixture")?
+                    .replace(
+                        proxy.endpoint().trim_end_matches("/v1"),
+                        "https://api.ai-cove.com",
+                    )
+                    .replace("YOUR_API_KEY", "fake-upstream-secret");
+                fs::create_dir_all(path.parent().ok_or("fixture parent")?)
+                    .map_err(|e| e.to_string())?;
+                // Client credentials require owner-only permissions, incl. DSH refs.
+                crate::routing::transaction::commit(
+                    &home.join("seed.json"),
+                    &[crate::routing::transaction::Plan::new(
+                        path.to_path_buf(),
+                        crate::routing::transaction::read_current(path)?,
+                        Some(text.into_bytes()),
+                    )],
+                )?;
+            }
+        } else {
+            let preview = app.preview(&request)?;
+            app.apply(&preview.ticket)?;
+        }
+    }
+    if upgrade {
+        app.point_to_fixture(addr, false)?;
+        app.auto_connect(false, false);
+        for &(agent, _) in &cases {
+            let info = agent.inspection(home, proxy.endpoint(), false)?;
+            for doc in agent.native_documents(home, false)? {
+                assert!(
+                    !doc.value.to_string().contains("https://api.ai-cove.com"),
+                    "{agent:?} retained a direct endpoint in a native fixture"
+                );
+            }
+            assert!(
+                app.native_active(agent)
+                    && !info.links.is_empty()
+                    && info
+                        .links
+                        .iter()
+                        .all(|link| link.route == crate::routing::adapters::Route::Turbo),
+                "{agent:?} was not redirected to the local fixture"
+            );
+        }
     }
     let result = tokio::process::Command::new(
         std::env::var_os("TURBO_QA_NODE").ok_or("missing test runtime")?,
@@ -163,7 +223,7 @@ async fn native_client_matrix() -> Result<()> {
                 assert!(
                     !contents.contains("turbo_local_")
                         && !contents.contains("127.0.0.1")
-                        && !contents.contains("turbo-"),
+                        && (upgrade || !contents.contains("turbo-")),
                     "{} kept managed values",
                     agent.id()
                 );

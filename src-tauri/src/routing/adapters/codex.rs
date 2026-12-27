@@ -152,6 +152,34 @@ fn project_catalog(s: &Selection, catalog: &mut Document) -> Result<()> {
         };
         row["priority"] = json!(priority);
         row["display_name"] = json!(item.display_name);
+        if !item.description.is_empty() {
+            row["description"] = json!(item.description);
+        }
+        if !item.input_modalities.is_empty() {
+            row["input_modalities"] = json!(item.input_modalities);
+        }
+        if !item.reasoning_levels.is_empty() {
+            // Keep client-provided descriptions for retained effort levels.
+            let previous = row
+                .get("supported_reasoning_levels")
+                .and_then(Value::as_array);
+            let levels = item
+                .reasoning_levels
+                .iter()
+                .map(|effort| {
+                    previous
+                        .and_then(|items| {
+                            items
+                                .iter()
+                                .find(|v| v.get("effort").is_some_and(|e| e == effort))
+                        })
+                        .cloned()
+                        .unwrap_or_else(|| json!({"effort":effort,"description":""}))
+                })
+                .collect::<Vec<_>>();
+            row["supported_reasoning_levels"] = json!(levels);
+            row["default_reasoning_level"] = json!(item.reasoning);
+        }
         if let Some(window) = options.and_then(|o| o.window).or(item.context_window) {
             if row
                 .get("max_context_window")

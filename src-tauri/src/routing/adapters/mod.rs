@@ -23,7 +23,10 @@ mod pi;
 mod tests;
 
 pub(crate) use crate::cc_switch::apps::AppType as Agent;
+#[cfg(test)]
 pub(crate) use installed::ProviderSummary;
+pub(crate) use installed::is_cove_address;
+pub(super) use installed::{Inspection, Route};
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -45,6 +48,8 @@ pub(crate) struct CatalogOption {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Selection {
+    #[serde(default)]
+    pub native: bool,
     #[serde(default)]
     pub catalog_options: Vec<CatalogOption>,
     pub agent: Agent,
@@ -73,19 +78,36 @@ fn open_code_file(dir: &Path) -> Result<PathBuf> {
     }
     Ok(json)
 }
+impl Agent {
+    // Exclusive clients have one live connection. An explicit assignment
+    // replaces its automatic receipt atomically and keeps the original backup.
+    pub(in crate::routing) fn native_id(self) -> String {
+        if matches!(self, Self::Claude | Self::Gemini | Self::Agy | Self::Codex) {
+            self.target_id("", Path::new(""))
+        } else {
+            format!("{}-native", self.id())
+        }
+    }
+    fn target_id(self, source: &str, project: &Path) -> String {
+        format!(
+            "{}-{}",
+            self.id(),
+            digest(format!("{source}\\0{}", project.display()).as_bytes())
+        )
+    }
+}
 impl Selection {
     pub(crate) fn id(&self) -> String {
+        if self.native {
+            return self.agent.native_id();
+        }
         let source = if self.agent.spec().additive {
             self.upstream_id.as_str()
         } else {
             ""
         };
         let project = self.project.as_deref().unwrap_or_else(|| Path::new(""));
-        format!(
-            "{}-{}",
-            self.agent.id(),
-            digest(format!("{source}\\0{}", project.display()).as_bytes())
-        )
+        self.agent.target_id(source, project)
     }
     pub(crate) fn provider_id(&self) -> String {
         format!(
@@ -103,6 +125,9 @@ impl Selection {
         format!("{}-{suffix}", self.provider_id())
     }
     pub(super) fn files(&self, home: &Path) -> Result<Vec<(PathBuf, Kind)>> {
+        if self.native {
+            return self.agent.native_files(home);
+        }
         let mut files = self.agent.files(home)?;
         if let Some(project) = &self.project {
             if self.agent != Agent::Opencode || !project.is_absolute() || !project.is_dir() {

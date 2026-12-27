@@ -47,9 +47,12 @@ mod adapters;
 pub(crate) mod application;
 pub(crate) mod commands;
 mod registry;
+pub(crate) use adapters::{Agent, is_cove_address};
 pub(crate) use application::Manager;
 pub(crate) use candidates::{Candidate, Discovery, discover};
 pub(crate) use registry::{Binding, Registry};
-pub(crate) use upstreams::{LOCAL_PREFIX, NewUpstream, PRESET};
+#[cfg(test)]
+pub(crate) use upstreams::NewUpstream;
+pub(crate) use upstreams::{LOCAL_PREFIX, PRESET};
 #[cfg(test)]
 mod tests;

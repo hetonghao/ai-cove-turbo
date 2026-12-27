@@ -440,7 +440,7 @@ async fn wire_matrix_reaches_each_native_endpoint() -> Result<()> {
 mod native_clients;
 
 #[test]
-fn same_client_can_restart_two_independent_upstreams() -> Result<()> {
+fn restart_refuses_legacy_upstream_and_keeps_the_cove_route() -> Result<()> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let mut app = prepared(dir.path())?;
     let other = app.save_upstream(NewUpstream {
@@ -476,10 +476,9 @@ fn same_client_can_restart_two_independent_upstreams() -> Result<()> {
     app.shutdown()?;
     app.listen("http://127.0.0.1:34910/v1");
     app.resume();
-    assert!(
-        app.registry.find(&a).is_some() && app.registry.find(&b).is_some(),
-        "two different accounts must resume"
-    );
+    assert!(app.registry.find(&a).is_some());
+    assert!(app.registry.find(&b).is_none());
+    assert!(app.retry(&b).is_err());
     app.release(&b)?;
     assert!(app.registry.find(&a).is_some());
     app.release(&a)?;
@@ -854,6 +853,9 @@ fn agent_preview_preserves_siblings_and_unselected_roles() -> Result<()> {
 
 #[path = "isolation_tests.rs"]
 mod isolation_tests;
+
+#[path = "recognition_tests.rs"]
+mod recognition_tests;
 
 #[path = "client_matrix_tests.rs"]
 mod client_matrix_tests;

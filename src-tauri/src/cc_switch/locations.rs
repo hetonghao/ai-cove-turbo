@@ -301,12 +301,18 @@ const TARGET_PROFILES: [&str; 4] = ["web", "desktop", "headless", "acp"];
 const DISPLAY_PROFILES: [&str; 2] = ["web", "desktop"];
 pub(crate) fn target_paths(root: &Path) -> Vec<PathBuf> {
     let mut seen: Vec<PathBuf> = Vec::new();
-    TARGET_PROFILES
+    let mut paths = TARGET_PROFILES
         .iter()
         .filter_map(|name| {
             let path = root.join("profiles").join(name).join("cordis.patch.yml");
             (DISPLAY_PROFILES.contains(name) || path.exists()).then_some(path)
         })
+        .collect::<Vec<_>>();
+    // DSH can make web a link to desktop. Prefer the actual known profile
+    // when deduplicating, without granting write access through arbitrary links.
+    paths.sort_by_key(|path| path.parent().is_some_and(Path::is_symlink));
+    paths
+        .into_iter()
         .filter(|path| {
             let identity = path_identity(path);
             if seen.contains(&identity) {
