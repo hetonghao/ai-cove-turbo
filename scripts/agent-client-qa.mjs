@@ -171,7 +171,8 @@ if (["native-matrix", "local-agents", "pi-stream"].includes(mode)) {
         [
           "codex",
           process.env.TURBO_QA_CODEX || "/opt/homebrew/bin/codex",
-          ["exec", "--ephemeral", "--skip-git-repo-check", prompt],
+          ["exec", "--ephemeral", "--skip-git-repo-check",
+            ...(process.env.TURBO_QA_UPGRADE === "1" ? ["-c", 'model_provider="custom"'] : []), prompt],
         ],
         ...models.map((model) => [
           "pi-" + model,
@@ -219,6 +220,18 @@ if (["native-matrix", "local-agents", "pi-stream"].includes(mode)) {
         ["claude", claude, ["-p", prompt, "--no-session-persistence", "--tools", ""]],
         ["gemini", process.execPath, [gemini, "-p", prompt]],
       ];
+  if (!extended && suite !== "pi-stream" && process.env.TURBO_QA_UPGRADE === "1") {
+    const endpoint = process.env.TURBO_FIXTURE_ENDPOINT;
+    if (!/^http:\/\/127\.0\.0\.1:\d+\/v1$/.test(endpoint) || new URL(endpoint).port === "44175") {
+      throw Error("Expected an isolated Turbo listener");
+    }
+    // Reproduce a desktop thread that kept the pre-takeover address and CC Switch marker.
+    cases.push(["codex-shared", process.env.TURBO_QA_CODEX || "/opt/homebrew/bin/codex", [
+      "exec", "--ephemeral", "--skip-git-repo-check", "-c", 'model_provider="custom"',
+      "-c", "model_providers.custom.base_url=" + JSON.stringify(endpoint),
+      "-c", 'model_providers.custom.experimental_bearer_token="PROXY_MANAGED"', prompt,
+    ]]);
+  }
   if (suite === "clients") {
     for (const [id, relative, binary] of [
       ["mcode", ".minimax/config.yaml", process.env.TURBO_QA_MCODE || "/opt/homebrew/bin/mcode"],

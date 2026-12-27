@@ -434,6 +434,36 @@ fn request_metadata_reads_model_and_codex_ids() {
 }
 
 #[test]
+fn shared_endpoint_recognizes_client_products_without_trusting_the_log_header()
+-> Result<(), Box<dyn Error>> {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-ai-cove-agent", HeaderValue::from_static("0"));
+    assert!(header_agent(&headers).is_none());
+    for app in Agent::ALL {
+        headers.insert(
+            "user-agent",
+            HeaderValue::from_str(&format!("{}/1.0", app.id()))?,
+        );
+        assert_eq!(header_agent(&headers), Some(app));
+    }
+    for (name, app) in [
+        ("codex_chatgpt_desktop", Agent::Codex),
+        ("Claude-Code", Agent::Claude),
+        ("Pi-Coding-Agent", Agent::Pi),
+        ("MiniMax-Code", Agent::Mcode),
+        ("DeepSeek-Harness", Agent::Dsh),
+        ("Antigravity", Agent::Agy),
+    ] {
+        headers.insert(
+            "user-agent",
+            HeaderValue::from_str(&format!("{name}/1.2.3 (test)"))?,
+        );
+        assert_eq!(header_agent(&headers), Some(app));
+    }
+    Ok(())
+}
+
+#[test]
 fn codex_client_evidence_labels_legacy_traffic_without_creating_a_binding()
 -> Result<(), Box<dyn Error>> {
     let store = TrafficStore::default();

@@ -157,12 +157,30 @@ impl RequestEvent {
         self.thread_id.as_deref()
     }
 
-    pub(crate) fn is_successful_responses_for(&self, model: &str) -> bool {
-        self.origin.is_none()
-            && self.path == "/v1/responses"
-            && self.model.as_deref() == Some(model)
-            && (200..300).contains(&self.status)
-            && self.result != TrafficResult::Error
+    pub(crate) fn is_successful_responses_for(
+        &self,
+        model: Option<&str>,
+        binding: Option<&crate::routing::Binding>,
+    ) -> bool {
+        if model.is_some() && self.model.as_deref() != model {
+            return false;
+        }
+        let current = match (&self.origin, binding) {
+            (Some(origin), Some(binding)) => {
+                origin.agent == Agent::Codex.id()
+                    && origin.target_id == binding.target_id
+                    && origin.version == binding.version
+                    && origin.api_format == crate::routing::ApiFormat::OpenAiResponses
+            }
+            (None, None) => self.agent.is_none_or(|agent| agent == Agent::Codex),
+            _ => false,
+        };
+        let completed = ((200..300).contains(&self.status) && self.result != TrafficResult::Error)
+            || (self.status == 101
+                && self.transport == TrafficTransport::Ws
+                && self.route == Some(TrafficRoute::HybridWs)
+                && self.result == TrafficResult::Success);
+        current && completed && super::is_responses_path(&self.path)
     }
 }
 
@@ -207,26 +225,52 @@ impl RequestMetadata {
     }
 }
 
-fn codex_headers(headers: &axum::http::HeaderMap) -> bool {
-    headers.contains_key("x-codex-installation-id")
-        || headers.contains_key("x-codex-window-id")
-        || ["originator", "user-agent"].into_iter().any(|name| {
-            headers
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.split(['/', ' ']).next())
-                .is_some_and(|id| {
-                    matches!(
-                        id,
-                        "codex_cli_rs"
-                            | "codex_desktop"
-                            | "codex_exec"
-                            | "codex_app_server"
-                            | "Codex"
-                            | "codex"
-                    )
-                })
-        })
+// Hints select a local override on the shared endpoint. A binding always wins.
+pub(super) fn header_agent(headers: &axum::http::HeaderMap) -> Option<Agent> {
+    if headers.contains_key("x-codex-installation-id") || headers.contains_key("x-codex-window-id")
+    {
+        return Some(Agent::Codex);
+    }
+    ["originator", "user-agent"].into_iter().find_map(|name| {
+        let product = headers
+            .get(name)?
+            .to_str()
+            .ok()?
+            .split('/')
+            .next()?
+            .trim()
+            .to_ascii_lowercase();
+        match product.as_str() {
+            "codex_cli_rs"
+            | "codex_desktop"
+            | "codex_exec"
+            | "codex_app_server"
+            | "codex desktop"
+            | "codex cli"
+            | "codex_chatgpt_desktop"
+            | "codex-tui"
+            | "codex_vscode"
+            | "codex_vscode_copilot"
+            | "codex_app"
+            | "codex_atlas"
+            | "codex_sdk_ts" => Some(Agent::Codex),
+            "claude-cli" | "claude-code" => Some(Agent::Claude),
+            "pi-coding-agent" => Some(Agent::Pi),
+            "minimax-code" => Some(Agent::Mcode),
+            "deepseek-harness" => Some(Agent::Dsh),
+            "antigravity" => Some(Agent::Agy),
+            "kimi-cli" => Some(Agent::Kimi),
+            "gemini-cli" => Some(Agent::Gemini),
+            "github-copilot-cli" => Some(Agent::Copilot),
+            "hermes-agent" => Some(Agent::Hermes),
+            "oh-my-pi" => Some(Agent::Omp),
+            _ => Agent::ALL.into_iter().find(|agent| agent.id() == product),
+        }
+    })
+}
+
+pub(super) fn path_agent(path: &str) -> Option<Agent> {
+    matches!(path, "/codex/responses" | "/v1/codex/responses").then_some(Agent::Codex)
 }
 
 pub(crate) fn request_metadata(headers: &axum::http::HeaderMap, payload: &[u8]) -> RequestMetadata {
@@ -246,11 +290,11 @@ pub(crate) fn request_metadata(headers: &axum::http::HeaderMap, payload: &[u8]) 
     let header_session_id = header_string(headers, "session-id");
 
     RequestMetadata {
-        agent: (turn_metadata
+        agent: turn_metadata
             .as_ref()
             .is_some_and(serde_json::Value::is_object)
-            || codex_headers(headers))
-        .then_some(Agent::Codex),
+            .then_some(Agent::Codex)
+            .or_else(|| header_agent(headers)),
         reasoning_effort: value
             .as_ref()
             .and_then(|body| {

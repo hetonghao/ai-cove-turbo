@@ -36,7 +36,7 @@ use crate::{
     },
     proxy::{
         CapabilityModelStatus, ConnectionSnapshot, Metrics, ModelPolicyStatus, ModelPolicyUpdate,
-        ProxyError, ProxyHandle, ProxyOptions, effective_auth_headers, start_proxy_with_routes,
+        ProxyError, ProxyHandle, ProxyOptions, start_proxy_with_routes,
         traffic::{RequestEvent, TrafficWindow},
     },
     session_names::{SessionNameCache, SessionNameSnapshot, SessionNameTask},
@@ -751,10 +751,11 @@ impl AppRuntime {
         }
     }
 
-    fn describe_codex_binding(&self, status: &mut AppStatus) {
-        let Some(binding) = lock_mutex(&self.routing).codex_binding() else {
-            return;
-        };
+    fn describe_codex_binding(
+        status: &mut AppStatus,
+        binding: Result<Arc<crate::routing::Binding>, String>,
+        verified: bool,
+    ) {
         status.ai_cove_upstream_fix_available = false;
         status.codex_config_present = true;
         match binding {
@@ -763,12 +764,24 @@ impl AppRuntime {
                 status.provider.clone_from(&binding.source.name);
                 status.upstream.clone_from(&binding.source.root);
                 status.ai_cove_upstream = binding.source.is_preset();
-                if matches!(status.codex_state.as_str(), "restarting" | "restart_failed") {
+                if matches!(status.codex_state.as_str(), "restarting" | "restart_failed")
+                    || (binding.native
+                        && !verified
+                        && matches!(
+                            status.codex_state.as_str(),
+                            "waiting_start" | "restart_required" | "waiting_request"
+                        ))
+                {
                     return;
                 }
                 status.restart_required = false;
-                status.codex_state = "assigned".into();
-                status.config_message = "Codex 由智能体配置管理，请在智能体页检查实际请求".into();
+                if verified {
+                    status.codex_state = "active".into();
+                    status.config_message = "已观察到当前 Codex 接入的成功请求".into();
+                } else {
+                    status.codex_state = "assigned".into();
+                    status.config_message = "Codex 已配置，等待当前接入的首次成功请求".into();
+                }
             }
             Err(reason) => {
                 status.restart_required = false;
@@ -779,43 +792,42 @@ impl AppRuntime {
         }
     }
 
-    pub(crate) async fn status(&self) -> AppStatus {
-        self.status_with_connections(false).await
-    }
-
-    pub(crate) async fn status_with_connections(&self, include_connections: bool) -> AppStatus {
-        self.refresh_ownership().await;
-        self.verify_codex_restart().await;
-        let connections = self.connection_snapshot().await;
-        let metrics = self.metrics.snapshot();
-        let traffic = self.metrics.traffic_snapshot();
+    fn codex_status_snapshot(
+        &self,
+        requests: &[RequestEvent],
+        successful_responses: u64,
+    ) -> AppStatus {
+        let binding = lock_mutex(&self.routing).codex_binding();
+        let baseline = self.activation_baseline_request_id.load(Ordering::Relaxed);
+        let verified = |model: Option<&str>| {
+            let current = match &binding {
+                Some(Ok(current)) => Some(current.as_ref()),
+                Some(Err(_)) => return false,
+                None => None,
+            };
+            requests
+                .iter()
+                .rev()
+                .take_while(|r| r.id > baseline)
+                .any(|r| r.is_successful_responses_for(model, current))
+        };
         let catalog_request_verified = {
-            let baseline_request_id = self.activation_baseline_request_id.load(Ordering::Relaxed);
             let catalog = lock_mutex(&self.catalog);
             let mut pending = lock_mutex(&self.pending_verification_models);
             if !catalog.loaded || catalog.request_verified {
                 false
             } else if pending.is_empty() {
                 // A removal leaves no removed model that could serve a verification request.
-                traffic.recent_requests.iter().any(|r| {
-                    r.id > baseline_request_id
-                        && catalog
-                            .models
-                            .iter()
-                            .any(|m| r.is_successful_responses_for(&m.slug))
-                })
+                catalog.models.iter().any(|m| verified(Some(&m.slug)))
             } else {
-                pending.retain(|slug| {
-                    !traffic
-                        .recent_requests
-                        .iter()
-                        .any(|r| r.id > baseline_request_id && r.is_successful_responses_for(slug))
-                });
+                pending.retain(|slug| !verified(Some(slug)));
                 pending.is_empty()
             }
         };
         let waiting_for_request = read_lock(&self.status).codex_state == "waiting_request";
-        if metrics.successful_responses > self.activation_baseline.load(Ordering::Relaxed)
+        if binding.is_none()
+            && successful_responses > self.activation_baseline.load(Ordering::Relaxed)
+            && verified(None)
             && waiting_for_request
             && read_lock(&self.status).config_state == "managed"
         {
@@ -840,7 +852,25 @@ impl AppRuntime {
             self.update_status(|status| status.catalog = catalog);
         }
         let mut status = read_lock(&self.status).clone();
-        self.describe_codex_binding(&mut status);
+        let binding_verified = binding.is_some() && verified(None);
+        if let Some(binding) = binding {
+            Self::describe_codex_binding(&mut status, binding, binding_verified);
+        }
+        status
+    }
+
+    pub(crate) async fn status(&self) -> AppStatus {
+        self.status_with_connections(false).await
+    }
+
+    pub(crate) async fn status_with_connections(&self, include_connections: bool) -> AppStatus {
+        self.refresh_ownership().await;
+        self.verify_codex_restart().await;
+        let connections = self.connection_snapshot().await;
+        let metrics = self.metrics.snapshot();
+        let traffic = self.metrics.traffic_snapshot();
+        let mut status =
+            self.codex_status_snapshot(&traffic.recent_requests, metrics.successful_responses);
         status.connection_snapshot = include_connections.then_some(connections);
         if let Some(proxy) = self.proxy.lock().await.as_ref() {
             (status.image_cache_bytes, status.image_cache_entries) = proxy.images.usage();
@@ -912,7 +942,13 @@ impl AppRuntime {
         let values = {
             let proxy = self.proxy.lock().await;
             proxy.as_ref().map(|proxy| {
-                proxy.refresh_capabilities(&capability_models);
+                // Bound requests refresh their own capabilities with the authorized key.
+                if !bindings
+                    .iter()
+                    .any(|b| b.agent == crate::routing::Agent::Codex)
+                {
+                    proxy.refresh_capabilities(&capability_models);
+                }
                 status.transport_capabilities_by_version = proxy.binding_capabilities(&bindings);
                 (
                     proxy.prewarm_state(),
@@ -1774,31 +1810,42 @@ impl AppRuntime {
         )
     }
 
-    fn discovery_target(&self) -> Result<Url, catalog_discovery::DiscoveryError> {
-        let owner = lock_mutex(&self.managed)
-            .clone()
-            .ok_or(catalog_discovery::DiscoveryError::InvalidUpstream)?;
-        let original = owner
-            .original_preflight()
-            .map_err(|_| catalog_discovery::DiscoveryError::InvalidUpstream)?;
+    async fn codex_catalog_headers(
+        &self,
+    ) -> Result<axum::http::HeaderMap, catalog_discovery::DiscoveryError> {
+        use catalog_discovery::DiscoveryError::{InvalidUpstream, MissingCredentials};
+        let owner = lock_mutex(&self.managed).clone().ok_or(InvalidUpstream)?;
+        let original = owner.original_preflight().map_err(|_| InvalidUpstream)?;
         if self.has_upstream_override()
-            || lock_mutex(&self.routing).codex_bound()
-            || managed_ownership(&owner).ok() != Some(ManagedOwnership::Owned)
             || upstream_compatibility(&original.upstream) != UpstreamCompatibility::AiCove
         {
-            return Err(catalog_discovery::DiscoveryError::InvalidUpstream);
+            return Err(InvalidUpstream);
         }
-        self.catalog_upstream()
-            .map_err(|_| catalog_discovery::DiscoveryError::InvalidUpstream)
+        let binding = lock_mutex(&self.routing).codex_binding();
+        if let Some(binding) = binding {
+            let binding = binding.map_err(|_| MissingCredentials)?;
+            if !binding.native || !binding.source.is_preset() {
+                return Err(InvalidUpstream);
+            }
+            return binding.authorize().await.map_err(|()| MissingCredentials);
+        }
+        if managed_ownership(&owner).ok() != Some(ManagedOwnership::Owned) {
+            return Err(InvalidUpstream);
+        }
+        let registry = lock_mutex(&self.routing).registry.clone();
+        registry
+            .local_headers(Some(crate::routing::Agent::Codex))
+            .await
+            .map_err(|_| MissingCredentials)
     }
 
     async fn fetch_discovery_catalog(
         &self,
     ) -> Result<DiscoveryResult, catalog_discovery::DiscoveryError> {
-        let upstream = self.discovery_target()?;
-        let headers = effective_auth_headers(Some(&self.paths.config_path))
-            .await
-            .ok_or(catalog_discovery::DiscoveryError::MissingCredentials)?;
+        let upstream = self
+            .catalog_upstream()
+            .map_err(|_| catalog_discovery::DiscoveryError::InvalidUpstream)?;
+        let headers = self.codex_catalog_headers().await?;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -3330,11 +3377,11 @@ supports_websockets = false
         assert!(!loaded.request_verified);
         runtime
             .metrics
-            .record_successful_response_for_model_for_test("beta");
+            .record_successful_response_for_model_for_test("beta", None);
         assert!(!runtime.status().await.catalog.request_verified);
         runtime
             .metrics
-            .record_successful_response_for_model_for_test("alpha");
+            .record_successful_response_for_model_for_test("alpha", None);
         assert!(runtime.status().await.catalog.request_verified);
         Ok(())
     }
@@ -3602,6 +3649,77 @@ supports_websockets = false
         );
         assert_eq!(catalog::read_metadata(&home), CatalogMetadata::default());
         assert!(!context.journal_path.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn codex_activation_and_catalog_require_the_current_binding() -> Result<(), Box<dyn Error>>
+    {
+        let root = tempdir()?;
+        let config_path = root.path().join(".codex/config.toml");
+        fs::create_dir_all(root.path().join(".codex"))?;
+        fs::write(
+            &config_path,
+            "model_provider='cove'\nmodel='writer'\n[model_providers.cove]\nbase_url='https://api.ai-cove.com/v1'\nwire_api='responses'\nexperimental_bearer_token='sk-codex-fixture'\n",
+        )?;
+        let runtime = AppRuntime::new(RuntimePaths {
+            config_path,
+            data_dir: root.path().join("data"),
+        });
+        let endpoint = "http://127.0.0.1:34910/v1";
+        *lock_mutex(&runtime.managed) = Some(take_over(
+            &preflight(&runtime.paths.config_path)?,
+            endpoint,
+            true,
+            &runtime.paths.recovery_path(),
+        )?);
+        {
+            let mut routing = lock_mutex(&runtime.routing);
+            routing.listen(endpoint);
+            routing.auto_connect(true, false);
+        }
+        {
+            let mut catalog = lock_mutex(&runtime.catalog);
+            catalog.models = vec![CatalogModel::basic("writer".into())];
+            catalog.loaded = true;
+        }
+        let binding = || {
+            lock_mutex(&runtime.routing)
+                .codex_binding()
+                .ok_or("binding")
+        };
+        let record = |route| {
+            runtime
+                .metrics
+                .record_successful_response_for_model_for_test("writer", route);
+        };
+        let first = binding()??;
+        record(None);
+        let unrelated = runtime.status().await;
+        assert_eq!(unrelated.codex_state, "assigned");
+        assert!(!unrelated.catalog.request_verified);
+        record(Some(&first));
+        let verified = runtime.status().await;
+        assert_eq!(verified.codex_state, "active");
+        assert!(verified.catalog.request_verified);
+        lock_mutex(&runtime.routing)
+            .set_key(Some(crate::routing::Agent::Codex), Some("sk-new-fixture"))?;
+        let next = binding()??;
+        assert_eq!(
+            runtime
+                .codex_catalog_headers()
+                .await?
+                .get("authorization")
+                .ok_or("catalog auth")?,
+            "Bearer sk-new-fixture"
+        );
+        record(Some(&first));
+        assert_eq!(runtime.status().await.codex_state, "assigned");
+        record(Some(&next));
+        assert_eq!(runtime.status().await.codex_state, "active");
+        runtime.reset_activation_baseline();
+        assert_eq!(runtime.status().await.codex_state, "assigned");
+        runtime.shutdown().await?;
         Ok(())
     }
 

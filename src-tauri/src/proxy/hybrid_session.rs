@@ -27,6 +27,7 @@ enum ActiveSelection {
 pub(super) struct Session {
     pub(super) state: ProxyState,
     pub(super) client_headers: HeaderMap,
+    local_agent: Option<crate::routing::Agent>,
     pub(super) request_uri: Uri,
     pub(super) target: Url,
     pub(super) path: String,
@@ -76,6 +77,7 @@ impl Session {
         Self {
             state,
             client_headers,
+            local_agent: None,
             request_uri,
             target,
             path,
@@ -104,19 +106,48 @@ impl Session {
 
     // Some legacy clients identify Codex only in the first response.create.
     // Move the unused session before checkout so warm sockets keep one label.
-    pub(super) async fn bind_first_agent(&mut self, metadata: &RequestMetadata) {
-        let Some(agent) = metadata.agent else { return };
-        if !self.state.is_cove()
-            || self.state.binding.is_some()
-            || self.request_metadata.is_some()
-            || self.client_headers.contains_key(super::super::AGENT_HEADER)
-        {
-            return;
+    pub(super) async fn bind_first_agent(
+        &mut self,
+        metadata: &RequestMetadata,
+    ) -> Result<(), &'static str> {
+        use axum::http::header::AUTHORIZATION;
+        if !self.state.is_cove() || self.state.binding.is_some() {
+            return Ok(());
         }
-        self.client_headers.insert(
-            super::super::AGENT_HEADER,
-            axum::http::HeaderValue::from_static(agent.turbo_agent_id()),
-        );
+        let agent = super::super::traffic::path_agent(&self.path).or(metadata.agent);
+        let use_saved_key = self.state.registry.has_key_store();
+        if use_saved_key {
+            // After the first frame a continuation must stay on the same credential.
+            if let Some(current) = self.client_headers.get(AUTHORIZATION) {
+                let headers = self.state.registry.local_headers(self.local_agent).await?;
+                if headers.get(AUTHORIZATION) != Some(current)
+                    || (agent.is_some() && agent != self.local_agent)
+                {
+                    return Err("Turbo 密钥或智能体已改变，请重新连接。");
+                }
+                return Ok(());
+            }
+            self.local_agent = agent;
+            self.client_headers
+                .extend(self.state.registry.local_headers(agent).await?);
+            let probe = self
+                .state
+                .capability_probe
+                .for_headers(&self.client_headers);
+            self.state.capability_cache = std::sync::Arc::clone(&probe.cache);
+            self.state.capability_probe = probe;
+        }
+        if let Some(agent) = agent
+            && self.request_metadata.is_none()
+            && !self.client_headers.contains_key(super::super::AGENT_HEADER)
+        {
+            self.client_headers.insert(
+                super::super::AGENT_HEADER,
+                axum::http::HeaderValue::from_static(agent.turbo_agent_id()),
+            );
+        } else if !use_saved_key {
+            return Ok(());
+        }
         let scope = HybridScope::new(&self.target, &self.client_headers);
         self.handle.close().await;
         self.handle = self
@@ -124,6 +155,7 @@ impl Session {
             .hybrid_pool
             .open_session(&scope, self.target.clone(), self.client_headers.clone())
             .await;
+        Ok(())
     }
 
     pub(super) async fn bind_thread_id(&mut self, thread_id: Option<String>) -> bool {

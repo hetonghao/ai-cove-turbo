@@ -1027,17 +1027,17 @@
       const saved = app ? app.keySource === "agent" : state.globalKey;
       const note = app
         ? app.keyImported
-          ? "已从 AI Cove 配置迁入专属密钥。"
-          : app.keyNotice || "专属密钥只用于这个智能体的 AI Cove 请求。"
-        : "未单独设置密钥的智能体共用这把密钥。";
+          ? "已从 AI Cove 配置迁入专属密钥。Turbo 接管时优先使用这把密钥。"
+          : app.keyNotice || "Turbo 识别到这个智能体时优先使用它的专属密钥。"
+        : "没有专属密钥或无法识别智能体时，Turbo 使用全局密钥。";
       const reset = app && state.globalKey ? "改用全局密钥" : "移除密钥";
       const reenter = discoverAfter && saved;
-      const canReset = !reenter && (saved || (app && app.keyNotice && state.globalKey));
+      const canReset = !reenter && saved;
       show(
         app ? app.name + " 专属密钥" : reenter ? "重新填写全局密钥" : "AI Cove 全局密钥",
         note + keyEffect(agent),
         `<div class="rt-fields">${keyFields(agent, saved, false, reenter)}
-        <small>密钥保存在系统凭据库中。${app && !connected(agent) ? "使用原生直连时，仍由客户端认证。" : ""}</small></div>`,
+        <small>密钥保存在系统凭据库中。能连接 Turbo 本机端口的程序都可使用已保存密钥的额度。${app && !connected(agent) ? "使用原生直连时，仍由客户端认证。" : ""}</small></div>`,
         (canReset ? button("clear-key", reset, "plain", agent) : "") +
           submit(discoverAfter ? "保存并选择模型" : "保存密钥"),
         async (form) => {
@@ -1056,7 +1056,9 @@
         (agent ? names[agent] : "AI Cove 全局密钥") + " · " + label,
         (fallback
           ? "移除专属密钥，后续接管使用全局密钥。"
-          : "只移除 Turbo 保存的密钥，客户端原有认证保持不变。") + keyEffect(agent),
+          : agent
+            ? "当前没有全局密钥。移除后，这个智能体将无法通过 Turbo 请求 AI Cove。"
+            : "移除后，未识别的请求和没有专属密钥的智能体将无法通过 Turbo 请求 AI Cove。") + keyEffect(agent),
         label,
         async () => {
           await call("set_cove_key", { agent, apiKey: null });
@@ -1189,7 +1191,7 @@
       const value = await call("export_application", { request, fromClient: true });
       show(
         "导出 MiniMax 配置",
-        "已保留原文件。先备份配置，把片段中的供应商合并到已有的 custom_provider 下，再用 AI Cove 密钥替换 YOUR_API_KEY。重新加载 MiniMax Code 后选择对应模型。",
+        "已保留原文件。先备份配置，把片段中的供应商合并到已有的 custom_provider 下。请在 Turbo 保存密钥，客户端可保留 YOUR_API_KEY 占位符。重新加载 MiniMax Code 后选择对应模型。",
         exportContent([{ request, value }]),
         button("close", "完成", "primary"),
       );
@@ -1263,13 +1265,9 @@
       const label =
         app.keySource === "agent"
           ? "专属密钥"
-          : app.keyNotice
-            ? "客户端密钥"
-            : !connected(app.id)
-              ? "设置密钥"
-              : app.keySource === "global"
-                ? "全局密钥"
-                : "设置密钥";
+          : connected(app.id) && app.keySource === "global"
+            ? "全局密钥"
+            : "设置密钥";
       const text = esc(app.name + " · " + label);
       return `<button type="button" class="rt-button plain rt-key" data-rt="key" data-id="${esc(app.id)}" aria-label="${text}" title="${text}" aria-haspopup="dialog">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="8" r="5"/><path d="m12 12 9 9m-5-5 3-3m-1 5 3-3"/></svg><span>${label}</span></button>`;
@@ -1333,8 +1331,9 @@
                 : "";
           const tone = issue ? "warning" : connected(app.id) ? "managed" : "";
           const desktop = app.id === "codex" && !issue;
+          const version = app.nativeVersion || groups.assignments.find((t) => t.active)?.version || "";
           const actionStatus = desktop
-            ? `<button type="button" class="rt-button plain rt-restart" data-action="restart-codex" data-managed="${connected(app.id)}" hidden>重启</button>
+            ? `<button type="button" class="rt-button plain rt-restart" data-action="restart-codex" data-managed="${connected(app.id)}" data-version="${esc(version)}" hidden>重启</button>
               <span data-codex-status class="rt-status ${tone}" data-fallback="${esc(status)}"></span>`
             : status ? `<span class="rt-status ${tone}">${status}</span>` : "";
           const controls = editable(app)
@@ -1844,7 +1843,7 @@
         if (exportOnly) {
           show(
             "导出配置",
-            "仅合并所需字段。请在目标工具填写自己的密钥，撤销时恢复原值。",
+            "仅合并所需字段。使用本机地址时请在 Turbo 保存密钥，撤销时恢复原值。",
             exportContent(results),
             button("close", "完成", "primary"),
           );

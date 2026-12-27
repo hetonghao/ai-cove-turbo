@@ -1409,16 +1409,11 @@ async fn concurrent_create_cancel_and_client_close_do_not_replay() -> io::Result
     Ok(())
 }
 
-#[tokio::test]
-async fn managed_websocket_revocation_blocks_the_next_turn()
--> Result<(), Box<dyn std::error::Error>> {
-    use crate::routing::{Candidate, Manager, PRESET, application::Request};
+async fn routed_websocket_fixture(
+    server: &FixtureServer,
+) -> Result<(crate::routing::Manager, ProxyHandle, Arc<Metrics>), Box<dyn std::error::Error>> {
+    use crate::routing::{Manager, PRESET};
     use serde_json::json;
-    let server = FixtureServer::start(FixtureConfig {
-        private: PrivateBehavior::Persistent,
-        delay_http: false,
-    })
-    .await?;
     let home = server.directory.path();
     let mut manager = Manager::new(home.to_owned(), &home.join("data"));
     manager.migrate(PRESET)?;
@@ -1433,13 +1428,6 @@ async fn managed_websocket_revocation_blocks_the_next_turn()
         .next()
         .ok_or("fixture missing")?;
     manager.point_to_fixture(fixture, true)?;
-    let model = Candidate::from_entry(
-        PRESET,
-        "test",
-        &json!({"supported_endpoint_types":["responses"]}),
-        "manual",
-    );
-    manager.save_candidates(0, vec![model.clone()])?;
     let metrics = Arc::new(Metrics::default());
     let proxy = crate::proxy::start_proxy_with_routes(
         ProxyOptions {
@@ -1456,6 +1444,83 @@ async fn managed_websocket_revocation_blocks_the_next_turn()
     )
     .await?;
     manager.listen(proxy.endpoint());
+    Ok((manager, proxy, metrics))
+}
+
+#[tokio::test]
+async fn plain_websocket_uses_first_frame_agent_and_rejects_retired_credentials()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::routing::Agent;
+    let server = FixtureServer::start(FixtureConfig {
+        private: PrivateBehavior::Persistent,
+        delay_http: false,
+    })
+    .await?;
+    let (mut manager, proxy, _) = routed_websocket_fixture(&server).await?;
+    manager.set_key(Some(Agent::Codex), Some("sk-codex-fixture"))?;
+    proxy.set_capability_for_auth_for_test("test", "Bearer sk-codex-fixture");
+    let (mut client, _) =
+        connect_local_with_authorization(&proxy, Some("Bearer PROXY_MANAGED")).await?;
+    client.send(Message::Text(
+        r#"{"type":"response.create","model":"test","input":"hello","client_metadata":{"x-codex-turn-metadata":"{}"}}"#.into()
+    )).await?;
+    let timeout = Duration::from_secs(4);
+    assert_eq!(
+        tokio::time::timeout(timeout, next_event_type(&mut client)).await??,
+        "response.completed"
+    );
+    assert_eq!(server.fixture.counts().await.private_messages, 1);
+    manager.set_key(Some(Agent::Codex), Some("sk-rotated-fixture"))?;
+    send_create(&mut client).await?;
+    assert_eq!(
+        tokio::time::timeout(timeout, next_event_type(&mut client)).await??,
+        "error"
+    );
+    assert_eq!(server.fixture.counts().await.private_messages, 1);
+    drop(client);
+    *server.fixture.state.capability_websocket.lock().await = Some(false);
+    let (mut other, _) = connect_local(&proxy).await?;
+    send_create(&mut other).await?;
+    assert_eq!(
+        tokio::time::timeout(timeout, next_event_type(&mut other)).await??,
+        "response.completed"
+    );
+    server.fixture.wait_capabilities(1).await?;
+    let probes = server.fixture.state.capability_headers.lock().await;
+    assert_eq!(
+        probes
+            .last()
+            .and_then(|headers| headers.get(header::AUTHORIZATION))
+            .ok_or("global")?,
+        "Bearer test-only"
+    );
+    drop(probes);
+    drop(other);
+    manager.shutdown()?;
+    proxy.stop().await;
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_websocket_revocation_blocks_the_next_turn()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::routing::{Candidate, PRESET, application::Request};
+    use serde_json::json;
+    let server = FixtureServer::start(FixtureConfig {
+        private: PrivateBehavior::Persistent,
+        delay_http: false,
+    })
+    .await?;
+    let home = server.directory.path();
+    let (mut manager, proxy, metrics) = routed_websocket_fixture(&server).await?;
+    let model = Candidate::from_entry(
+        PRESET,
+        "test",
+        &json!({"supported_endpoint_types":["responses"]}),
+        "manual",
+    );
+    manager.save_candidates(0, vec![model.clone()])?;
     let p = manager.preview(&Request {
         upstream_id: PRESET.into(),
         revision: 1,

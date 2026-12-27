@@ -23,6 +23,7 @@ mod pi;
 mod tests;
 
 pub(crate) use crate::cc_switch::apps::AppType as Agent;
+pub(super) use codex::bind_codex_proxy_placeholder;
 #[cfg(test)]
 pub(crate) use installed::ProviderSummary;
 pub(crate) use installed::is_cove_address;

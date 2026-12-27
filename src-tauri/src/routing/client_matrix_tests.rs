@@ -638,9 +638,16 @@ fn auto_recognition_and_upgrade_round_trip_all_native_protocols() -> Result<()> 
                 {
                     return Err("address not updated".into());
                 }
+                let imported = app
+                    .registry
+                    .find(&agent.native_id())
+                    .ok_or("initial route")?;
+                if !imported.requires_token() || imported.source.owner != Some(agent) {
+                    return Err("imported agent credential not selected".into());
+                }
                 app.set_key(Some(agent), Some("sk-replacement-test"))?;
                 let route = app.registry.find(&agent.native_id()).ok_or("route")?;
-                if route.passthrough {
+                if !route.requires_token() {
                     return Err("agent credential not selected".into());
                 }
                 app.shutdown()?;

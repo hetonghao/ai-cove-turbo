@@ -173,15 +173,17 @@ impl Manager {
             problems.insert("upstreams".to_owned(), e);
             Upstreams::empty()
         });
+        let vault = Arc::new(Vault::default());
+        let registry = Arc::new(Registry::new(&sources, vault.clone()));
         Self {
             home,
             root,
-            vault: Arc::default(),
+            vault,
             websockets: true,
             legacy_codex: false,
             skip_codex: false,
             endpoint: None,
-            registry: Arc::default(),
+            registry,
             catalog: None,
             sources,
             discovery_keys: DiscoveryKeys::default(),
@@ -292,10 +294,12 @@ impl Manager {
             }
             match next {
                 Ok(sources) => {
+                    self.registry.sync_keys(&sources);
                     self.sources = sources;
                     self.problems.remove("upstreams");
                 }
                 Err(err) => {
+                    self.registry.sync_keys(&Upstreams::empty());
                     self.problems.insert("upstreams".into(), err);
                 }
             }
@@ -486,6 +490,7 @@ impl Manager {
             key,
             true,
         )?;
+        self.registry.sync_keys(&self.sources);
         self.previews.retain(|_, p| {
             self.sources
                 .effective(&p.source.id, Some(p.selection.agent))
@@ -1022,6 +1027,7 @@ impl Manager {
     ) -> Result<()> {
         self.sources
             .point_to_fixture(id, addr, &self.vault, private)?;
+        self.registry.sync_keys(&self.sources);
         super::save_json(&self.root.join("upstreams.json"), &self.sources)
     }
 }

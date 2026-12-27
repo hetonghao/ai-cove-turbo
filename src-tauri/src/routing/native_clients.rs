@@ -41,7 +41,7 @@ async fn native_client_matrix() -> Result<()> {
                 .map_err(|_| "fixture URL")?,
             compression_enabled: Arc::new(AtomicBool::new(false)),
             websocket_enabled: Arc::new(AtomicBool::new(false)),
-            ai_cove_private_websocket_zstd: false,
+            ai_cove_private_websocket_zstd: upgrade,
             metrics: metrics.clone(),
             listen_port: 0,
         },
@@ -133,7 +133,7 @@ async fn native_client_matrix() -> Result<()> {
                         proxy.endpoint().trim_end_matches("/v1"),
                         "https://api.ai-cove.com",
                     )
-                    .replace("YOUR_API_KEY", "fake-upstream-secret");
+                    .replace("YOUR_API_KEY", "sk-imported-fixture");
                 // MiniMax can write shared model parameters as YAML anchors.
                 // Exercise that shape with the real CLI in the isolated home.
                 let text = if agent == Agent::Mcode {
@@ -141,6 +141,11 @@ async fn native_client_matrix() -> Result<()> {
                     let shared = anchored.replace("context: 128000", "context: *window");
                     assert!(shared.contains("&window") && shared.contains("*window"));
                     shared
+                } else if agent == Agent::Codex && path.ends_with("config.toml") {
+                    format!(
+                        "{text}\n[model_providers.custom]\nname = 'custom'\nbase_url = '{}'\nwire_api = 'responses'\nexperimental_bearer_token = 'PROXY_MANAGED'\n",
+                        proxy.endpoint()
+                    )
                 } else {
                     text
                 };
@@ -162,9 +167,17 @@ async fn native_client_matrix() -> Result<()> {
         }
     }
     if upgrade {
-        app.point_to_fixture(addr, false)?;
+        app.point_to_fixture(addr, true)?;
         app.auto_connect(false, false);
         for &(agent, _) in &cases {
+            if !agent.available_in_release() {
+                app.connect_existing(agent, false)?;
+            }
+            let binding = app
+                .registry
+                .find(&agent.native_id())
+                .ok_or("missing route")?;
+            assert!(binding.requires_token() && binding.source.owner == Some(agent));
             let info = agent.inspection(home, proxy.endpoint(), false)?;
             for doc in agent.native_documents(home, false)? {
                 assert!(
@@ -189,19 +202,43 @@ async fn native_client_matrix() -> Result<()> {
     .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/agent-client-qa.mjs"))
     .arg("invoke-clients")
     .arg(home)
+    .env("TURBO_FIXTURE_ENDPOINT", proxy.endpoint())
     .status()
     .await
     .map_err(|e| e.to_string())?;
     let rows = serde_json::to_value(metrics.traffic_snapshot().recent_requests)
         .map_err(|e| e.to_string())?;
-    let events=rows.as_array().ok_or("expected events")?.iter().map(|r|json!({"agent":r["origin"]["agent"],"apiFormat":r["origin"]["apiFormat"],"model":r["model"],"path":r["path"],"result":r["result"],"status":r["status"]})).collect::<Vec<_>>();
+    let events = rows
+        .as_array()
+        .ok_or("expected events")?
+        .iter()
+        .map(|r| {
+            json!({
+                "agent": r.pointer("/origin/agent").or_else(|| r.get("agent")),
+                "apiFormat": r.pointer("/origin/apiFormat"),
+                "model": r.get("model"), "path": r.get("path"),
+                "result": r.get("result"), "status": r.get("status"),
+            })
+        })
+        .collect::<Vec<_>>();
     eprintln!("local mock observations {}", json!(events));
     if let Some(e) = std::env::var_os("E") {
         super::super::save_json(&Path::new(&e).join("22-native/requests.json"), &events)?;
     }
+    let endpoint = proxy.endpoint().to_owned();
     app.shutdown()?;
     proxy.stop().await;
     assert!(result.success(), "client checks incomplete");
+    if upgrade && cases.iter().any(|(agent, _)| *agent == Agent::Codex) {
+        assert!(
+            events.iter().any(|r| r["agent"] == "codex"
+                && r["apiFormat"].is_null()
+                && r["path"] == "/v1/responses"
+                && r["status"] == 200
+                && r["result"] == "success"),
+            "no completed Codex request on the shared endpoint"
+        );
+    }
     if suite == "pi-stream" {
         assert_eq!(
             events.len(),
@@ -238,7 +275,21 @@ async fn native_client_matrix() -> Result<()> {
                     let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
                     assert!(raw.contains("&window") && raw.contains("*window"));
                 }
-                let restored = super::super::document::Document::load(&path, kind)?;
+                let mut restored = super::super::document::Document::load(&path, kind)?;
+                if upgrade && agent == Agent::Codex && path.ends_with("config.toml") {
+                    let custom = restored
+                        .value
+                        .get_mut("model_providers")
+                        .and_then(Value::as_object_mut)
+                        .and_then(|providers| providers.remove("custom"));
+                    assert_eq!(
+                        custom,
+                        Some(json!({
+                            "name": "custom", "wire_api": "responses", "base_url": endpoint,
+                            "experimental_bearer_token": "PROXY_MANAGED"
+                        }))
+                    );
+                }
                 let contents = restored.value.to_string();
                 let keys = restored
                     .value

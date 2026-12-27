@@ -3,6 +3,46 @@
 use super::{BTreeMap, Document, Result, Selection, Value, ensure_free, external_proxy, json};
 use crate::catalog::{CatalogModel, ReasoningLevel, client_model};
 
+// Resumed desktop threads may still select CC Switch's custom provider even
+// when a different root provider is active. Never authorize its public marker.
+pub(in crate::routing) fn bind_codex_proxy_placeholder(
+    cfg: &mut Document,
+    base: &str,
+    token: &str,
+) -> Result<()> {
+    let Some((local, _)) = base.split_once("/t/") else {
+        return Ok(());
+    };
+    let Some(custom) = cfg.value.pointer("/model_providers/custom") else {
+        return Ok(());
+    };
+    if custom["base_url"] != format!("{local}/v1")
+        || custom["wire_api"] != "responses"
+        || custom["experimental_bearer_token"] != crate::routing::CC_SWITCH_PLACEHOLDER
+        || custom["requires_openai_auth"] == true
+        || custom["enabled"] == false
+        || [
+            "env_key",
+            "api_key",
+            "auth",
+            "http_headers",
+            "env_http_headers",
+        ]
+        .iter()
+        .any(|key| custom.get(key).is_some())
+    {
+        return Ok(());
+    }
+    cfg.set(
+        &["model_providers", "custom", "base_url"],
+        json!(format!("{base}/v1")),
+    )?;
+    cfg.set(
+        &["model_providers", "custom", "experimental_bearer_token"],
+        json!(token),
+    )
+}
+
 fn check_effective_route(doc: &Value, selector: &str, base: &str) -> Result<()> {
     if let Some(profile) = doc.get("profile").and_then(Value::as_str)
         && let Some(settings) = doc.get("profiles").and_then(|p| p.get(profile))
@@ -51,6 +91,7 @@ pub(super) fn project(s: &Selection, docs: &mut [Document], base: &str, token: &
     };
     let id = s.provider_id();
     check_effective_route(&cfg.value, &id, base)?;
+    bind_codex_proxy_placeholder(cfg, base, token)?;
     let path = catalog.path.to_str().ok_or("模型目录路径无效")?;
     if cfg
         .value

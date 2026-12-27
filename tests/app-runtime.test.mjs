@@ -1979,6 +1979,30 @@ test("Codex 行按桌面状态显示启动、重启和验证，运行偏好不�
   }
 });
 
+test("Codex 桌面会话的 401 不会被其他会话的成功请求掩盖", async () => {
+  const now = Date.now();
+  const failed = { agent: "codex", threadId: "desktop", path: "/v1/responses", timestampMs: now - 2000,
+    route: "directHttp", result: "error", status: 401 };
+  const success = { ...failed, timestampMs: now, result: "success", status: 200 };
+  for (const [events, warning] of [
+    [[failed], true],
+    [[failed, { ...success, threadId: "t3" }], true],
+    [[failed, { ...success, result: "error" }], true],
+    [[failed, success], false],
+    [[{ ...failed, agent: "pi" }], false],
+    [[{ ...failed, path: "/v1/models" }], false],
+    [[{ ...failed, timestampMs: now - 360_000 }], false],
+  ]) {
+    const view = await liveRecoveryHarness({ serviceHealthy: true, configState: "managed", codexState: "active",
+      websocketEnabled: false, recentRequests: events });
+    assert.equal(view.codex.textContent, warning ? "认证失败" : "已生效");
+    assert.equal(view.codex.classList.contains("warning"), warning);
+    assert.equal(view.hint.hidden, !warning);
+    if (warning) assert.match(view.hint.textContent, /401.*密钥/);
+    assert.equal(view.restart.dataset.required, "false");
+  }
+});
+
 test("仅 Codex 自己持续回退时才在智能体行建议重启", async () => {
   const recentRequests = [60, 50, 40, 30, 20, 10].map((age) => ({
     timestampMs: Date.now() - age * 1000, path: "/v1/responses", route: "directHttp", result: "success",

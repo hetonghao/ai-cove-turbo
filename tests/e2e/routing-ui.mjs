@@ -882,6 +882,25 @@ export async function exercise(page, mode, snap) {
     await button("重试启动 Codex").click();
     await page.locator('[data-client="codex"]').getByText("等待请求").waitFor();
     assert.equal(await page.evaluate(() => window.agentTest.calls.filter((c) => c === "restart_codex").length), 2);
+    await page.evaluate(() => {
+      const request = { agent: "codex", path: "/v1/responses", route: "directHttp", timestampMs: Date.now(), model: "writer" };
+      Object.assign(window.agentTest.status, { codexState: "active", recentRequests: [
+        { ...request, id: 1, threadId: "desktop", status: 401, result: "error" },
+        { ...request, id: 2, threadId: "t3", status: 200, result: "success" },
+      ] });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    const codex = page.locator('[data-client="codex"]');
+    await codex.getByText("认证失败", { exact: true }).waitFor();
+    await codex.getByText(/401.*密钥/).waitFor();
+    await noOverflow();
+    await snap("codex-auth");
+    await page.evaluate(() => {
+      const recent = window.agentTest.status.recentRequests;
+      recent.push({ ...recent[1], id: 3, threadId: "desktop", timestampMs: Date.now() });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await codex.getByText("已生效", { exact: true }).waitFor();
     await manage("pi");
     const removeDefault = button("从 Pi 移除 gpt-6.2-sol");
     await removeDefault.click();

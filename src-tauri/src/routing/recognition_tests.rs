@@ -346,12 +346,25 @@ other: [one, two] # keep
     let mut app = prepared(home)?;
     app.auto_connect(false, false);
     let local = "http://127.0.0.1:34910/t/mcode-native/v1";
-    let redirected = original.replace("https://api.ai-cove.com/v1", local);
+    let redirected = read()?;
+    let settings = Agent::Mcode.native_documents(home, true)?;
+    let token = field(
+        &settings.first().ok_or("config")?.value,
+        "/custom_provider/mine/options/apiKey",
+    )?
+    .as_str()
+    .ok_or("local credential")?;
+    assert!(token.starts_with(super::super::LOCAL_PREFIX));
+    assert_eq!(
+        redirected,
+        original
+            .replace("https://api.ai-cove.com/v1", local)
+            .replace("sk-fixture-only", token)
+    );
     let state = json!(app.refresh());
     let client = agent(&state, "mcode")?;
     assert_eq!(client["modeProblem"], Value::Null);
     assert_eq!(client["error"], Value::Null);
-    assert_eq!(read()?, redirected);
     assert_eq!(field(client, "/native/defaultModel")?, "chat");
     assert_eq!(field(client, "/native/providers/0/route")?, "turbo");
     assert!(!state.to_string().contains("sk-fixture-only"));
@@ -458,18 +471,21 @@ fn verify_imported_key(manager: &mut Manager) -> Result<()> {
     Ok(())
 }
 
-async fn verify_client_auth(manager: &Manager) -> Result<()> {
+async fn verify_imported_route(manager: &Manager, token: &str) -> Result<()> {
     let route = manager
         .registry
         .find("pi-native")
         .ok_or("missing native route")?;
-    assert!(route.passthrough);
-    assert!(
+    assert!(route.accepts(token) && route.requires_token());
+    assert!(!route.accepts("sk-pi-client-fixture"));
+    assert_eq!(
         route
             .authorize()
             .await
-            .map_err(|()| "passthrough")?
-            .is_empty()
+            .map_err(|()| "imported credential")?
+            .get("authorization")
+            .ok_or("auth header")?,
+        "Bearer sk-pi-client-fixture"
     );
     assert!(!route.accepts("turbo_local_fake"));
     Ok(())
@@ -502,11 +518,11 @@ async fn auto_connect_migrates_one_scoped_key_preserves_login_and_honors_direct_
         field(&first, "/providers/mine/baseUrl")?,
         "http://127.0.0.1:44175/t/pi-native/v1"
     );
-    assert_eq!(
-        field(&first, "/providers/mine/apiKey")?,
-        "sk-pi-client-fixture"
-    );
-    verify_client_auth(&manager).await?;
+    let first_token = field(&first, "/providers/mine/apiKey")?
+        .as_str()
+        .ok_or("token")?;
+    assert!(first_token.starts_with(super::super::LOCAL_PREFIX));
+    verify_imported_route(&manager, first_token).await?;
     manager.set_key(None, Some("sk-global-test"))?;
     assert_eq!(first, read()?);
     manager.set_key(Some(Agent::Pi), Some("sk-pi-replacement"))?;
@@ -519,7 +535,8 @@ async fn auto_connect_migrates_one_scoped_key_preserves_login_and_honors_direct_
         .registry
         .find("pi-native")
         .ok_or("missing renewed route")?;
-    assert!(route.accepts(token) && !route.passthrough);
+    assert!(route.accepts(token) && route.requires_token());
+    assert!(!route.accepts(first_token));
     assert_eq!(
         route
             .authorize()
@@ -570,6 +587,85 @@ async fn auto_connect_migrates_one_scoped_key_preserves_login_and_honors_direct_
         fs::read_to_string(home.join(".gemini/config/config.json")).map_err(|e| e.to_string())?,
         agy
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn saved_agent_key_survives_client_reconfiguration_without_using_a_global_key() -> Result<()>
+{
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let home = tmp.path();
+    let file = ".pi/agent/models.json";
+    let original = r#"{"providers":{"mine":{"baseUrl":"https://api.ai-cove.com/v1","apiKey":"sk-pi-client-fixture","models":[{"id":"writer"}]}}}"#;
+    write(home, file, original)?;
+    let mut app = prepared(home)?;
+    app.auto_connect(false, false);
+    app.shutdown()?;
+    let changed = original.replace("sk-pi-client-fixture", "PROXY_MANAGED");
+    assert!(app.set_key(Some(Agent::Pi), Some("PROXY_MANAGED")).is_err());
+    assert!(app.set_key(None, Some(" PROXY_MANAGED ")).is_err());
+    write(home, file, &changed)?;
+    app.listen("http://127.0.0.1:34910/v1");
+    app.recover();
+    app.auto_connect(false, false);
+    let config = super::super::read_json::<Value>(&home.join(file))?.ok_or("config")?;
+    let token = field(&config, "/providers/mine/apiKey")?
+        .as_str()
+        .ok_or("token")?;
+    verify_imported_route(&app, token).await?;
+    let route = app.registry.find("pi-native").ok_or("route")?;
+    assert!(!route.accepts("PROXY_MANAGED"));
+    app.set_store_locked(true);
+    assert!(route.authorize().await.is_err());
+    assert!(!route.accepts(token));
+    app.set_store_locked(false);
+    app.shutdown()?;
+    assert_eq!(
+        super::super::read_json::<Value>(&home.join(file))?,
+        Some(serde_json::from_str(&changed).map_err(|e| e.to_string())?)
+    );
+    Ok(())
+}
+
+#[test]
+fn codex_ignores_unrelated_custom_credentials_and_foreign_proxy_addresses() -> Result<()> {
+    for (url, token, extra) in [
+        ("http://127.0.0.1:34910/v1", "sk-other-account", ""),
+        ("http://127.0.0.1:34911/v1", "PROXY_MANAGED", ""),
+        ("https://elsewhere.example/v1", "PROXY_MANAGED", ""),
+        (
+            "http://127.0.0.1:34910/v1",
+            "PROXY_MANAGED",
+            "env_key='OTHER_KEY'",
+        ),
+        (
+            "http://127.0.0.1:34910/v1",
+            "PROXY_MANAGED",
+            "requires_openai_auth=true",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let home = tmp.path();
+        let mut app = prepared(home)?;
+        let config = format!(
+            "model_provider='cove'\n[model_providers.cove]\nbase_url='https://api.ai-cove.com/v1'\nexperimental_bearer_token='sk-cove-fixture'\n[model_providers.custom]\nbase_url='{url}'\nwire_api='responses'\nexperimental_bearer_token='{token}'\n{extra}\n"
+        );
+        write(home, ".codex/config.toml", &config)?;
+        let custom = || -> Result<Value> {
+            let docs = Agent::Codex.native_documents(home, false)?;
+            Ok(field(
+                &docs.first().ok_or("config")?.value,
+                "/model_providers/custom",
+            )?
+            .clone())
+        };
+        let original = custom()?;
+        app.auto_connect(true, false);
+        assert!(app.native_active(Agent::Codex));
+        assert_eq!(custom()?, original);
+        app.shutdown()?;
+        assert_eq!(custom()?, original);
+    }
     Ok(())
 }
 
@@ -961,13 +1057,17 @@ fn explicit_assignment_replaces_native_connection_and_restores_the_original() ->
         .registry
         .find(&Agent::Agy.native_id())
         .ok_or("native")?;
-    assert!(first.passthrough);
+    let applied = super::super::read_json::<Value>(&path)?.ok_or("config")?;
+    let token = field(&applied, "/gateway/apiKey")?
+        .as_str()
+        .ok_or("token")?;
+    assert!(first.accepts(token) && first.requires_token());
     let mut request = choose(&manager, Agent::Agy)?;
     request.model_ids.remove(0);
     request.default_id = request.model_ids.first().cloned();
     let preview = manager.preview(&request)?;
     let id = manager.apply(&preview.ticket)?;
-    assert!(!first.accepts("sk-previous"));
+    assert!(!first.accepts(token));
     assert!(!manager.registry.find(&id).ok_or("new binding")?.native);
     assert_eq!(
         json!(manager.refresh())

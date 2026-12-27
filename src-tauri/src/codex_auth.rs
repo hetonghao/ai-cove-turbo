@@ -13,7 +13,7 @@ pub(super) async fn effective_auth_headers(config_path: Option<&Path>) -> Option
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")))?;
     let config_path = config_path.map_or_else(|| codex_home.join("config.toml"), Path::to_path_buf);
     let key = resolve_api_key(&codex_home, &config_path).await?;
-    if key.starts_with(crate::routing::LOCAL_PREFIX) {
+    if crate::routing::is_proxy_token(&key) {
         return None;
     }
     let authorization = HeaderValue::from_str(&format!("Bearer {}", key.trim())).ok()?;
@@ -249,15 +249,18 @@ experimental_bearer_token = "sk-provider-token"
     }
 
     #[tokio::test]
-    async fn managed_local_token_cannot_be_used_for_discovery()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn proxy_tokens_cannot_be_used_for_discovery() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let config = dir.path().join("config.toml");
-        fs::write(
-            &config,
-            "model_provider = 'custom'\n[model_providers.custom]\nexperimental_bearer_token = 'turbo_local_example'",
-        )?;
-        assert!(super::effective_auth_headers(Some(&config)).await.is_none());
+        for token in ["turbo_local_example", "PROXY_MANAGED"] {
+            fs::write(
+                &config,
+                format!(
+                    "model_provider = 'custom'\n[model_providers.custom]\nexperimental_bearer_token = '{token}'"
+                ),
+            )?;
+            assert!(super::effective_auth_headers(Some(&config)).await.is_none());
+        }
         Ok(())
     }
 

@@ -13,6 +13,69 @@ const WRONG_ENDPOINT: Rejection = (
 );
 const CREDENTIALS: [&str; 3] = ["authorization", "x-api-key", "x-goog-api-key"];
 
+fn credential_parameter(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "key"
+            | "api_key"
+            | "api-key"
+            | "apikey"
+            | "token"
+            | "access_token"
+            | "authorization"
+            | "x-api-key"
+            | "x-goog-api-key"
+    )
+}
+
+fn remove_client_credentials(headers: &mut HeaderMap) {
+    for name in CREDENTIALS.into_iter().chain([
+        "api-key",
+        "openai-api-key",
+        "x-openai-api-key",
+        "proxy-authorization",
+        "cookie",
+        "x-forwarded-authorization",
+        "x-auth-token",
+    ]) {
+        headers.remove(name);
+    }
+}
+
+fn prepare_local_request(state: &ProxyState, request: &mut AxumRequest) -> Result<(), Rejection> {
+    let uri = request.uri();
+    let target = super::resolve_target(&state.upstream, uri);
+    if !state.is_cove()
+        || !matches!(target.path(), "/v1" | "/v1beta")
+            && !target.path().starts_with("/v1/")
+            && !target.path().starts_with("/v1beta/")
+    {
+        return Err(WRONG_ENDPOINT);
+    }
+    if let Some(query) = uri.query() {
+        // Keep unrelated parameters byte-for-byte, including Gemini's alt=sse.
+        let filtered = query
+            .split('&')
+            .filter(|field| {
+                !url::form_urlencoded::parse(field.as_bytes())
+                    .any(|(k, _)| credential_parameter(&k))
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        if filtered != query {
+            let path = uri.path();
+            let next = if filtered.is_empty() {
+                path.to_owned()
+            } else {
+                format!("{path}?{filtered}")
+            };
+            *request.uri_mut() = next.parse::<Uri>().map_err(|_| WRONG_ENDPOINT)?;
+        }
+    }
+    remove_client_credentials(request.headers_mut());
+    Ok(())
+}
+
 fn credentials(headers: &HeaderMap) -> impl Iterator<Item = &str> {
     CREDENTIALS
         .into_iter()
@@ -57,11 +120,14 @@ pub(super) fn resolve(state: &mut ProxyState, request: &mut AxumRequest) -> Resu
         {
             return Err(AUTH_ERROR);
         }
+        if state.registry.has_key_store() {
+            prepare_local_request(state, request)?;
+        }
         return Ok(());
     };
     let (id, suffix) = rest.split_once('/').ok_or(AUTH_ERROR)?;
     let binding = state.registry.find(id).ok_or(AUTH_ERROR)?;
-    if auth.next().is_some() || !first.is_some_and(|token| binding.accepts(token)) {
+    if auth.next().is_some() || !binding.accepts(first.unwrap_or_default()) {
         return Err(AUTH_ERROR);
     }
     drop(auth);
@@ -93,12 +159,9 @@ pub(super) fn resolve(state: &mut ProxyState, request: &mut AxumRequest) -> Resu
             "Managed requests require an unencoded body",
         ));
     }
-    if url::form_urlencoded::parse(query.as_bytes()).any(|(k, v)| {
-        matches!(
-            k.to_ascii_lowercase().as_str(),
-            "key" | "api_key" | "apikey" | "token" | "access_token" | "authorization"
-        ) || v.contains(LOCAL_PREFIX)
-    }) {
+    if url::form_urlencoded::parse(query.as_bytes())
+        .any(|(k, v)| credential_parameter(&k) || v.contains(LOCAL_PREFIX))
+    {
         return Err(AUTH_ERROR);
     }
     let next = if query.is_empty() {
@@ -112,18 +175,8 @@ pub(super) fn resolve(state: &mut ProxyState, request: &mut AxumRequest) -> Resu
         header::ACCEPT_ENCODING,
         header::HeaderValue::from_static("identity"),
     );
-    if !binding.passthrough {
-        for key in CREDENTIALS {
-            headers.remove(key);
-        }
-    }
-    for key in [
-        "proxy-authorization",
-        "cookie",
-        "x-ai-cove-client",
-        "x-ai-cove-client-version",
-        "x-forwarded-authorization",
-    ] {
+    remove_client_credentials(headers);
+    for key in ["x-ai-cove-client", "x-ai-cove-client-version"] {
         headers.remove(key);
     }
     if headers

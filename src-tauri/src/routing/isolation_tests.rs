@@ -232,7 +232,7 @@ async fn wire_matrix_rejects_cross_protocol_and_replay() -> TestResult {
     f.finish([1, 0]).await
 }
 
-async fn start_response_routes(
+async fn start_response_proxy(
     home: &std::path::Path,
     addr: SocketAddr,
 ) -> TestResult<(Manager, proxy::ProxyHandle)> {
@@ -253,6 +253,238 @@ async fn start_response_routes(
     )
     .await?;
     app.listen(proxy.endpoint());
+    Ok((app, proxy))
+}
+
+async fn verify_plain_requests(
+    client: &reqwest::Client,
+    root: &str,
+    requests: &mut tokio::sync::mpsc::UnboundedReceiver<(Uri, HeaderMap)>,
+) -> TestResult {
+    for (path, product, expected) in [
+        ("/v1/responses", "codex_desktop/1.0", "sk-codex-saved"),
+        ("/v1/chat/completions", "pi-coding-agent/1.0", "sk-pi-saved"),
+        ("/codex/responses", "unknown", "sk-codex-saved"),
+        ("/v1/messages", "claude-cli/2.0", "fake-upstream-secret"),
+        (
+            "/v1beta/models/demo:generateContent",
+            "unknown",
+            "fake-upstream-secret",
+        ),
+    ] {
+        let response = client
+            .post(format!("{root}{path}?key=old&alt=sse&api%5Fkey=old"))
+            .header("user-agent", product)
+            .header("x-ai-cove-agent", "2")
+            .header("cookie", "old")
+            .header("x-api-key", "old")
+            .header("x-goog-api-key", "old")
+            .bearer_auth("PROXY_MANAGED")
+            .body(r#"{"model":"writer"}"#)
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let (uri, headers) = requests.recv().await.ok_or("request")?;
+        assert_eq!(
+            headers
+                .get("authorization")
+                .ok_or("authorization")?
+                .to_str()?,
+            format!("Bearer {expected}"),
+            "{product} {path}"
+        );
+        assert_eq!(headers.get_all("authorization").iter().count(), 1);
+        assert_eq!(uri.query(), Some("alt=sse"));
+        for name in ["x-api-key", "x-goog-api-key", "cookie"] {
+            assert!(!headers.contains_key(name));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn plain_api_uses_saved_keys_and_never_forwards_client_credentials() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let upstream = Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
+        let _ = tx.send((uri, headers));
+        async { axum::Json(json!({"id":"resp_test","status":"completed"})) }
+    });
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, upstream).await;
+    });
+    let (mut app, proxy) = start_response_proxy(temp.path(), addr).await?;
+    app.set_key(Some(Agent::Codex), Some("sk-codex-saved"))?;
+    app.set_key(Some(Agent::Pi), Some("sk-pi-saved"))?;
+    let client = reqwest::Client::new();
+    let root = proxy.endpoint().trim_end_matches("/v1");
+    verify_plain_requests(&client, root, &mut requests).await?;
+    app.set_key(None, Some("sk-replaced-global"))?;
+    let get = || client.get(format!("{root}/v1/models"));
+    assert_eq!(get().send().await?.status(), StatusCode::OK);
+    assert_eq!(
+        requests
+            .recv()
+            .await
+            .ok_or("models")?
+            .1
+            .get("authorization")
+            .ok_or("auth")?,
+        "Bearer sk-replaced-global"
+    );
+    let (source, _, sequence) = app.discover_for(Some(Agent::Pi))?;
+    assert!(
+        app.finish_discovery(
+            &source,
+            &sequence,
+            Err(crate::routing::candidates::DiscoveryError::Unauthorized)
+        )
+        .is_err()
+    );
+    assert_eq!(
+        get().header("user-agent", "pi/1.0").send().await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(requests.try_recv().is_err());
+    app.set_key(None, None)?;
+    assert_eq!(
+        get().bearer_auth("client-key").send().await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let body = r#"{"model":"writer","client_metadata":{"x-codex-turn-metadata":"{}"}}"#;
+    assert_eq!(
+        client
+            .post(format!("{root}/v1/responses"))
+            .body(body)
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        requests
+            .recv()
+            .await
+            .ok_or("turn")?
+            .1
+            .get("authorization")
+            .ok_or("auth")?,
+        "Bearer sk-codex-saved"
+    );
+    app.set_store_locked(true);
+    assert_eq!(
+        get()
+            .header("originator", "codex_desktop")
+            .send()
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(requests.try_recv().is_err());
+    app.set_store_locked(false);
+    app.shutdown()?;
+    proxy.stop().await;
+    task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_desktop_custom_and_current_provider_use_the_saved_agent_key() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let upstream = Router::new().fallback(|uri: Uri, headers: HeaderMap| async move {
+        if uri.path() != "/v1/responses" {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        if headers
+            .get("authorization")
+            .is_none_or(|v| v != "Bearer sk-codex-saved")
+        {
+            return (StatusCode::UNAUTHORIZED, "无效的令牌").into_response();
+        }
+        axum::Json(json!({"id":"resp_ok","status":"completed","model":"writer"})).into_response()
+    });
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, upstream).await;
+    });
+    let (mut app, proxy) = start_response_proxy(home, addr).await?;
+    let path = home.join(".codex/config.toml");
+    fs::create_dir_all(home.join(".codex"))?;
+    let config = format!(
+        r#"model_provider = "ai-cove"
+model = "writer"
+[model_providers.ai-cove]
+base_url = "{0}"
+wire_api = "responses"
+env_key = "TURBO_FIXTURE_UNSET_KEY"
+[model_providers.custom]
+name = "custom"
+base_url = "{0}"
+wire_api = "responses"
+experimental_bearer_token = "PROXY_MANAGED"
+"#,
+        proxy.endpoint()
+    );
+    fs::write(
+        &path,
+        config.replace(
+            "env_key = \"TURBO_FIXTURE_UNSET_KEY\"",
+            "experimental_bearer_token = \"sk-codex-saved\"",
+        ),
+    )?;
+    app.auto_connect(true, false);
+    app.shutdown()?;
+    fs::write(&path, &config)?;
+    let read =
+        || -> TestResult<Value> { Ok(Agent::Codex.native_documents(home, false)?.remove(0).value) };
+    let original = read()?;
+    app.listen(proxy.endpoint());
+    app.recover();
+    app.auto_connect(true, false);
+    let current = read()?;
+    let providers = field(&current, "/model_providers")?;
+    let client = reqwest::Client::new();
+    for name in ["custom", "ai-cove"] {
+        let provider = providers.get(name).ok_or("missing provider")?;
+        let base = field(provider, "/base_url")?.as_str().ok_or("url")?;
+        let token = field(provider, "/experimental_bearer_token")?
+            .as_str()
+            .ok_or("token")?;
+        let send = |auth: &str| {
+            client
+                .post(format!("{base}/responses"))
+                .bearer_auth(auth)
+                .body(r#"{"model":"writer","input":"fixture"}"#)
+                .send()
+        };
+        let response = send(token).await?;
+        assert_eq!(response.status(), StatusCode::OK, "{name}");
+        response.bytes().await?;
+        assert!(token.starts_with(crate::routing::LOCAL_PREFIX));
+        assert!(provider.get("env_key").is_none());
+        assert_eq!(
+            send("PROXY_MANAGED").await?.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert!(!fs::read_to_string(&path)?.contains("sk-codex-saved"));
+    app.shutdown()?;
+    assert_eq!(read()?, original);
+    proxy.stop().await;
+    task.abort();
+    Ok(())
+}
+
+async fn start_response_routes(
+    home: &std::path::Path,
+    addr: SocketAddr,
+) -> TestResult<(Manager, proxy::ProxyHandle, String)> {
+    let (mut app, proxy) = start_response_proxy(home, addr).await?;
+    app.set_key(Some(Agent::Codex), Some("codex-fixture"))?;
     crate::routing::save_json(
         &home.join(".pi/agent/models.json"),
         &json!({"providers":{"mine":{"api":"openai-responses","baseUrl":"https://api.ai-cove.com/v1","apiKey":"pi-fixture","models":[{"id":"same"},{"id":"never-requested"}]}}}),
@@ -263,7 +495,15 @@ async fn start_response_routes(
         "model_provider='mine'\nmodel='same'\n[model_providers.mine]\nbase_url='https://api.ai-cove.com/v1'\nwire_api='responses'\n",
     )?;
     app.auto_connect(false, false);
-    Ok((app, proxy))
+    let config =
+        fs::read_to_string(home.join(".codex/config.toml"))?.parse::<toml_edit::DocumentMut>()?;
+    let token = config
+        .get("model_providers")
+        .and_then(|p| p.get("mine"))
+        .and_then(|p| p.get("experimental_bearer_token"))
+        .and_then(toml_edit::Item::as_str)
+        .ok_or("local credential")?;
+    Ok((app, proxy, token.to_owned()))
 }
 
 #[tokio::test]
@@ -295,14 +535,13 @@ async fn response_capabilities_follow_active_versions_without_reopening_the_vaul
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
-    let (mut app, proxy) = start_response_routes(temp.path(), addr).await?;
+    let (mut app, proxy, token) = start_response_routes(temp.path(), addr).await?;
     let registry = app.registry.clone();
     let statuses = || proxy.binding_capabilities(&registry.active_cove_bindings());
     let pi = registry.find(&Agent::Pi.native_id()).ok_or("Pi")?;
     let codex = registry.find(&Agent::Codex.native_id()).ok_or("Codex")?;
     proxy.set_capability_for_test("same", proxy::CapabilityTransport::WebSocket);
     assert!(statuses().is_empty());
-    let reads = app.vault_reads();
     let send = |id: &str, key: &str| {
         reqwest::Client::new()
             .post(format!(
@@ -313,13 +552,22 @@ async fn response_capabilities_follow_active_versions_without_reopening_the_vaul
             .body(r#"{"model":"same"}"#)
             .send()
     };
-    for (binding, key) in [(&pi, "pi-fixture"), (&codex, "codex-fixture")] {
-        assert!(send(&binding.target_id, key).await?.status().is_success());
+    for (binding, client_key, saved_key) in [
+        (&pi, "pi-fixture", "fake-upstream-secret"),
+        (&codex, token.as_str(), "codex-fixture"),
+    ] {
+        assert!(
+            send(&binding.target_id, client_key)
+                .await?
+                .status()
+                .is_success()
+        );
         assert_eq!(
             tokio::time::timeout(std::time::Duration::from_secs(3), probes.recv()).await?,
-            Some((format!("Bearer {key}"), "models=same".into()))
+            Some((format!("Bearer {saved_key}"), "models=same".into()))
         );
     }
+    let reads = app.vault_reads();
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         while statuses().len() < 2 {
             tokio::task::yield_now().await;
@@ -340,30 +588,41 @@ async fn response_capabilities_follow_active_versions_without_reopening_the_vaul
             .any(|a| a.get("id").and_then(Value::as_str) == Some("pi")
                 && a.get("nativeVersion").and_then(Value::as_str) == Some(pi.version.as_str()))
     );
-    assert!(
-        send(&pi.target_id, "pi-fixture")
-            .await?
-            .status()
-            .is_success()
-    );
-    assert!(
-        send(&pi.target_id, "other-fixture")
-            .await?
-            .status()
-            .is_success()
-    );
-    assert_eq!(
-        tokio::time::timeout(std::time::Duration::from_secs(3), probes.recv()).await?,
-        Some(("Bearer other-fixture".into(), "models=same".into()))
-    );
-    assert!(!statuses().contains_key(&pi.version));
     assert_eq!(app.vault_reads(), reads);
+    for key in ["pi-fixture", "other-fixture"] {
+        assert!(send(&pi.target_id, key).await?.status().is_success());
+    }
+    assert!(probes.try_recv().is_err());
+    assert!(statuses().contains_key(&pi.version));
+    app.set_key(None, Some("sk-rotated-global"))?;
+    assert!(!statuses().contains_key(&pi.version));
     app.disconnect(Agent::Codex)?;
     assert!(statuses().is_empty());
     assert_eq!(generations.load(Ordering::Relaxed), 4);
     app.shutdown()?;
     proxy.stop().await;
     server.abort();
+    Ok(())
+}
+
+fn verify_pi_upload(headers: &HeaderMap, bytes: &Bytes, input: &str, compress: bool) -> TestResult {
+    assert_eq!(
+        headers.get("authorization").ok_or("auth")?,
+        "Bearer sk-pi-fixture"
+    );
+    assert_eq!(headers.get_all("x-ai-cove-agent").iter().count(), 1);
+    assert_eq!(headers.get("x-ai-cove-agent").ok_or("agent")?, "2");
+    let encoding = headers.get("content-encoding").cloned();
+    if compress {
+        assert_eq!(
+            encoding.as_ref().and_then(|v| v.to_str().ok()),
+            Some("zstd")
+        );
+        assert_eq!(zstd::stream::decode_all(bytes.as_ref())?, input.as_bytes());
+    } else {
+        assert!(encoding.is_none());
+        assert_eq!(bytes.as_ref(), input.as_bytes());
+    }
     Ok(())
 }
 
@@ -412,6 +671,11 @@ async fn native_pi_uses_the_actual_endpoint_and_records_http_compression() -> Te
     let config = json!({"providers":{"mine":{"api":"openai-completions", "baseUrl":"https://api.ai-cove.com/v1", "apiKey":"sk-pi-fixture", "models":[{"id":"same"}]}}});
     crate::routing::save_json(&path, &config)?;
     manager.auto_connect(false, false);
+    let applied = crate::routing::read_json::<Value>(&path)?.ok_or("config")?;
+    let local_key = field(&applied, "/providers/mine/apiKey")?
+        .as_str()
+        .ok_or("token")?;
+    assert!(local_key.starts_with(crate::routing::LOCAL_PREFIX));
     let client = reqwest::Client::new();
     let base = proxy.endpoint().trim_end_matches("/v1");
     for (endpoint, api, model, len, compress) in [
@@ -437,26 +701,14 @@ async fn native_pi_uses_the_actual_endpoint_and_records_http_compression() -> Te
             .header("x-ai-cove-agent", "0")
             .header("x-ai-cove-agent", "18")
             .header("connection", "x-ai-cove-agent")
-            .bearer_auth("sk-pi-fixture")
+            .bearer_auth(local_key)
             .body(input.clone())
             .send()
             .await?;
         assert_eq!(response.status(), StatusCode::OK);
         response.bytes().await?;
         let (headers, bytes) = rx.recv().await.ok_or("missing upload")?;
-        assert_eq!(headers.get_all("x-ai-cove-agent").iter().count(), 1);
-        assert_eq!(headers.get("x-ai-cove-agent").ok_or("agent")?, "2");
-        let encoding = headers.get("content-encoding").cloned();
-        if compress {
-            assert_eq!(
-                encoding.as_ref().and_then(|v| v.to_str().ok()),
-                Some("zstd")
-            );
-            assert_eq!(zstd::stream::decode_all(bytes.as_ref())?, input.as_bytes());
-        } else {
-            assert!(encoding.is_none());
-            assert_eq!(bytes, input);
-        }
+        verify_pi_upload(&headers, &bytes, &input, compress)?;
         let snapshot = metrics.traffic_snapshot();
         let event = json!(snapshot.recent_requests.last().ok_or("no traffic event")?);
         assert_eq!(event.pointer("/origin/agent"), Some(&json!("pi")));
@@ -472,7 +724,7 @@ async fn native_pi_uses_the_actual_endpoint_and_records_http_compression() -> Te
 }
 
 #[tokio::test]
-async fn native_proxy_forwards_original_auth_then_uses_scoped_key_without_leaks() -> TestResult {
+async fn native_proxy_uses_imported_then_explicit_keys_without_leaks() -> TestResult {
     let temp = tempfile::tempdir()?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -523,6 +775,7 @@ async fn native_proxy_forwards_original_auth_then_uses_scoped_key_without_leaks(
             .ok_or("base")?;
         assert!(base.starts_with("http://127.0.0.1:") && base.ends_with("/t/pi-native/v1"));
         let secret = config.get("apiKey").and_then(Value::as_str).ok_or("key")?;
+        assert!(secret.starts_with(crate::routing::LOCAL_PREFIX));
         let response = client
             .post(format!("{base}/chat/completions"))
             .bearer_auth(secret)

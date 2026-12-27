@@ -4,18 +4,15 @@ const text = "LOCAL_TURBO_OK";
 const usage = { input_tokens: 1, output_tokens: 1, total_tokens: 2 };
 export function fixtureServer(observed, { delayChatEnd = false } = {}) {
   return createServer(async (req, res) => {
-    const nativeAuth =
-      process.env.TURBO_QA_UPGRADE === "1" &&
-      [req.headers["x-api-key"], req.headers["x-goog-api-key"]].includes("fake-upstream-secret");
-    if (
-      (!nativeAuth && req.headers.authorization !== "Bearer fake-upstream-secret") ||
-      !req.url.startsWith("/gateway/")
-    ) {
+    const upgrade = process.env.TURBO_QA_UPGRADE === "1";
+    const key = upgrade ? "sk-imported-fixture" : "fake-upstream-secret";
+    const prefix = upgrade ? "" : "/gateway";
+    if (req.headers.authorization !== "Bearer " + key || !req.url.startsWith(prefix + "/v1")) {
       res.writeHead(403);
       res.end();
       return;
     }
-    const path = req.url.split("?")[0].slice(8);
+    const path = req.url.split("?")[0].slice(prefix.length);
     let raw = "";
     for await (const part of req) raw += part;
     let input;

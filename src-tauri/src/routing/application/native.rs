@@ -124,16 +124,24 @@ impl Manager {
         Ok(())
     }
 
+    // Only replace a client's authentication field when it has a dedicated
+    // key or an explicit choice. All upstream requests use saved credentials.
+    fn manages_key_field(&self, agent: Agent) -> bool {
+        self.sources.agent_keys.contains_key(&agent) || self.sources.key_choices.contains(&agent)
+    }
+
     fn migrate_key(&mut self, agent: Agent, info: &Inspection) -> Result<()> {
-        if self.sources.agent_keys.contains_key(&agent) || self.sources.key_choices.contains(&agent)
-        {
+        if self.manages_key_field(agent) {
             return Ok(());
         }
+        if info.mixed_auth {
+            return Err("同一密钥还用于其他地址，未自动导入。请在 Turbo 设置密钥。".into());
+        }
         if info.keys.len() > 1 {
-            return Err("检测到多把 AI Cove 密钥，已保留各自的认证。可手动指定专属密钥。".into());
+            return Err("检测到多把 AI Cove 密钥，未自动导入。可手动指定专属密钥。".into());
         }
         if info.external_key {
-            return Err("密钥由客户端管理。Turbo 不会执行配置中的取密钥命令。".into());
+            return Err("未能导入客户端密钥。Turbo 不执行取密钥命令，请在此设置密钥。".into());
         }
         if let Some(key) = info.keys.first() {
             self.sources.set_key(
@@ -143,6 +151,7 @@ impl Manager {
                 Some(key),
                 false,
             )?;
+            self.registry.sync_keys(&self.sources);
         }
         Ok(())
     }
@@ -228,7 +237,6 @@ impl Manager {
         for app in Agent::ALL {
             if owner.is_some_and(|o| o != app)
                 || (owner.is_none() && self.sources.agent_keys.contains_key(&app))
-                || !self.sources.key_choices.contains(&app)
                 || self.prefers_direct(app)
             {
                 continue;
@@ -281,7 +289,7 @@ impl Manager {
         if conflict {
             return Err("连接已在外部修改，保留客户端设置".into());
         }
-        let info = agent.inspect_documents(&docs, &local, true);
+        let info = agent.inspect_documents(&docs, &local, !self.manages_key_field(agent));
         if info.links.is_empty() {
             return Ok(false);
         }
@@ -291,10 +299,8 @@ impl Manager {
             self.key_notes.remove(&agent);
         }
         let source = self.sources.effective(PRESET, Some(agent))?;
-        let replace =
-            self.sources.key_choices.contains(&agent) && source.credential_version.is_some();
-        // The original Codex integration already owns its URL and WebSocket settings.
-        // Preserve the legacy session handshake unless a key override is requested.
+        let replace = self.manages_key_field(agent) && source.credential_version.is_some();
+        // Codex can also use the shared listener with the global key.
         if agent == Agent::Codex && legacy_codex && !replace {
             return Ok(true);
         }
@@ -318,7 +324,7 @@ impl Manager {
         } else {
             String::new()
         };
-        let auth = if replace {
+        let auth = if source.credential_version.is_some() {
             source.headers(&self.vault)?
         } else {
             axum::http::HeaderMap::default()
@@ -473,7 +479,6 @@ impl Manager {
     }
 }
 
-// Credential fields are replaced only after an explicit user choice.
 fn redirect(
     docs: &mut [super::Document],
     agent: Agent,
@@ -510,6 +515,7 @@ fn redirect(
                 }
                 prefix.push("experimental_bearer_token");
                 doc.set(&prefix, json!(token))?;
+                crate::routing::adapters::bind_codex_proxy_placeholder(doc, base, token)?;
             } else {
                 let path = link
                     .auth

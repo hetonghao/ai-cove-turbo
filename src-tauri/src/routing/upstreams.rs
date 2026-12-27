@@ -178,6 +178,9 @@ impl Upstream {
         self.headers_for_key(self.secret(vault)?)
     }
     pub(super) fn headers_for_key(&self, key: String) -> Result<HeaderMap> {
+        if super::is_proxy_token(&key) {
+            return Err("本机代理令牌无法用作 AI Cove 密钥".into());
+        }
         let (header_name, value) = match self.auth {
             Auth::Bearer => (header::AUTHORIZATION, format!("Bearer {key}")),
             Auth::Anthropic => (header::HeaderName::from_static("x-api-key"), key),
@@ -330,7 +333,7 @@ impl Upstreams {
         if let Some(value) = key
             && (value.is_empty()
                 || value.len() > 2048
-                || value.starts_with(LOCAL_PREFIX)
+                || super::is_proxy_token(value)
                 || !value.bytes().all(|c| c.is_ascii_graphic()))
         {
             return Err("请输入有效的 AI Cove API 密钥".into());

@@ -4,6 +4,12 @@ mod candidates;
 pub(crate) use crate::cc_switch::api_format::ApiFormat;
 pub(crate) type Result<T> = std::result::Result<T, String>;
 
+pub(crate) const CC_SWITCH_PLACEHOLDER: &str = "PROXY_MANAGED";
+
+pub(crate) fn is_proxy_token(key: &str) -> bool {
+    key.starts_with(LOCAL_PREFIX) || key == CC_SWITCH_PLACEHOLDER
+}
+
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{fs, io::Write, path::Path};

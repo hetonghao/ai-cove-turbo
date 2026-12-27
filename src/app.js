@@ -15,7 +15,7 @@
   const CONNECTION_DRAG_THRESHOLD_PX = 36;
   const LIVE_TAIL_THRESHOLD_PX = 24;
   const AI_COVE_URL = "https://ai-cove.com";
-  const HTTP_DEGRADATION_WINDOW_MS = 5 * 60_000;
+  const CODEX_RECENT_WINDOW_MS = 5 * 60_000;
   const HTTP_DEGRADATION_MIN_SPAN_MS = 30_000;
   const HTTP_DEGRADATION_MIN_REQUESTS = 5;
   const MODEL_CONTEXT_MIN = 125_000;
@@ -1076,16 +1076,35 @@
     return null;
   }
 
-  function codexRestartAdvice() {
+  function recentCodexResponses(version) {
+    const cutoff = Date.now() - CODEX_RECENT_WINDOW_MS;
+    return (Array.isArray(state.recentRequests) ? state.recentRequests : []).filter((request) =>
+      requestAgent(request) === "codex" && request.path === "/v1/responses" &&
+      (!request.origin?.version || request.origin.version === version) && Number(request.timestampMs) >= cutoff);
+  }
+
+  function codexAuthFailed(responses) {
+    // Legacy desktop and T3 sessions can use different provider credentials.
+    const failed = new Set();
+    for (const request of responses) {
+      const session = request.origin?.version || request.threadId || request.sessionId || "";
+      if (request.status === 401) failed.add(session);
+      else if (["success", "fallback"].includes(request.result) &&
+        ((request.status >= 200 && request.status < 300) ||
+          (request.status === 101 && request.transport === "WS" && request.route === "hybridWs" && request.result === "success"))) {
+        failed.delete(session);
+      }
+    }
+    return failed.size > 0;
+  }
+
+  function codexRestartAdvice(responses) {
     if (state.codexState === "restart_failed") {
       return state.configMessage || "Codex 未能重新启动，请手动打开或重试。";
     }
     if (state.websocketEnabled && state.codexState === "active" && !noUpstreamWebsocketModels()) {
-      const cutoff = Date.now() - HTTP_DEGRADATION_WINDOW_MS;
-      const responses = (Array.isArray(state.recentRequests) ? state.recentRequests : [])
-        .filter((request) => requestAgent(request) === "codex" && request.path === "/v1/responses" && Number(request.timestampMs) >= cutoff);
       const latestResponse = responses.at(-1);
-      const directHttp = responses.filter((request) => request.route === "directHttp" && !isNetworkIssue(request));
+      const directHttp = responses.filter((request) => request.route === "directHttp" && request.status !== 401 && !isNetworkIssue(request));
       const timestamps = directHttp.map((request) => Number(request.timestampMs));
       const sustained = directHttp.length >= HTTP_DEGRADATION_MIN_REQUESTS
         && latestResponse?.route === "directHttp"
@@ -1104,10 +1123,12 @@
 
   function renderCodexAction(control) {
     const codex = String(state.codexState).toLowerCase();
-    const advice = codexRestartAdvice();
+    const responses = recentCodexResponses(control.dataset.version);
+    const authFailed = ["active", "assigned", "waiting_request"].includes(codex) && codexAuthFailed(responses);
+    const advice = authFailed ? "收到 401，请在「管理」中核对密钥。" : codexRestartAdvice(responses);
     const pending = pendingAction === "restart-codex" || codex === "restarting";
-    const required = Boolean(advice || pending || state.catalog?.restartRequired || ["restart_required", "waiting_start"].includes(codex));
-    const title = advice || (codex === "waiting_start"
+    const required = Boolean((advice && !authFailed) || pending || state.catalog?.restartRequired || ["restart_required", "waiting_start"].includes(codex));
+    const title = (!authFailed && advice) || (codex === "waiting_start"
       ? "Codex 尚未运行，启动后会加载 Turbo 配置。"
       : required ? "配置已写入，重启后会重新验证传输通道。" : "请先完成当前任务，再重启 Codex 桌面端。");
     control.hidden = !required && control.dataset.managed !== "true";
@@ -1123,9 +1144,10 @@
       const fallback = status.dataset.fallback || "";
       if (pending) status.textContent = "正在重启";
       else if (waiting) status.textContent = control.dataset.managed === "true" ? "已接管" : fallback;
+      else if (authFailed) status.textContent = "认证失败";
       else if (required) status.textContent = codex === "restart_failed" ? "重启失败" : "待重启";
       else status.textContent = labels[codex] || fallback;
-      status.classList.toggle("warning", required && !waiting);
+      status.classList.toggle("warning", authFailed || (required && !waiting));
       status.hidden = !status.textContent;
     }
     const hint = $("[data-codex-advice]");

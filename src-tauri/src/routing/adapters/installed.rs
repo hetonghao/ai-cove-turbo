@@ -143,8 +143,7 @@ pub(in crate::routing) struct Inspection {
     pub keys: BTreeSet<String>,
 }
 
-// Only the URL is changed during automatic takeover. Keep the protocol,
-// original key source and every client-specific option in place.
+// A saved credential requires the URL and its authentication field to move together.
 pub(in crate::routing) struct Link {
     pub file: PathBuf,
     pub field: Vec<String>,

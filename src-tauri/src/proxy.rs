@@ -772,7 +772,18 @@ impl Metrics {
     }
 
     #[cfg(test)]
-    pub(crate) fn record_successful_response_for_model_for_test(&self, model: &str) {
+    pub(crate) fn record_successful_response_for_model_for_test(
+        &self,
+        model: &str,
+        binding: Option<&crate::routing::Binding>,
+    ) {
+        let mut metadata = traffic::RequestMetadata {
+            model: Some(model.to_owned()),
+            ..traffic::RequestMetadata::default()
+        };
+        if let Some(binding) = binding {
+            metadata.assign(binding, "/v1/responses");
+        }
         self.record_http_with_timing_and_metadata(
             HttpRequestMetric {
                 path: "/v1/responses",
@@ -786,10 +797,7 @@ impl Metrics {
             },
             None,
             None,
-            Some(traffic::RequestMetadata {
-                model: Some(model.to_owned()),
-                ..traffic::RequestMetadata::default()
-            }),
+            Some(metadata),
         );
     }
 
@@ -1036,7 +1044,7 @@ impl CapabilityProbe {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut matching = contexts.iter().filter(|((id, _), _)| id == version);
         let ((_, fingerprint), cache) = matching.next()?;
-        // A passthrough route shared by multiple accounts has no unambiguous status.
+        // Do not mix capability results from different credentials.
         let context = matching
             .next()
             .is_none()
@@ -1238,7 +1246,14 @@ pub(crate) async fn start_proxy_with_routes(
     let mut startup_auth_headers = if options.ai_cove_private_websocket_zstd
         && let Some(path) = codex_config_path.as_deref()
     {
-        effective_auth_headers(Some(path)).await.unwrap_or_default()
+        if registry.has_key_store() {
+            registry
+                .local_headers(Some(crate::routing::Agent::Codex))
+                .await
+                .unwrap_or_default()
+        } else {
+            effective_auth_headers(Some(path)).await.unwrap_or_default()
+        }
     } else {
         HeaderMap::new()
     };
@@ -1407,7 +1422,7 @@ async fn proxy_request(
         let Ok(headers) = binding.authorize().await else {
             return json_error(
                 StatusCode::UNAUTHORIZED,
-                "Turbo credential unavailable. Reload this binding.",
+                "Turbo 无法读取已保存的密钥，请检查智能体专属密钥、全局密钥和系统凭据库。",
             );
         };
         request.headers_mut().extend(headers);
@@ -1450,18 +1465,22 @@ async fn proxy_request(
             .binding
             .as_ref()
             .map(|binding| binding.agent)
+            .or_else(|| traffic::path_agent(request.uri().path()))
             .or_else(|| {
-                if matches!(
-                    request.uri().path(),
-                    "/codex/responses" | "/v1/codex/responses"
-                ) {
-                    Some(crate::routing::Agent::Codex)
-                } else if websocket {
-                    traffic::request_metadata(request.headers(), &[]).agent
-                } else {
-                    None
-                }
+                websocket
+                    .then(|| traffic::header_agent(request.headers()))
+                    .flatten()
             });
+        if websocket
+            && state.binding.is_none()
+            && state.registry.has_key_store()
+            && !state.ai_cove_private_websocket_zstd
+        {
+            match state.registry.local_headers(agent).await {
+                Ok(headers) => request.headers_mut().extend(headers),
+                Err(message) => return json_error(StatusCode::UNAUTHORIZED, message),
+            }
+        }
         if let Some(agent) = agent {
             request.headers_mut().insert(
                 AGENT_HEADER,
@@ -1532,7 +1551,7 @@ async fn proxy_http_with_control(
     control: Option<Arc<HttpTimingControl>>,
 ) -> Response<Body> {
     let started_at = Instant::now();
-    let (parts, body) = request.into_parts();
+    let (mut parts, body) = request.into_parts();
     let path = parts.uri.path().to_owned();
     let raw_body = match request_body::read(body).await {
         Ok(body) => body,
@@ -1565,6 +1584,33 @@ async fn proxy_http_with_control(
     };
     let raw_len = raw_body.len();
     let mut metadata = traffic::request_metadata(&parts.headers, &raw_body);
+    if state.binding.is_none()
+        && traffic.route == traffic::TrafficRoute::DirectHttp
+        && state.registry.has_key_store()
+    {
+        metadata.agent = traffic::path_agent(&path).or(metadata.agent);
+        match state.registry.local_headers(metadata.agent).await {
+            Ok(headers) => parts.headers.extend(headers),
+            Err(message) => {
+                record_http_without_stream(
+                    &state.metrics,
+                    started_at,
+                    HttpRequestMetric {
+                        path: &path,
+                        status: StatusCode::UNAUTHORIZED.as_u16(),
+                        raw_bytes: raw_len,
+                        sent_bytes: 0,
+                        compressed: false,
+                        result: traffic::TrafficResult::Error,
+                        route: traffic.route,
+                        failure_reason: Some(message),
+                    },
+                    Some(metadata),
+                );
+                return json_error(StatusCode::UNAUTHORIZED, message);
+            }
+        }
+    }
     if traffic.route == traffic::TrafficRoute::DirectHttp
         && let Err((status, message)) =
             bindings::validate(&state, &path, &mut metadata.model, &raw_body)

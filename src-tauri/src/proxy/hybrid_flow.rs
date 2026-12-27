@@ -150,6 +150,12 @@ async fn start_response(
         .await;
         return false;
     }
+    // Bind before either the legacy handshake or a Responses transport is opened.
+    let mut metadata = traffic::request_metadata(&session.client_headers, &payload);
+    if let Err(message) = session.bind_first_agent(&metadata).await {
+        let _ = send_error(client, "authentication_error", message).await;
+        return false;
+    }
     let Ok(event_type) = event_type(&payload) else {
         return legacy::start_legacy_response(client, session, payload, original_binary).await;
     };
@@ -176,8 +182,6 @@ async fn start_response(
         &session.last_deepseek_tool_calls,
     )
     .unwrap_or(payload);
-    // 只提取一次本帧指定的模型，避免路由和能力检查反复解析整段附图历史。
-    let mut metadata = traffic::request_metadata(&session.client_headers, &payload);
     let frame_model = metadata.model.clone();
     session.capture_deepseek_tool_calls = frame_model
         .as_deref()
@@ -194,7 +198,6 @@ async fn start_response(
     if !prepared.has_request_source {
         return close_missing_continuation(client).await;
     }
-    session.bind_first_agent(&metadata).await;
     if !session.bind_thread_id(prepared.thread_id).await {
         return reject_thread_switch(client).await;
     }
