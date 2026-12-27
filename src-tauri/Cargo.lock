@@ -24,6 +24,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
+ "core-foundation 0.10.1",
  "flate2",
  "futures-util",
  "http-body-util",
@@ -39,6 +40,7 @@ dependencies = [
  "reqwest 0.12.28",
  "ring",
  "rustls",
+ "security-framework 3.7.0",
  "serde",
  "serde_json",
  "sha2",
@@ -57,6 +59,7 @@ dependencies = [
  "webpx",
  "winreg 0.55.0",
  "yaml_serde",
+ "zeroize",
  "zstd",
  "zune-jpeg",
 ]

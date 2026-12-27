@@ -213,6 +213,7 @@ impl Manager {
         Ok(())
     }
     pub(crate) fn shutdown(&mut self) -> Result<()> {
+        self.discovery_keys.clear();
         let mut errors = Vec::new();
         let attached = self
             .targets

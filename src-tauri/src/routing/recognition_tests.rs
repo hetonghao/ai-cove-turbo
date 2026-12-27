@@ -632,6 +632,9 @@ fn setup_reuses_one_vault_read_and_keeps_saved_key_after_discovery_failure() -> 
     let mut app = Manager::new(home.into(), &home.join("data"));
     app.listen("http://127.0.0.1:44175/v1");
     app.set_key(Some(Agent::Codex), Some("sk-selected-fixture"))?;
+    // Simulate a previously saved key, without any in-process authorization.
+    app.shutdown()?;
+    app.listen("http://127.0.0.1:44175/v1");
     assert!(app.setup_discovery(Some(Agent::Pi), None).is_err());
     assert!(app.setup_discovery(None, None).is_err());
     assert!(
@@ -657,16 +660,82 @@ fn setup_reuses_one_vault_read_and_keeps_saved_key_after_discovery_failure() -> 
     let (retry, retry_headers, _) = app.discover_for(None)?;
     assert_eq!(retry, source);
     assert_eq!(retry_headers, headers);
-    assert_eq!(app.vault_reads(), 2);
+    assert_eq!(app.discover_for(Some(Agent::Codex))?.1, headers);
+    assert_eq!(app.vault_reads(), 1);
     let (_, manual, _) = app.setup_discovery(None, Some(" sk-manual-fixture ".into()))?;
     assert_eq!(
         manual.get("authorization").ok_or("header")?,
         "Bearer sk-manual-fixture"
     );
-    assert_eq!(app.vault_reads(), 2);
+    assert_eq!(app.discover_for(None)?.1, manual);
+    assert_eq!(app.vault_reads(), 1);
     let saved =
         fs::read_to_string(home.join("data/routing/upstreams.json")).map_err(|e| e.to_string())?;
     assert!(!saved.contains("fixture"));
+    Ok(())
+}
+
+#[test]
+fn repeated_discovery_reuses_only_the_current_scope_and_version() -> Result<()> {
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let home = tmp.path();
+    let mut app = Manager::new(home.into(), &home.join("data"));
+    app.set_key(None, Some("sk-global-fixture"))?;
+    app.set_key(Some(Agent::Pi), Some("sk-pi-fixture"))?;
+    let global = app.discover_for(None)?.1;
+    let pi = app.discover_for(Some(Agent::Pi))?.1;
+    assert_ne!(global, pi);
+    assert_eq!(app.vault_reads(), 0);
+    app.shutdown()?;
+    for _ in 0..3 {
+        assert_eq!(app.discover_for(None)?.1, global);
+        assert_eq!(app.discover_for(Some(Agent::Codex))?.1, global);
+        assert_eq!(app.discover_for(Some(Agent::Pi))?.1, pi);
+    }
+    assert_eq!(app.vault_reads(), 2);
+    let (old, _, seq) = app.discover_for(None)?;
+    app.set_key(None, Some("sk-rotated-fixture"))?;
+    assert!(
+        app.finish_discovery(&old, &seq, Err("stale".into()))
+            .is_err()
+    );
+    let next = app.discover_for(None)?.1;
+    assert_ne!(next, global);
+    assert_eq!(app.discover_for(Some(Agent::Pi))?.1, pi);
+    app.set_key(Some(Agent::Pi), None)?;
+    assert_eq!(app.discover_for(Some(Agent::Pi))?.1, next);
+    app.set_key(None, None)?;
+    assert!(app.discover_for(None).is_err());
+    assert!(app.discover_for(Some(Agent::Pi)).is_err());
+    assert!(!format!("{app:?}").contains("-fixture"));
+    Ok(())
+}
+
+#[test]
+fn discovery_forgets_authorization_after_lock_or_upstream_rejection() -> Result<()> {
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let home = tmp.path();
+    let mut app = Manager::new(home.into(), &home.join("data"));
+    app.set_key(None, Some("sk-discovery-fixture"))?;
+    let headers = app.discover_for(None)?.1;
+    app.set_store_locked(true);
+    assert!(app.discover_for(None).is_err());
+    app.set_store_locked(false);
+    let before = app.vault_reads();
+    let (source, fresh, seq) = app.discover_for(None)?;
+    assert_eq!(fresh, headers);
+    assert_eq!(app.vault_reads(), before + 1);
+    assert!(
+        app.finish_discovery(
+            &source,
+            &seq,
+            Err(super::super::candidates::DiscoveryError::Unauthorized)
+        )
+        .is_err()
+    );
+    assert_eq!(app.discover_for(None)?.1, headers);
+    assert_eq!(app.discover_for(None)?.1, headers);
+    assert_eq!(app.vault_reads(), before + 2);
     Ok(())
 }
 

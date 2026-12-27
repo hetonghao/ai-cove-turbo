@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 
 // Only the desktop IPC boundary is simulated. No user files or remote credentials are used.
 export function install(mode) {
+  const layout = mode === "layout";
+  if (layout) mode = "traffic";
   const row = (id, apiFormat) => ({
     candidateId: id,
     rawModelId: id,
@@ -256,6 +258,14 @@ export function install(mode) {
       ].map((entry, i) => ({ ...common, ...entry, id: i + 1, timestampMs: Date.now() - 8000 * (6 - i) })),
     });
     window.agentTest.status = status;
+  }
+  if (layout) {
+    Object.assign(status, { dockControlAvailable: true, codexState: "waiting_start" });
+    for (const app of agents) {
+      app.visible = app.installed;
+      if (app.id === "mcode") app.native.providers[0].route = "turbo";
+    }
+    window.agentTest.showAgents();
   }
   window.__TAURI__ = {
     core: {
@@ -609,6 +619,9 @@ export async function exercise(page, mode, snap) {
     await rowsInCatalog.first().locator(".rt-used-by").focus();
     await usage.waitFor();
     assert.match(await usage.innerText(), /OpenCode.*OpenClaw/);
+    const modelBox = await rowsInCatalog.first().boundingBox();
+    const namesBox = await usage.boundingBox();
+    assert.ok(namesBox.y + namesBox.height <= modelBox.y || namesBox.y >= modelBox.y + modelBox.height);
     await noOverflow();
     await snap("usage");
     await page.keyboard.press("Escape");
@@ -829,6 +842,7 @@ export async function exercise(page, mode, snap) {
     await button("从 Pi 移除 writer").click();
     await dialog.getByText(/Turbo 手动分配/).waitFor();
     assert.equal(await dialog.locator('[name="scope"]').count(), 0);
+    assert.equal(await page.locator('#routing-dialog [data-form-feedback]:visible').count(), 0);
     await snap("single");
     await checkBubble("writer", "below");
     await button("确认移除").click();
@@ -866,6 +880,14 @@ export async function exercise(page, mode, snap) {
     await setup.waitFor({ state: "hidden" });
     assert.equal(await setup.locator("input").inputValue(), "");
     assert.equal(await page.evaluate(() => window.agentTest.calls.includes("set_cove_key")), false);
+    assert.ok(await page.locator("[data-routing-notice]").evaluate((notice) => {
+      const bounds = notice.getBoundingClientRect();
+      const controls = document.querySelectorAll(".b-version-bar__actions button, .b-config-view-tabs, .b-control");
+      return [...controls].every((el) => {
+        const r = el.getBoundingClientRect();
+        return !r.width || r.right <= bounds.left || r.left >= bounds.right || r.bottom <= bounds.top || r.top >= bounds.bottom;
+      });
+    }));
     await snap("preferences");
     await page.reload();
     await setup.waitFor();

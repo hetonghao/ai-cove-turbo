@@ -892,6 +892,12 @@
 
   function formatState(key, noWebsocketModels) {
     if (key === "activation-summary") return activationSummary(noWebsocketModels);
+    if (key === "config-agents") {
+      if (!configReady() && !standalone()) return formatConfigState();
+      const count = routing?.managedAgentCount?.();
+      if (count == null) return invoke ? "检查中" : "预览";
+      return count ? "" : "暂无接管";
+    }
     if (noWebsocketModels && ["websocket-runtime", "websocket-zstd-runtime"].includes(key)) return "无需验证";
     const configState = String(state.configState ?? "unknown").toUpperCase();
     const starting = configState === "STARTING";
@@ -991,6 +997,7 @@
 
   function statusFor(key, noWebsocketModels) {
     if (noWebsocketModels && key.startsWith("websocket")) return "disabled";
+    if (key === "config-agents" && (configReady() || standalone())) return "disabled";
     if (key.startsWith("service")) {
       const configState = String(state.configState).toLowerCase();
       return state.serviceHealthy ? "verified" : configState === "starting" ? "waiting" : configState === "needs_https" ? "required" : "blocked";
@@ -2499,10 +2506,13 @@
     all('[role="progressbar"]').forEach((target) => {
       target.setAttribute("aria-valuenow", String(updateProgress));
     });
-    const count = activationVerifiedCount(noWebsocketModels);
+    const verified = activationVerifiedCount(noWebsocketModels);
+    const managed = state.serviceHealthy && (configReady() || standalone()) ? routing?.managedAgentCount?.() ?? 0 : 0;
+    // Extra strands reflect connected agents, never additional protocol checks.
+    const count = Math.min(5, verified + managed);
     all("[data-strands]").forEach((strands) => {
       strands.dataset.count = String(count);
-      strands.setAttribute("aria-label", `${count}/${noWebsocketModels ? 3 : 5} 项已验证`);
+      strands.setAttribute("aria-label", `${verified}/${noWebsocketModels ? 3 : 5} 项已验证`);
     });
     window.TurboStrands?.setCount(count);
     renderVisibility(noWebsocketModels);
@@ -2789,6 +2799,7 @@
   function positionNetworkTooltip(trigger) {
     const tooltip = document.getElementById?.(trigger.getAttribute?.("aria-describedby"));
     if (!tooltip) return;
+    const row = trigger.closest?.("[data-candidate]");
     const triggerBounds = activeNetworkTooltip?.request ? activeNetworkTooltip.anchor : trigger.getBoundingClientRect();
     const viewportMargin = 16;
     if (activeNetworkTooltip?.transportCell) {
@@ -2812,8 +2823,9 @@
     const height = tooltip.offsetHeight || tooltipBounds.height;
     const left = Math.max(viewportMargin, Math.min(triggerBounds.right - width, window.innerWidth - width - viewportMargin));
     const viewportHeight = window.innerHeight || document.documentElement?.clientHeight || 720;
-    const preferredTop = triggerBounds.top - height - gap;
-    const belowTop = triggerBounds.bottom + gap;
+    const verticalBounds = row && trigger.matches?.(".rt-used-by") ? row.getBoundingClientRect() : triggerBounds;
+    const preferredTop = verticalBounds.top - height - gap;
+    const belowTop = verticalBounds.bottom + gap;
     const top = preferredTop >= topBoundary
       ? preferredTop
       : belowTop + height <= viewportHeight - viewportMargin
@@ -4273,6 +4285,7 @@
   function bindTiltBubble({ bubble, hitArea = bubble, glare, tail, gradient, hitAreaTopInset = 0, hitAreaBottomInset = 0, maxTiltDegrees = 14 }) {
     if (!bubble || !hitArea) return;
     const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    const workspace = bubble.hasAttribute?.("data-tilt-only");
     const hasGlareEffect = Boolean(glare || (tail && gradient) || bubble.dataset.tiltGlare === "true");
     const target = { x: 0, y: 0, scale: 1, glareX: 50, glareY: 50, tailX: 12, tailY: 8, tailGlareX: 50, tailGlareY: 50 };
     const current = { ...target };
@@ -4312,7 +4325,13 @@
           if (glare) glare.style.opacity = active ? "1" : "0";
         }
       }
-      if (active || Math.abs(target.x - current.x) > 0.05 || Math.abs(target.y - current.y) > 0.05 || Math.abs(target.scale - current.scale) > 0.001) schedule();
+      if (Math.abs(target.x - current.x) > 0.01 || Math.abs(target.y - current.y) > 0.01
+        || Math.abs(target.scale - current.scale) > 0.0001
+        || (hasGlareEffect && (Math.abs(target.glareX - current.glareX) > 0.1 || Math.abs(target.glareY - current.glareY) > 0.1))) {
+        schedule();
+      } else if (!active) {
+        bubble.style.transform = "";
+      }
     }
     const applyPointer = (clientX, clientY) => {
       if (hitArea.hidden || reducedMotion?.matches) return;
@@ -4321,7 +4340,7 @@
       const x = Math.max(0, Math.min(1, (clientX - cardRect.left) / cardRect.width));
       const y = Math.max(0, Math.min(1, (clientY - cardRect.top) / cardRect.height));
       active = true;
-      target.scale = 1.025;
+      target.scale = workspace ? 1 : 1.025;
       target.x = (x - 0.5) * maxTiltDegrees;
       target.y = (0.5 - y) * maxTiltDegrees;
       target.glareX = x * 100;
@@ -4333,6 +4352,7 @@
       schedule();
     };
     const reset = () => {
+      if (!active) return;
       active = false;
       target.x = 0; target.y = 0; target.scale = 1;
       target.glareX = 50; target.glareY = 50; target.tailX = 12; target.tailY = 8; target.tailGlareX = 50; target.tailGlareY = 50;
@@ -4347,12 +4367,20 @@
     };
     const handleMove = (event) => {
       if (event.pointerType === "touch" || reducedMotion?.matches) return;
+      if (workspace && (bubble.matches(":focus-within") || event.target?.closest?.(
+        "button, input, select, [tabindex], .b-controls, .b-model-catalog__toolbar, .b-model-catalog__list",
+      ))) {
+        lastPointer = null;
+        reset();
+        return;
+      }
       lastPointer = { x: event.clientX, y: event.clientY };
       if (inside(event.clientX, event.clientY)) applyPointer(event.clientX, event.clientY);
       else reset();
     };
     document.addEventListener("pointermove", handleMove, { passive: true });
     document.addEventListener("pointerleave", reset, { passive: true });
+    if (workspace) bubble.addEventListener("focusin", reset);
     reducedMotion?.addEventListener?.("change", () => {
       if (reducedMotion.matches) { reset(); bubble.style.transform = "none"; }
       else if (lastPointer && inside(lastPointer.x, lastPointer.y)) applyPointer(lastPointer.x, lastPointer.y);

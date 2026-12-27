@@ -61,6 +61,7 @@ test("Strands 根据新请求提高能量并在页面隐藏时停止动画帧", 
   const frames = new Map();
   const cancelled = [];
   const listeners = {};
+  let observeCanvas;
   let nextFrame = 1;
   const gl = {
     VERTEX_SHADER: 1, FRAGMENT_SHADER: 2, COMPILE_STATUS: 3, LINK_STATUS: 4,
@@ -92,6 +93,10 @@ test("Strands 根据新请求提高能量并在页面隐藏时停止动画帧", 
     },
     requestAnimationFrame(callback) { const id = nextFrame; nextFrame += 1; frames.set(id, callback); return id; },
     cancelAnimationFrame(id) { cancelled.push(id); frames.delete(id); },
+    IntersectionObserver: class {
+      constructor(callback) { observeCanvas = callback; }
+      observe(node) { assert.equal(node, canvas); }
+    },
     addEventListener() {},
   };
   const runFrame = (time) => {
@@ -115,6 +120,14 @@ test("Strands 根据新请求提高能量并在页面隐藏时停止动画帧", 
   document.hidden = false;
   listeners.visibilitychange();
   assert.equal(frames.size, 1);
+  observeCanvas([{ isIntersecting: false }]);
+  window.TurboStrands.setCount(5);
+  window.TurboStrands.pulse(1);
+  assert.equal(frames.size, 0);
+  observeCanvas([{ isIntersecting: true }]);
+  assert.equal(frames.size, 1);
+  runFrame(48);
+  assert.equal(intensities.at(-1), 0.4);
 });
 
 

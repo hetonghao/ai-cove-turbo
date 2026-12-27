@@ -203,6 +203,7 @@
     const filters = { query: "", endpoint: "", agent: "" };
     let state,
       recent = [],
+      managed,
       usageIndex,
       busy = false,
       selecting = false,
@@ -271,7 +272,11 @@
       node.setAttribute("role", error ? "alert" : "status");
       if (error) node.innerHTML = problem(message);
       else node.textContent = message || "";
-      if (host === notice) scheduleDismissal();
+      if (host === notice) {
+        // The narrow version slot fits a single line. Longer guidance keeps the full toast.
+        notice.toggleAttribute("data-brief", Boolean(message && !error && message.length <= 12));
+        scheduleDismissal();
+      }
     }
     function dismiss() {
       ++requestVersion;
@@ -309,6 +314,7 @@
       if (app) {
         while (parents.length) dismiss();
       } else if (dialog.open) {
+        if (ui('[data-form-feedback][data-error="false"]')) tell("");
         parents.push({ dialog, submit: onSubmit, focus: document.activeElement });
         dialog.inert = true;
         dialog = document.createElement("dialog");
@@ -348,6 +354,9 @@
       const data = await call("get_routing_state", { rescan });
       state = data;
       for (const agent of availableAgents()) names[agent.id] = agent.name;
+      // Count clients once, even if they own several profiles or model assignments.
+      const active = state.targets.filter((target) => target.active);
+      managed = visibleAgents().filter((app) => !app.error && !app.modeProblem && isManaged(app, active));
       onAgentsReady?.();
       for (const filter of fields('[data-live-agent], [data-filter="agent"]', document)) {
         const before = filter.value;
@@ -387,8 +396,10 @@
       if (!opener) return;
       opener.setAttribute("aria-expanded", "false");
       opener.removeAttribute("aria-activedescendant");
+      // Leave the options painted during the short exit. Never keep them interactive.
+      menu.inert = true;
       menu.hidden = true;
-      menu.replaceChildren();
+      menu.onclick = null;
       opener = positionMenu = null;
     }
     window.addEventListener("resize", hideOptions);
@@ -444,6 +455,7 @@
         menu.innerHTML = Array.from(select.options, (entry, index) =>
           `<div role="option" id="rt-agent-option-${index}" data-index="${index}" aria-selected="${entry.selected}">${optionContent(entry)}</div>`,
         ).join("");
+        menu.inert = false;
         menu.hidden = false;
         positionMenu = () => {
           const rect = trigger.getBoundingClientRect();
@@ -1054,7 +1066,6 @@
     function renderAgents() {
       const visible = visibleAgents();
       const group = document.querySelector("[data-managed-agents]");
-      const managed = visible.filter((app) => connected(app.id));
       group.hidden = !managed.length;
       group.innerHTML = managed.length ? agentIcons(managed, managed.map((app) => app.name), "rt-managed") : "";
       const hiddenActive = availableAgents().filter((app) => app.visible === false && connected(app.id));
@@ -1845,6 +1856,7 @@
     return {
       reorder,
       sourceName,
+      managedAgentCount: () => managed?.length,
       managedModels: () => managedModels(state),
       matchedOperation,
       requestIcon(id) {

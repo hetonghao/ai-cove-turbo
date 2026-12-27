@@ -8,7 +8,7 @@ use super::{
     read_json,
     registry::{Binding, Registry},
     save_json,
-    upstreams::{PRESET, Upstream, Upstreams, Vault, random_id},
+    upstreams::{DiscoveryKeys, PRESET, Upstream, Upstreams, Vault, random_id},
 };
 use crate::cc_switch::apps::VisibleApps;
 use axum::http::HeaderMap;
@@ -125,6 +125,7 @@ pub(crate) struct Manager {
     pub registry: Arc<Registry>,
     catalog: Option<Catalog>,
     sources: Upstreams,
+    discovery_keys: DiscoveryKeys,
     discovering: BTreeMap<String, String>,
     evidence: BTreeMap<String, DiscoveryEvidence>,
     targets: BTreeMap<String, Receipt>,
@@ -179,6 +180,7 @@ impl Manager {
             registry: Arc::default(),
             catalog: None,
             sources,
+            discovery_keys: DiscoveryKeys::default(),
             discovering: BTreeMap::new(),
             evidence: BTreeMap::new(),
             targets: BTreeMap::new(),
@@ -268,6 +270,7 @@ impl Manager {
         if self.sources.check_current(&source_path).is_err()
             || self.problems.contains_key("upstreams")
         {
+            self.discovery_keys.clear();
             self.previews.clear();
             let next = Upstreams::open(&source_path);
             for (id, r) in &self.targets {
@@ -421,13 +424,15 @@ impl Manager {
     pub(crate) fn finish_setup(&self) -> Result<()> {
         save_json(&self.root.join("setup-complete.json"), &true)
     }
-    fn agent_key(&self, agent: Agent) -> Result<String> {
+    fn agent_key(&mut self, agent: Agent) -> Result<String> {
+        self.sources
+            .check_current(&self.root.join("upstreams.json"))?;
         let source = self.sources.effective(PRESET, Some(agent))?;
         // A removed agent key must never silently resolve to the current global key.
         if source.owner != Some(agent) {
             return Err("这把专属密钥已移除，请重新选择或手动填写。".into());
         }
-        source.secret(&self.vault)
+        self.discovery_keys.read(&source, &self.vault)
     }
     pub(crate) fn use_agent_key_as_global(&mut self, agent: Agent) -> Result<()> {
         let key = self.agent_key(agent)?;
@@ -465,6 +470,12 @@ impl Manager {
                 == Ok(&p.source)
         });
         let scope = agent.map_or_else(|| PRESET.to_owned(), |a| format!("{PRESET}@{}", a.id()));
+        self.discovery_keys.forget(&scope);
+        if let Some(value) = key {
+            let source = self.sources.effective(PRESET, agent)?;
+            self.discovery_keys
+                .remember(&source, &self.vault, value.trim());
+        }
         self.discovering.remove(&scope);
         self.evidence.remove(&scope);
         for (id, r) in &self.targets {
@@ -502,6 +513,7 @@ impl Manager {
     }
     fn invalidate_source(&mut self, scope: &str, reason: &str) {
         self.registry.invalidate(scope);
+        self.discovery_keys.forget(scope);
         self.discovering.remove(scope);
         self.evidence.remove(scope);
         self.previews.retain(|_, p| p.source.scope() != scope);
@@ -549,7 +561,7 @@ impl Manager {
         self.sources
             .check_current(&self.root.join("upstreams.json"))?;
         let source = self.sources.effective(PRESET, agent)?;
-        let headers = source.headers(&self.vault)?;
+        let headers = source.headers_for_key(self.discovery_keys.read(&source, &self.vault)?)?;
         let seq = random_id()?;
         self.discovering.insert(source.scope(), seq.clone());
         Ok((source, headers, seq))

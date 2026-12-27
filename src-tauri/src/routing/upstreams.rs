@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path};
 
+mod discovery_keys;
+pub(super) use discovery_keys::DiscoveryKeys;
+
 pub(crate) const PRESET: &str = "ai-cove";
 pub(crate) const LOCAL_PREFIX: &str = "turbo_local_";
 const STORE_ERROR: &str = "系统凭据库不可用，已停止该绑定。请解锁后重试";
@@ -26,7 +29,7 @@ pub(super) struct Vault {
     #[cfg(test)]
     pub(super) reads: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
-    entries: std::sync::Mutex<BTreeMap<String, String>>,
+    entries: std::sync::Mutex<BTreeMap<String, (String, String)>>,
 }
 
 impl Default for Vault {
@@ -50,7 +53,7 @@ impl Vault {
         self.entries
             .lock()
             .map_err(|_| STORE_ERROR)?
-            .insert(id.to_owned(), secret.to_owned());
+            .insert(id.to_owned(), (random_id()?, secret.to_owned()));
         Ok(())
     }
     pub(crate) fn get(&self, id: &str) -> Result<String> {
@@ -63,7 +66,7 @@ impl Vault {
             .lock()
             .map_err(|_| STORE_ERROR)?
             .get(id)
-            .cloned()
+            .map(|(_, secret)| secret.clone())
             .ok_or_else(|| STORE_ERROR.into())
     }
     pub(crate) fn remove(&self, id: &str) -> Result<()> {

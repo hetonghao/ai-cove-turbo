@@ -47,11 +47,14 @@ toml_edit = "0.22"
 yaml_serde = "0.10"
 url = "2"
 webpx = { version = "0.4.1", default-features = false, features = ["std", "encode", "icc"] }
+zeroize = "1.9"
 zstd = "0.13"
 zune-jpeg = "0.5.15"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
 keyring = { version = "=3.6.3", features = ["apple-native"] }
+security-framework = "3.7"
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "=3.6.3", features = ["windows-native"] }

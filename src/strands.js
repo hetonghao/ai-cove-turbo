@@ -150,6 +150,7 @@ void main() {
   let count = 0;
   let frame = 0;
   let sized = false;
+  let inView = true;
   let pulseStrength = 0;
   let pulseStartedAt = 0;
 
@@ -204,12 +205,12 @@ void main() {
   function restart() {
     if (frame) window.cancelAnimationFrame(frame);
     frame = 0;
-    if (document.hidden) return;
-    if (reducedMotion.matches) {
+    if (document.hidden || !sized || !inView || reducedMotion.matches) {
       pulseStrength = 0;
       pulseStartedAt = 0;
     }
-    if (!count || reducedMotion.matches || !sized) draw();
+    if (document.hidden || !sized || !inView) return;
+    if (!count || reducedMotion.matches) draw();
     else frame = window.requestAnimationFrame(animate);
   }
 
@@ -236,7 +237,7 @@ void main() {
   }
 
   function pulse(value) {
-    if (document.hidden || reducedMotion.matches || canvas.closest?.("[hidden]")) return;
+    if (document.hidden || !sized || !inView || reducedMotion.matches || canvas.closest?.("[hidden]")) return;
     const ratio = Math.min(1, Math.max(0, Number(value) || 0));
     pulseStrength = 0.08 + ratio * 0.22;
     pulseStartedAt = 0;
@@ -245,6 +246,13 @@ void main() {
 
   if (window.ResizeObserver) new window.ResizeObserver(resize).observe(canvas);
   else window.addEventListener("resize", resize, { passive: true });
+  if (window.IntersectionObserver) {
+    new window.IntersectionObserver(([entry]) => {
+      if (entry.isIntersecting === inView) return;
+      inView = entry.isIntersecting;
+      restart();
+    }).observe(canvas);
+  }
   reducedMotion.addEventListener?.("change", restart);
   resize();
   setCount(canvas.dataset.count);

@@ -1725,8 +1725,8 @@ async function liveTailHarness(overrides = {}) {
   };
 }
 
-async function liveRecoveryHarness(status, managedModels) {
-  const states = ["service-title", "activation-summary", "config-state"].map(state => element({state}));
+async function liveRecoveryHarness(status, managedModels, managedAgentCount) {
+  const states = ["service-title", "activation-summary", "config-state", "config-agents"].map(state => element({state}));
   const source = await readFile(new URL("../src/app.js", import.meta.url), "utf8");
   const recovery = motionElement({}, true);
   const title = element();
@@ -1761,7 +1761,7 @@ async function liveRecoveryHarness(status, managedModels) {
   const window = {
     TurboAgents: managedModels && { bind({ onAgentsReady }) {
       agentsReady = onAgentsReady;
-      return { managedModels: () => managedModels, matchedOperation, activate() {}, observe() {} };
+      return { managedModels: () => managedModels, managedAgentCount, matchedOperation, activate() {}, observe() {} };
     } },
     __TAURI__: { core: { invoke: async () => status } },
     location: { href: "tauri://localhost/?tab=live" },
@@ -1921,7 +1921,7 @@ test("未配置 Codex 时本地服务可独立运行", async () => {
     serviceHealthy: true, configState: "blocked", codexState: "unavailable",
   });
   assert.equal(recovery.hidden, true);
-  assert.deepEqual(states.map(el => el.textContent), ["本地通道可用", "请在智能体中查看各自的接入状态", "按智能体管理"]);
+  assert.deepEqual(states.map(el => el.textContent), ["本地通道可用", "请在智能体中查看各自的接入状态", "按智能体管理", "检查中"]);
 });
 
 test("Tauri 首帧在真实状态返回前保持未验证", async () => {
@@ -2691,6 +2691,32 @@ test("状态读取失败时提供就地恢复和折叠技术详情", async () =>
   assert.equal(action.dataset.action, "open-config");
   assert.equal(details.hidden, false);
   assert.equal(detail.textContent, "socket closed");
+});
+
+test("配置卡用接管图标替代成功标签，补充波形不改变真实验证数", async () => {
+  const status = { serviceHealthy: true, configState: "managed", compressionEnabled: true,
+    compressionVerified: true, websocketEnabled: true, websocketVerified: false, websocketZstdVerified: false };
+  let managed = 0;
+  const view = await liveRecoveryHarness(status, [], () => managed);
+  assert.equal(view.states[3].textContent, "暂无接管");
+  for (const n of [1, 2, 4, 12, 0]) {
+    managed = n;
+    view.agentsReady();
+    assert.equal(view.strands.dataset.count, String(Math.min(5, 3 + n)));
+    assert.equal(view.states[3].textContent, n ? "" : "暂无接管");
+    assert.equal(view.states[2].textContent, "已生效");
+    assert.equal(view.states[1].textContent, "通道可用，等待真实请求验证");
+    assert.equal(view.strands.getAttribute("aria-label"), "3/5 项已验证");
+  }
+  const failed = await liveRecoveryHarness({ ...status, serviceHealthy: false, configState: "conflict" }, [], () => 5);
+  assert.equal(failed.states[3].textContent, "配置冲突");
+  assert.equal(failed.strands.dataset.count, "0");
+  const http = await liveRecoveryHarness({ ...status, transportCapabilities: {
+    writer: { allowed: true, transport: "http", reasonCode: "no_responses_websocket_channel" },
+  } }, [{ rawModelId: "writer", apiFormat: "openai_responses" }], () => 4);
+  assert.equal(http.strands.dataset.count, "5");
+  assert.equal(http.strands.getAttribute("aria-label"), "3/3 项已验证");
+  assert.equal(http.httpOnly.hidden, false);
 });
 
 test("Strands 数量跟随五项聚合状态转绿", async () => {
