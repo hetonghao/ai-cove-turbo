@@ -1224,7 +1224,7 @@
       }
     });
     const showDraftActions = dirtyModelSettings && !modelSettingsBusy;
-    const catalog = $(".b-model-catalog");
+    const catalog = $("[data-codex-catalog] .b-model-catalog");
     if (catalog) catalog.dataset.dirty = String(showDraftActions);
     const draftActions = $("[data-model-catalog-draft-actions]");
     if (draftActions) draftActions.hidden = !showDraftActions;
@@ -1304,7 +1304,7 @@
     return catalogDraft;
   }
 
-  function capabilityBadge(slug) {
+  function capabilityBadge(slug, prefix = "model") {
     const capability = state.transportCapabilities?.[slug];
     const wsTooltip = "此模型支持 Hybrid WebSocket 加速。";
     const httpLabel = state.compressionEnabled ? "压缩 HTTP" : "HTTP";
@@ -1319,7 +1319,7 @@
       : unavailable
       ? capability.reasonCode === "model_not_allowed" ? unavailableTooltip : (capability.reasonCode || "")
       : isWs ? wsTooltip : httpTooltip;
-    const tooltipId = `model-capability-tooltip-${encodeURIComponent(slug)}`;
+    const tooltipId = `${prefix}-capability-tooltip-${encodeURIComponent(slug)}`;
     return `<span class="state-indicator b-model-capability c-transport__detail" data-status="${unavailable ? "blocked" : pending ? "pending" : "verified"}" tabindex="0" aria-describedby="${escapeHtml(tooltipId)}">${label}<span class="c-transport__tooltip b-model-capability__tooltip" id="${escapeHtml(tooltipId)}" role="tooltip">${escapeHtml(tooltip)}</span></span>`;
   }
 
@@ -1412,6 +1412,35 @@
     return fields.map(([label, value]) => `${label}：${value}`).join("\n");
   }
 
+  // Both lists use the same row. The data attributes keep their actions and storage independent.
+  function modelListRow({ model, modelLabel, context, sourceMarkup, confirmationClass = "", rowData,
+    handleData, status = "", badge, beforeEdit = "", editData, copyData, afterCopy }) {
+    const label = escapeHtml(modelLabel);
+    return `<article class="b-model-row" draggable="false" ${rowData}><button class="b-model-row__drag" type="button" ${handleData} aria-label="拖动 ${label} 调整优先级" title="拖动调整优先级"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="6" r="1.5"/><circle cx="16" cy="6" r="1.5"/><circle cx="8" cy="12" r="1.5"/><circle cx="16" cy="12" r="1.5"/><circle cx="8" cy="18" r="1.5"/><circle cx="16" cy="18" r="1.5"/></svg></button><span class="b-model-row__copy"><span class="b-model-row__identity">${status}<strong>${label}</strong>${modelSlugMarkup(model, modelLabel)}</span><span class="b-model-row__details${confirmationClass}"><span>${escapeHtml(context)}</span>${sourceMarkup}</span>${badge}</span><span class="b-model-row__actions">${beforeEdit}<button class="b-model-row__edit" type="button" ${editData} aria-label="编辑 ${label}">编辑</button><button class="b-model-row__copy-action" type="button" ${copyData} aria-label="复制 ${label}">复制</button>${afterCopy}</span></article>`;
+  }
+
+  function candidateRow({ item, position, source, usage, pick }) {
+    const modelLabel = item.displayName || item.rawModelId;
+    const model = { slug: item.rawModelId };
+    const id = escapeHtml(item.candidateId);
+    const label = escapeHtml(modelLabel);
+    const context = item.contextWindow ? "上下文 " + windowSize(item.contextWindow) : "上下文待确认";
+    const preset = item.upstreamId === "ai-cove";
+    const badge = preset && item.apiFormat === "openai_responses"
+      ? capabilityBadge(model.slug, "candidate")
+      : `<span class="state-indicator b-model-capability" data-status="pending">${item.apiFormat ? "HTTP" : "待设置"}</span>`;
+    return modelListRow({
+      model, modelLabel, context, badge,
+      sourceMarkup: `<span data-model-source title="${escapeHtml([source, usage].filter(Boolean).join(" · "))}">${escapeHtml(source)}</span>`,
+      rowData: `data-candidate="${id}"`,
+      handleData: `data-move="${id}" data-index="${position}" aria-keyshortcuts="ArrowUp ArrowDown"`,
+      beforeEdit: pick,
+      editData: `data-rt="edit" data-id="${id}"`,
+      copyData: `data-rt="copy" data-id="${id}"`,
+      afterCopy: `<button class="b-model-row__delete" type="button" data-rt="remove" data-id="${id}" aria-label="移除 ${label}" title="移除 ${label}">${modelTrashIcon()}</button>`,
+    });
+  }
+
   function modelCatalogMarkup() {
     return catalogModels().map((model) => {
       const modelLabel = model.displayName || model.slug;
@@ -1442,7 +1471,15 @@
         : '';
       const sourceMarkup = !differenceCount && source && source !== "上游" && source !== "冲突"
         ? '<span data-model-source="' + escapeHtml(source) + '">' + escapeHtml(source) + '</span>' : '';
-      return '<article class="b-model-row" draggable="false" data-model-slug="' + escapeHtml(model.slug) + '"><button class="b-model-row__drag" type="button" draggable="true" data-model-drag-handle aria-label="拖动 ' + escapeHtml(modelLabel) + ' 调整优先级" title="拖动调整优先级"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="6" r="1.5"/><circle cx="16" cy="6" r="1.5"/><circle cx="8" cy="12" r="1.5"/><circle cx="16" cy="12" r="1.5"/><circle cx="8" cy="18" r="1.5"/><circle cx="16" cy="18" r="1.5"/></svg></button><span class="b-model-row__copy"><span class="b-model-row__identity">' + rootModelStatusMarkup(model) + '<strong>' + escapeHtml(modelLabel) + '</strong>' + modelSlugMarkup(model, modelLabel) + '</span><span class="b-model-row__details' + confirmationClass + '"><span>' + escapeHtml(context) + '</span>' + sourceMarkup + '</span>' + capabilityBadge(model.slug) + '</span><span class="b-model-row__actions">' + /* fastMarkup + */ differenceMarkup + '<button class="b-model-row__edit" type="button" data-model-edit aria-label="编辑 ' + escapeHtml(modelLabel) + '">编辑</button><button class="b-model-row__copy-action" type="button" data-model-copy aria-label="复制 ' + escapeHtml(modelLabel) + '">复制</button><button class="b-model-row__visibility" type="button" data-model-visibility-toggle aria-pressed="' + String(visible) + '" aria-label="' + escapeHtml(visibilityLabel) + '" title="' + escapeHtml(visibilityLabel) + '">' + visibilityIcon(visible) + '</button>' + deleteMarkup + '</span></article>';
+      return modelListRow({
+        model, modelLabel, context, sourceMarkup, confirmationClass,
+        rowData: `data-model-slug="${escapeHtml(model.slug)}"`,
+        handleData: 'draggable="true" data-model-drag-handle',
+        status: rootModelStatusMarkup(model), badge: capabilityBadge(model.slug),
+        beforeEdit: /* fastMarkup + */ differenceMarkup,
+        editData: "data-model-edit", copyData: "data-model-copy",
+        afterCopy: `<button class="b-model-row__visibility" type="button" data-model-visibility-toggle aria-pressed="${visible}" aria-label="${escapeHtml(visibilityLabel)}" title="${escapeHtml(visibilityLabel)}">${visibilityIcon(visible)}</button>${deleteMarkup}`,
+      });
     }).join("");
   }
   function catalogRows() {
@@ -1450,6 +1487,8 @@
   }
 
   function clearCatalogDragState() {
+    catalogPointerDrag?.row.classList?.remove?.("is-dragging");
+    catalogPointerDrag?.target?.classList?.remove?.("is-drop-target");
     catalogRows().forEach((row) => row.classList?.remove?.("is-dragging", "is-drop-target"));
     draggedCatalogSlug = "";
     draggedCatalogTargetSlug = "";
@@ -1556,7 +1595,7 @@
     }
     if (!list) return;
     const catalogReadOnly = Boolean(catalog.problem);
-    if (catalogReadOnly && (catalogPointerDrag || draggedCatalogSlug)) {
+    if (catalogReadOnly && !catalogPointerDrag?.candidate && (catalogPointerDrag || draggedCatalogSlug)) {
       const drag = catalogPointerDrag;
       if (drag?.handle.hasPointerCapture?.(drag.pointerId)) drag.handle.releasePointerCapture(drag.pointerId);
       clearCatalogDragState();
@@ -4360,7 +4399,7 @@
         renderState();
       },
     });
-    routing = window.TurboAgents?.bind({ invoke, navigate(view) {
+    routing = window.TurboAgents?.bind({ invoke, candidateRow, navigate(view) {
       selectTab("config");
       selectConfigView(view, { focus:true });
     }});
@@ -4639,18 +4678,15 @@
     });
     document.addEventListener("pointerdown", (event) => {
       if (event.button !== 0) return;
-      const handle = event.target.closest?.("[data-model-drag-handle]");
-      if (!handle || handle.disabled || state.catalog?.problem) return;
-      const row = handle?.closest?.("[data-model-slug]");
+      const candidate = event.target.closest?.("[data-move]");
+      const handle = candidate || event.target.closest?.("[data-model-drag-handle]");
+      if (!handle || handle.disabled || (!candidate && state.catalog?.problem)) return;
+      const selector = candidate ? "[data-candidate]" : "[data-model-slug]";
+      const row = handle.closest?.(selector);
       if (!row) return;
       catalogPointerDrag = {
-        pointerId: event.pointerId,
-        startX: event.clientX,
-        startY: event.clientY,
-        handle,
-        slug: row.dataset.modelSlug,
-        active: false,
-        targetSlug: "",
+        pointerId: event.pointerId, startX: event.clientX, startY: event.clientY,
+        handle, row, selector, candidate, active: false, target: null,
       };
       handle.setPointerCapture?.(event.pointerId);
       event.preventDefault();
@@ -4660,28 +4696,26 @@
       if (!drag || event.pointerId !== drag.pointerId) return;
       if (!drag.active && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) > 4) {
         drag.active = true;
-        draggedCatalogSlug = drag.slug;
-        catalogRows().find((row) => row.dataset.modelSlug === drag.slug)?.classList?.add?.("is-dragging");
+        if (!drag.candidate) draggedCatalogSlug = drag.row.dataset.modelSlug;
+        drag.row.classList?.add?.("is-dragging");
       }
       if (!drag.active) return;
       event.preventDefault();
-      const pointed = document.elementFromPoint?.(event.clientX, event.clientY);
-      const target = pointed?.closest?.("[data-model-slug]") || event.target.closest?.("[data-model-slug]");
-      const rows = catalogRows();
-      drag.targetSlug = target?.dataset.modelSlug === drag.slug ? "" : target?.dataset.modelSlug || "";
-      rows.forEach((row) => row.classList?.toggle?.("is-drop-target", row.dataset.modelSlug === drag.targetSlug));
+      const pointed = document.elementFromPoint?.(event.clientX, event.clientY) || event.target;
+      const target = pointed.closest?.(drag.selector);
+      drag.target?.classList?.remove?.("is-drop-target");
+      drag.target = target === drag.row ? null : target;
+      drag.target?.classList?.add?.("is-drop-target");
     });
     document.addEventListener("pointerup", (event) => {
       const drag = catalogPointerDrag;
       if (!drag || event.pointerId !== drag.pointerId) return;
-      if (!drag.active) {
-        catalogPointerDrag = null;
-        return;
-      }
-      const changed = commitCatalogReorder(drag.slug, drag.targetSlug);
       drag.handle?.releasePointerCapture?.(event.pointerId);
       clearCatalogDragState();
-      if (changed) {
+      if (!drag.active || !drag.target) return;
+      if (drag.candidate) {
+        routing?.reorder(drag.row.dataset.candidate, drag.target.dataset.candidate);
+      } else if (commitCatalogReorder(drag.row.dataset.modelSlug, drag.target.dataset.modelSlug)) {
         renderModelCatalog(true);
         renderControls();
       }

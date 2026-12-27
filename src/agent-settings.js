@@ -84,7 +84,7 @@
   const title = (tag, name, note, actions = "") =>
     `<header class="rt-header"><div><span class="eyebrow">${tag}</span><h2>${name}</h2><p>${note}</p></div><div class="rt-actions">${actions}</div></header>`;
   const tag = (label, style = "") => `<span class="rt-tag ${style}">${esc(label)}</span>`;
-  function bind({ invoke, navigate }) {
+  function bind({ invoke, candidateRow, navigate }) {
     const catalog = document.querySelector("[data-routing-catalog]");
     if (!catalog) return;
     const agents = document.querySelector("[data-routing-agents]");
@@ -97,7 +97,7 @@
       recent = [],
       query = "",
       busy = false,
-      dragId,
+      selecting = false,
       onSubmit,
       requestVersion = 0,
       activeView;
@@ -180,62 +180,61 @@
         !message && Object.keys(data.problems || {}).length > 0,
       );
     }
+    function usageLabel(item) {
+      return list.usage(item, state.targets)
+        .map((u) => names[u.agent] + (u.changed ? " · 有差异" : ""))
+        .join("、");
+    }
     function modelRows() {
       const rows = state.catalog.models;
-      const visible = rows.filter((m) =>
-        [m.rawModelId, m.displayName, sourceName(m.upstreamId)]
-          .join(" ")
-          .toLowerCase()
-          .includes(query.toLowerCase()),
-      );
+      const term = query.toLowerCase();
       const body = ui("[data-rows]", catalog);
-      body.innerHTML =
-        visible
-          .map((m) => {
-            const usages = list.usage(m, state.targets);
-            const ref = usages.map((u) => names[u.agent] + (u.changed ? " · 有差异" : "")).join("、");
-            const id = esc(m.candidateId);
-            const position = rows.indexOf(m);
-            return `<div class="rt-model" data-candidate="${id}">
-          <input type="checkbox" data-pick="${id}" aria-label="选择 ${esc(m.rawModelId)}" ${checked.has(m.candidateId) ? "checked" : ""}>
-          <button type="button" class="rt-move" draggable="true" aria-label="移动 ${esc(m.rawModelId)}" title="拖动排序，或使用上下方向键" data-move="${id}" data-index="${position}">⠿</button>
-          <div class="rt-name"><b title="${esc(m.rawModelId)}">${esc(m.displayName || m.rawModelId)}</b><small>${esc(sourceName(m.upstreamId))}${m.source === "legacy" ? " · 旧版迁入" : m.source === "discovery" ? " · 上游发现" : ""}${m.displayName && m.displayName !== m.rawModelId ? " · " + esc(m.rawModelId) : ""}${m.contextWindow ? " · " + Number(m.contextWindow).toLocaleString("zh-CN") : ""}</small></div>
-          <select aria-label="${esc(m.rawModelId)} 的 API 端点" data-endpoint="${id}">${formatOptions(m.apiFormat)}</select>
-          <small class="rt-use" title="${esc(ref)}">${esc(ref || "尚未应用")}</small>
-          <div class="rt-actions">${button("edit", "编辑", "", id)}${button("remove", "移除", "plain", id)}</div></div>`;
-          })
-          .join("") ||
-        `<div class="rt-empty">${rows.length ? "没有匹配的候选。" : "从上游选择模型，或手动输入模型 ID。"}</div>`;
-      ui("[data-count]", catalog).textContent = `${rows.length} 个候选 · 已选 ${checked.size} 个`;
+      const visible = rows.filter((m) =>
+        [m.rawModelId, m.displayName, sourceName(m.upstreamId)].join(" ").toLowerCase().includes(term),
+      );
+      const scroll = body.scrollTop;
+      body.innerHTML = visible.map((item, position) => candidateRow({
+        item, position, source: sourceName(item.upstreamId), usage: usageLabel(item),
+        pick: selecting
+          ? `<input type="checkbox" data-pick="${esc(item.candidateId)}" aria-label="选择 ${esc(item.rawModelId)}" ${checked.has(item.candidateId) ? "checked" : ""}>`
+          : "",
+      })).join("") ||
+        `<p class="b-model-catalog__message">${rows.length ? "没有匹配的候选。" : "从上游选择模型，或手动输入模型 ID。"}</p>`;
+      body.scrollTop = scroll;
+      const count = ui("[data-count]", catalog);
+      count.textContent = selecting ? `已选 ${checked.size} 个` : `${rows.length} 个候选`;
+      if (!selecting) return;
       ui('[data-rt="assign"]', catalog).disabled = !checked.size;
       const all = ui('[data-rt="pick-all"]', catalog);
-      all.textContent =
-        visible.length && visible.every((row) => checked.has(row.candidateId)) ? "取消全选" : "全选";
+      all.textContent = visible.length && visible.every((row) => checked.has(row.candidateId)) ? "取消全选" : "全选";
       all.disabled = !visible.length;
     }
     function renderCandidates() {
       if (state.problems?.catalog) {
         catalog.innerHTML =
-          title(
-            "MODELS",
-            "模型候选",
-            "当前清单只读。请先检查目录，修复后重新加载。",
-            button("reload", "重新加载"),
-          ) +
-          `<div class="rt-error">${problem(state.problems.catalog)}</div>` +
-          button("codex", "Codex 目录设置", "plain");
+          title("MODEL CATALOG", "模型候选", "当前清单只读。请先检查目录，修复后重新加载。", button("reload", "重新加载")) +
+          `<div class="rt-error">${problem(state.problems.catalog)}</div>` + button("codex", "Codex 目录设置", "plain");
         return;
       }
-      catalog.innerHTML =
-        title(
-          "MODELS",
-          "模型候选",
-          "选择模型和 API 端点，再应用到智能体。",
-          button("discover", "从上游发现") + button("add", "＋ 添加模型", "primary"),
-        ) +
-        `<div class="rt-toolbar"><input type="search" data-search placeholder="搜索模型或上游" aria-label="搜索模型或上游" value="${esc(query)}">${button("pick-all", "全选", "plain")}<small data-count></small>${button("assign", "应用到智能体", "primary")}</div>
-      <div class="rt-rows" data-rows></div><footer class="rt-note">候选的改动只保存在 Turbo。已应用的设置可以单独更新或撤销。${button("codex", "Codex 目录设置", "plain")}</footer>`;
+      const scroll = ui("[data-rows]", catalog)?.scrollTop || 0;
+      catalog.innerHTML = `<header class="b-config-heading b-config-heading--catalog">
+        <div><p class="eyebrow">MODEL CATALOG</p><h2>模型候选</h2><p>${selecting ? "选择同一上游的模型，再选择智能体。" : "拖动调整优先级，在编辑中设置 API 端点。"}</p></div>
+        <div class="b-catalog-review-actions">${selecting
+          ? '<button type="button" class="b-catalog-review-open" data-rt="cancel-pick">取消</button><button type="button" class="b-catalog-review-open" data-rt="assign">下一步</button>'
+          : `<button type="button" class="b-catalog-review-open" data-rt="start-pick" ${!state.catalog.models.length ? "disabled" : ""}>应用到智能体</button>`}
+        </div></header>
+        <div class="b-model-catalog__toolbar">
+          <span data-count></span><input type="search" data-search placeholder="搜索模型或上游" aria-label="搜索模型或上游" value="${esc(query)}">
+          <div class="b-model-catalog__toolbar-actions">${selecting
+            ? '<button type="button" data-rt="pick-all">全选</button>'
+            : `<button type="button" data-rt="codex">Codex 目录设置</button>
+              <button type="button" data-rt="discover" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m12 12 6-6M12 7a5 5 0 1 0 5 5"/></svg>从上游发现</button>
+              <button type="button" data-rt="add" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>添加模型</button>`}
+          </div>
+        </div>
+        <div class="b-model-catalog__list" data-rows aria-live="polite"></div>`;
       modelRows();
+      ui("[data-rows]", catalog).scrollTop = scroll;
     }
     async function save(rows, message) {
       await call("save_candidates", { revision: state.catalog.revision, models: rows });
@@ -257,8 +256,9 @@
         <label>默认推理档位<input name="reasoning" value="${esc(row.reasoning)}" placeholder="例如 high"></label>
         <label>推理档位<input name="reasoningLevels" value="${esc((row.reasoningLevels || []).join(", "))}" placeholder="用逗号分隔"></label>
         <label>输入类型<input name="inputs" value="${esc((row.inputModalities || []).join(", "))}" placeholder="text, image"></label></div>
-        <p class="rt-note">上游声明的端点　${esc(row.advertisedFormats?.join("、") || "待确认")}</p>`,
-        (id ? button("copy", "复制为新候选", "", id) : "") + submit("保存候选"),
+        <p class="rt-note">上游声明的端点　${esc(row.advertisedFormats?.join("、") || "待确认")}</p>
+        ${id ? `<p class="rt-note">已应用到　${esc(usageLabel(row) || "暂无")}。保存候选不会改写智能体配置。</p>` : ""}`,
+        submit("保存候选"),
         async (form) => {
           const values = Object.fromEntries(new FormData(form));
           const split = (value) =>
@@ -278,7 +278,10 @@
             inputModalities: split(values.inputs),
             source: "manual",
           };
-          if (!list.same(row, next)) next.advertisedFormats = [];
+          if (!list.same(row, next)) {
+            delete next.candidateId;
+            next.advertisedFormats = [];
+          }
           await save(list.edit(state.catalog.models, id, next), "候选已保存。");
         },
       );
@@ -706,6 +709,7 @@
           }
           if (count === chosen.length) {
             checked.clear();
+            selecting = false;
             close();
             navigate("agents");
           }
@@ -766,6 +770,13 @@
             "移除候选",
             () => save(list.remove(state.catalog.models, id), "已移除候选。"),
           );
+          break;
+        case "start-pick":
+        case "cancel-pick":
+          checked.clear();
+          selecting = action === "start-pick";
+          renderCandidates();
+          ui(selecting ? "[data-pick]" : '[data-rt="start-pick"]', catalog)?.focus({ preventScroll: true });
           break;
         case "pick-all": {
           const boxes = fields("[data-pick]", catalog);
@@ -878,25 +889,12 @@
     });
     catalog.addEventListener("change", (event) => {
       const field = event.target;
-      const { pick, endpoint } = field.dataset;
-      if (pick) {
-        if (field.checked) checked.add(pick);
-        else checked.delete(pick);
-        modelRows();
-        ui(`[data-pick="${pick}"]`, catalog)?.focus();
-      }
-      if (endpoint) {
-        const previous = find(endpoint);
-        const next = { ...previous, apiFormat: field.value || null, source: "manual" };
-        field.value = previous.apiFormat || "";
-        void run(async () => {
-          await save(
-            list.edit(state.catalog.models, endpoint, next),
-            "端点已保存。需要更新的智能体可单独应用。",
-          );
-          ui(`[data-endpoint="${endpoint}"]`, catalog)?.focus();
-        });
-      }
+      const { pick } = field.dataset;
+      if (!pick) return;
+      if (field.checked) checked.add(pick);
+      else checked.delete(pick);
+      modelRows();
+      ui(`[data-pick="${pick}"]`, catalog)?.focus({ preventScroll: true });
     });
     function reorder(id, before) {
       if (!before || id === before) return;
@@ -909,25 +907,11 @@
       const { move, index } = event.target.dataset;
       if (!move || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
       event.preventDefault();
-      reorder(move, state.catalog.models[Number(index) + (event.key === "ArrowUp" ? -1 : 1)]?.candidateId);
-    });
-    catalog.addEventListener("dragstart", (event) => {
-      dragId = event.target.dataset.move;
-      if (dragId) event.dataTransfer.setData("text/plain", dragId);
-    });
-    catalog.addEventListener("dragover", (event) => {
-      if (dragId) event.preventDefault();
-    });
-    catalog.addEventListener("drop", (event) => {
-      if (!dragId) return;
-      event.preventDefault();
-      reorder(dragId, event.target.closest("[data-candidate]")?.dataset.candidate);
-      dragId = null;
-    });
-    catalog.addEventListener("dragend", () => {
-      dragId = null;
+      const handles = fields("[data-move]", catalog);
+      reorder(move, handles[Number(index) + (event.key === "ArrowUp" ? -1 : 1)]?.dataset.move);
     });
     return {
+      reorder,
       sourceName: (id) => (state ? sourceName(id) : id),
       activate(view) {
         if (view === activeView && state) return;

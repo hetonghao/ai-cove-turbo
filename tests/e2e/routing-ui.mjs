@@ -132,9 +132,41 @@ export async function exercise(page, mode, snap) {
   const button = (name) => role("button", name);
   const dialog = page.getByRole("dialog");
   await page.locator('[data-candidate="writer"]').waitFor();
+  const catalog = page.locator("[data-routing-catalog]");
+  const writer = catalog.locator('[data-candidate="writer"]');
+  assert.ok(await writer.evaluate((row) => row.matches(".b-model-catalog__list > .b-model-row")));
+  assert.equal(await catalog.locator('select, [data-model-visibility-toggle], [data-pick]').count(), 0);
+  assert.ok(await writer.locator(".b-model-row__drag svg").isVisible());
+  assert.ok(await writer.locator(".b-model-row__copy-action").isVisible());
+  assert.ok(await writer.locator(".b-model-row__delete svg").isVisible());
+  const editEndpoint = async (name, format) => {
+    await button("编辑 " + name).click();
+    await dialog.locator('[name="apiFormat"]').selectOption(format);
+    await button("保存候选").click();
+    await dialog.waitFor({ state: "hidden" });
+  };
   await snap("catalog");
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
   if (mode === "shell") {
+    await button("复制 writer").click();
+    assert.equal(await dialog.locator('[name="apiFormat"]').inputValue(), "openai_responses");
+    await dialog.locator('[name="rawModelId"]').fill("writer-copy");
+    await dialog.locator('[name="displayName"]').fill("Copy");
+    await button("保存候选").click();
+    const copy = catalog.locator('[data-candidate="writer-copy"]');
+    await copy.waitFor();
+    await copy.locator("[data-move]").press("ArrowUp");
+    await page.waitForFunction(() => window.agentTest.routing.catalog.models[1].rawModelId === "writer-copy");
+    await button("移除 Copy").click();
+    await button("移除候选").click();
+    await copy.waitFor({ state: "detached" });
+    await writer.locator("[data-move]").dragTo(catalog.locator('[data-candidate="reviewer"]'));
+    await page.waitForFunction(() => window.agentTest.routing.catalog.models[0].rawModelId === "reviewer");
+    await button("编辑 writer").click();
+    await dialog.locator("[name=apiFormat]").selectOption("anthropic");
+    await snap("edit");
+    await button("取消").click();
+    assert.equal(await page.evaluate(() => window.agentTest.routing.catalog.models[1].apiFormat), "openai_responses");
     await page.locator('[data-config-view="catalog"][role=tab]').press("ArrowRight");
     await page.locator("[data-routing-agents] .rt-agent").first().waitFor();
     await snap("agents");
@@ -154,13 +186,14 @@ export async function exercise(page, mode, snap) {
   await dialog.locator('[value="editor"]').check();
   await button("加入候选").click();
   await page.locator('[data-candidate="editor"]').waitFor();
-  await role("combobox", "editor 的 API 端点").selectOption("openai_responses");
+  await editEndpoint("editor", "openai_responses");
   await page.waitForFunction(
     () => window.agentTest.routing.catalog.models[2].apiFormat === "openai_responses",
   );
+  await button("应用到智能体").click();
   await role("checkbox", "选择 writer").check();
   await role("checkbox", "选择 editor").check();
-  await button("应用到智能体").click();
+  await button("下一步").click();
   const codex = dialog.locator("[data-agent=codex]");
   await codex.locator("[data-choose-agent]").check();
   await codex.locator("summary").click();
@@ -178,7 +211,7 @@ export async function exercise(page, mode, snap) {
   await page.keyboard.press("Escape");
   await role("checkbox", "选择 editor").uncheck();
   await role("checkbox", "选择 reviewer").check();
-  await button("应用到智能体").click();
+  await button("下一步").click();
   for (const id of ["opencode", "pi"])
     await dialog.locator(`[data-agent="${id}"] [data-choose-agent]`).check();
   await dialog.locator("[data-role=plan]").selectOption("writer");
@@ -213,10 +246,11 @@ export async function exercise(page, mode, snap) {
   await page.locator('[data-verify="pi"]').waitFor();
   await snap("agents");
   await page.locator('[data-config-view="catalog"][role=tab]').click();
-  await role("combobox", "writer 的 API 端点").selectOption("openai_chat");
+  await editEndpoint("writer", "openai_chat");
   await page.waitForFunction(() => window.agentTest.routing.catalog.models[0].apiFormat === "openai_chat");
-  await role("checkbox", "选择 writer").check();
   await button("应用到智能体").click();
+  await role("checkbox", "选择 writer").check();
+  await button("下一步").click();
   await dialog.locator("[data-agent=pi] [data-choose-agent]").check();
   await button("预览变更").click();
   await button("确认应用").waitFor();
