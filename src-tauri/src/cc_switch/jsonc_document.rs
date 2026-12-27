@@ -1,4 +1,4 @@
-// CC Switch v4.0.62 · src-tauri/src/jsonc_document.rs · MIT © 2025 Jason Young
+// CC Switch v4.0.63 · src-tauri/src/jsonc_document.rs · MIT © 2025 Jason Young
 //! Format-preserving JSONC/JSON5 editing shared by config business layers.
 //! File selection, locking, snapshots and rollback belong to the caller.
 #[derive(Debug, thiserror::Error)]

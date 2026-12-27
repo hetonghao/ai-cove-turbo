@@ -1,4 +1,4 @@
-// CC Switch v4.0.62 · src-tauri/src/live/floor.rs · MIT © 2025 Jason Young
+// CC Switch v4.0.63 · src-tauri/src/live/floor.rs · MIT © 2025 Jason Young
 /// Claude Code 的协议选择器。
 ///
 /// `CLAUDE_CODE_USE_` 不能按前缀匹配：同一前缀下还有 `USE_POWERSHELL_TOOL`、

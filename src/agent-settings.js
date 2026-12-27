@@ -102,6 +102,19 @@
       requestVersion = 0,
       activeView;
     const selected = () => state.catalog.models.filter((row) => checked.has(row.candidateId));
+    const client = (id) => state.agents.find((a) => a.id === id);
+    const connected = (id) => state.targets.some((t) => t.selection.agent === id);
+    const detected = (app) => app.installed || app.detected;
+    const visibleAgents = () =>
+      state.agents
+        .filter((app) => app.visible !== false)
+        .sort(
+          (a, b) =>
+            Number(Boolean(detected(b) || connected(b.id))) - Number(Boolean(detected(a) || connected(a.id))),
+        );
+    const icon = (app) =>
+      `<img class="rt-agent-icon" data-brand="${esc(app.id)}" alt="" width="24" height="24" src="./assets/agents/${esc(app.icon)}">`;
+    const appTitle = (app) => `<span class="rt-app-title">${icon(app)}<b>${esc(app.name)}</b></span>`;
     const find = (id) => state.catalog.models.find((row) => row.candidateId === id);
     const source = (id) => state.upstreams.find((item) => item.id === id);
     const sourceName = (id) => source(id)?.name || (id === "legacy" ? "待选上游" : "原上游已移除");
@@ -168,6 +181,16 @@
       const data = await call("get_routing_state");
       state = data;
       for (const agent of state.agents) names[agent.id] = agent.name;
+      for (const filter of fields('[data-live-agent], [data-filter="agent"]', document)) {
+        const before = filter.value;
+        filter.innerHTML =
+          option("all", "全部应用", before) +
+          visibleAgents()
+            .map((app) => option(app.id, app.name, before))
+            .join("") +
+          option("manual", "手工与旧版", before);
+        if (filter.value !== before) filter.dispatchEvent(new Event("change", { bubbles: true }));
+      }
       const filter = document.querySelector('[data-filter="upstream"]');
       if (filter) filter.innerHTML = option("all", "全部上游", filter.value) + sources(filter.value);
       document.querySelector("[data-candidate-count]").textContent = data.catalog.models.length;
@@ -181,7 +204,8 @@
       );
     }
     function usageLabel(item) {
-      return list.usage(item, state.targets)
+      return list
+        .usage(item, state.targets)
         .map((u) => names[u.agent] + (u.changed ? " · 有差异" : ""))
         .join("、");
     }
@@ -193,12 +217,20 @@
         [m.rawModelId, m.displayName, sourceName(m.upstreamId)].join(" ").toLowerCase().includes(term),
       );
       const scroll = body.scrollTop;
-      body.innerHTML = visible.map((item, position) => candidateRow({
-        item, position, source: sourceName(item.upstreamId), usage: usageLabel(item),
-        pick: selecting
-          ? `<input type="checkbox" data-pick="${esc(item.candidateId)}" aria-label="选择 ${esc(item.rawModelId)}" ${checked.has(item.candidateId) ? "checked" : ""}>`
-          : "",
-      })).join("") ||
+      body.innerHTML =
+        visible
+          .map((item, position) =>
+            candidateRow({
+              item,
+              position,
+              source: sourceName(item.upstreamId),
+              usage: usageLabel(item),
+              pick: selecting
+                ? `<input type="checkbox" data-pick="${esc(item.candidateId)}" aria-label="选择 ${esc(item.rawModelId)}" ${checked.has(item.candidateId) ? "checked" : ""}>`
+                : "",
+            }),
+          )
+          .join("") ||
         `<p class="b-model-catalog__message">${rows.length ? "没有匹配的候选。" : "从上游选择模型，或手动输入模型 ID。"}</p>`;
       body.scrollTop = scroll;
       const count = ui("[data-count]", catalog);
@@ -206,30 +238,41 @@
       if (!selecting) return;
       ui('[data-rt="assign"]', catalog).disabled = !checked.size;
       const all = ui('[data-rt="pick-all"]', catalog);
-      all.textContent = visible.length && visible.every((row) => checked.has(row.candidateId)) ? "取消全选" : "全选";
+      all.textContent =
+        visible.length && visible.every((row) => checked.has(row.candidateId)) ? "取消全选" : "全选";
       all.disabled = !visible.length;
     }
     function renderCandidates() {
       if (state.problems?.catalog) {
         catalog.innerHTML =
-          title("MODEL CATALOG", "模型候选", "当前清单只读。请先检查目录，修复后重新加载。", button("reload", "重新加载")) +
-          `<div class="rt-error">${problem(state.problems.catalog)}</div>` + button("codex", "Codex 目录设置", "plain");
+          title(
+            "MODEL CATALOG",
+            "模型候选",
+            "当前清单只读。请先检查目录，修复后重新加载。",
+            button("reload", "重新加载"),
+          ) +
+          `<div class="rt-error">${problem(state.problems.catalog)}</div>` +
+          button("codex", "Codex 目录设置", "plain");
         return;
       }
       const scroll = ui("[data-rows]", catalog)?.scrollTop || 0;
       catalog.innerHTML = `<header class="b-config-heading b-config-heading--catalog">
         <div><p class="eyebrow">MODEL CATALOG</p><h2>模型候选</h2><p>${selecting ? "选择同一上游的模型，再选择智能体。" : "拖动调整优先级，在编辑中设置 API 端点。"}</p></div>
-        <div class="b-catalog-review-actions">${selecting
-          ? '<button type="button" class="b-catalog-review-open" data-rt="cancel-pick">取消</button><button type="button" class="b-catalog-review-open" data-rt="assign">下一步</button>'
-          : `<button type="button" class="b-catalog-review-open" data-rt="start-pick" ${!state.catalog.models.length ? "disabled" : ""}>应用到智能体</button>`}
+        <div class="b-catalog-review-actions">${
+          selecting
+            ? '<button type="button" class="b-catalog-review-open" data-rt="cancel-pick">取消</button><button type="button" class="b-catalog-review-open" data-rt="assign">下一步</button>'
+            : `<button type="button" class="b-catalog-review-open" data-rt="start-pick" ${!state.catalog.models.length ? "disabled" : ""}>应用到智能体</button>`
+        }
         </div></header>
         <div class="b-model-catalog__toolbar">
           <span data-count></span><input type="search" data-search placeholder="搜索模型或上游" aria-label="搜索模型或上游" value="${esc(query)}">
-          <div class="b-model-catalog__toolbar-actions">${selecting
-            ? '<button type="button" data-rt="pick-all">全选</button>'
-            : `<button type="button" data-rt="codex">Codex 目录设置</button>
+          <div class="b-model-catalog__toolbar-actions">${
+            selecting
+              ? '<button type="button" data-rt="pick-all">全选</button>'
+              : `${client("codex")?.visible === false ? "" : '<button type="button" data-rt="codex">Codex 目录设置</button>'}
               <button type="button" data-rt="discover" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m12 12 6-6M12 7a5 5 0 1 0 5 5"/></svg>从上游发现</button>
-              <button type="button" data-rt="add" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>添加模型</button>`}
+              <button type="button" data-rt="add" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>添加模型</button>`
+          }
           </div>
         </div>
         <div class="b-model-catalog__list" data-rows aria-live="polite"></div>`;
@@ -402,15 +445,84 @@
       const status = !candidate ? " · 已从候选移除" : list.differs(model, candidate) ? " · 与候选有差异" : "";
       return model.rawModelId + " · " + list.formats[model.apiFormat] + status;
     }
+    function detectionLabel(app) {
+      if (app.error) return "检测失败";
+      if (app.detected) return "已有配置";
+      return app.installed ? "已安装 · 待配置" : "未检测到";
+    }
+    async function viewProviders(agent) {
+      const providers = await call("list_client_providers", { agent });
+      const profiles = { web: "Web", desktop: "Desktop", headless: "Headless", acp: "ACP" };
+      const rows = providers
+        .map((provider) => {
+          const scopes = provider.profiles.map((key) => profiles[key] || key).join(" · ");
+          return `<article class="rt-provider"><header><b>${esc(provider.name)}</b><small>${esc(scopes)}</small></header>
+          ${provider.origin ? `<code>${esc(provider.origin)}</code>` : ""}
+          ${provider.models.length ? `<div class="rt-list">${provider.models.map((id) => tag(id)).join("")}</div>` : ""}</article>`;
+        })
+        .join("");
+      show(
+        `${names[agent]} 的供应商`,
+        "只读查看客户端配置。地址仅显示主机和端口，模型候选保持不变。",
+        rows || '<p class="rt-empty">当前配置中没有可显示的自定义供应商。</p>',
+        button("select-agent", "选择模型", "primary", agent),
+      );
+    }
+    function manageAgents() {
+      const apps = state.agents;
+      const body = apps
+        .map(
+          (app) =>
+            `<label class="rt-app-toggle">
+          ${icon(app)}<span><b>${esc(app.name)}</b><small>${esc(detectionLabel(app))}${connected(app.id) ? " · 已接入" : ""}</small></span>
+          <input type="checkbox" aria-label="显示 ${esc(app.name)}" data-visible-agent="${esc(app.id)}" ${app.visible !== false ? "checked" : ""}>
+        </label>`,
+        )
+        .join("");
+      show(
+        "管理智能体",
+        "勾选要使用的智能体。取消勾选会隐藏入口，已接入的配置继续生效。",
+        `<div class="rt-picker-actions"><span data-visible-count></span>${button("select-detected", "只选已检测", "plain")}${button("show-all", "全选", "plain")}</div>
+        <div class="rt-app-grid">${body}</div>`,
+        submit("保存选择"),
+        async () => {
+          const visible = Object.fromEntries(boxes.map((box) => [box.dataset.visibleAgent, box.checked]));
+          await call("save_visible_agents", { visible });
+          close();
+          await reload("已保存智能体选择。");
+        },
+      );
+      const boxes = fields("[data-visible-agent]");
+      const sync = () => {
+        const count = boxes.filter((box) => box.checked).length;
+        ui("[data-visible-count]").textContent = `已选 ${count} / ${boxes.length}`;
+        for (const box of boxes) box.disabled = count === 1 && box.checked;
+        ui('[type="submit"]').disabled = count === 0;
+      };
+      for (const box of boxes) box.onchange = sync;
+      const pickDetected = ui('[data-rt="select-detected"]');
+      pickDetected.disabled = !apps.some(detected);
+      for (const control of [pickDetected, ui('[data-rt="show-all"]')]) {
+        control.onclick = (event) => {
+          event.stopPropagation();
+          for (const box of boxes)
+            box.checked = control !== pickDetected || detected(client(box.dataset.visibleAgent));
+          sync();
+        };
+      }
+      sync();
+    }
     function renderAgents() {
+      const visible = visibleAgents();
+      const hiddenActive = state.agents.filter((app) => app.visible === false && connected(app.id));
       agents.innerHTML =
         title(
           "AGENTS",
           "智能体",
-          "为每个客户端选择模型、默认项和角色。配置可以独立恢复。",
-          button("reload", "重新检测"),
+          `已选 ${visible.length} / ${state.agents.length}，本机已检测到 ${state.agents.filter(detected).length} 个。`,
+          button("reload", "重新检测", "plain") + button("manage-agents", "管理智能体"),
         ) +
-        state.agents
+        visible
           .map((agent) => {
             const targets = state.targets.filter((t) => t.selection.agent === agent.id);
             const items = targets
@@ -425,12 +537,15 @@
             <div class="rt-actions">${t.problem ? button("retry", "重试", "", t.id) : ""}${button("configure", "调整", "", t.id)}${button("release", "解除接入", "plain", t.id)}</div></div>`,
               )
               .join("");
-            return `<article class="rt-agent"><div class="rt-line"><span class="rt-monogram" aria-hidden="true">${esc(agent.name[0])}</span><div class="rt-name"><b>${esc(agent.name)}</b><div class="rt-location">${agent.error ? problem(agent.error) : `<small title="${esc(agent.paths.join(" · "))}">${esc(agent.paths.join(" · "))}</small>`}</div></div>
-            ${tag(agent.detected ? "检测到配置" : "未找到配置")}
-            <div class="rt-actions">${agent.id === "codex" ? button("codex", "目录设置", "plain") : ""}${button("select-agent", "选择模型", "", agent.id)}</div></div>${items}</article>`;
+            return `<article class="rt-agent" data-client="${esc(agent.id)}"><div class="rt-line">${icon(agent)}<div class="rt-name"><b>${esc(agent.name)}</b><div class="rt-location">${agent.error ? problem(agent.error) : `<small title="${esc(agent.paths.join(" · "))}">${esc(agent.paths.join(" · "))}</small>`}</div></div>
+            ${tag(detectionLabel(agent), agent.error ? "error" : agent.detected ? "ready" : "")}
+            <div class="rt-actions">${agent.id === "codex" ? button("codex", "目录设置", "plain") : ""}${agent.detected ? button("providers", "查看供应商", "plain", agent.id) : ""}${button("select-agent", "选择模型", "", agent.id)}</div></div>${items}</article>`;
           })
           .join("") +
-        `<footer class="rt-note">手工接入继续使用 <code>${esc(state.endpoint || "本机通道未启动")}</code>。由其他工具管理的配置可以仅导出。</footer>`;
+        (hiddenActive.length
+          ? `<p class="rt-note">${esc(hiddenActive.map((app) => app.name).join("、"))} 的接入仍保留。如需调整或撤销，请在管理智能体中重新勾选。</p>`
+          : "") +
+        `<footer class="rt-note"><span>手工接入　<code>${esc(state.endpoint || "本机通道未启动")}</code></span><span>由其他工具管理的配置可以仅导出。</span></footer>`;
     }
     function pickForAgent(agent) {
       const rows = state.catalog.models;
@@ -477,7 +592,8 @@
         option("", id ? "恢复接入前的设置" : none, id) +
         items.map((m) => option(m.candidateId, m.rawModelId, id)).join("");
       const prefs = current?.selection;
-      const discovered = state.agents.find((a) => a.id === agent)?.roles || [];
+      const app = client(agent);
+      const discovered = app.roles || [];
       const custom = discovered.map((role) => [role, role]);
       const aliasInputs = [...Object.entries(roles[agent] || {}), ...custom]
         .map(
@@ -489,9 +605,16 @@
         agent === "opencode"
           ? `<label>配置格式<select name="dialect">${option("auto", "自动识别", prefs?.dialect)}${option("v1", "OpenCode V1", prefs?.dialect)}${option("v2", "OpenCode V2", prefs?.dialect)}</select></label><label class="rt-wide">项目目录（可选）<input name="project" value="${esc(prefs?.project)}" placeholder="仅写入项目模型偏好，密钥留在用户配置" ${prefs?.project ? "readonly" : ""}></label>`
           : "";
-      return `<section class="rt-choice" data-agent="${agent}"><label class="rt-pick"><input type="checkbox" data-choose-agent ${preselect ? "checked" : ""}><b>${names[agent]}</b><small>${current ? "调整已应用版本" : ""}</small></label>
+      return `<section class="rt-choice" data-agent="${agent}"><label class="rt-pick"><input type="checkbox" data-choose-agent ${preselect ? "checked" : ""}>${appTitle(app)}<small>${current ? "调整已应用版本" : esc((app.formats || []).map((f) => list.formats[f]).join(" · "))}</small></label>
         <div class="rt-grid" ${preselect ? "" : "hidden"}>
-        <label>默认模型<select name="defaultId">${defaults(prefs?.defaultId, agent === "gemini" ? "请选择默认模型" : "不指定默认项")}</select></label>${aliasInputs}${dialect}
+        ${
+          app.allowsDefault === false
+            ? `<p class="rt-wide rt-note">默认模型由 ${esc(app.name)} 管理。</p>`
+            : `<label>默认模型<select name="defaultId">${defaults(prefs?.defaultId, app.requiresDefault ? "请选择默认模型" : "不指定默认项")}</select></label>`
+        }${aliasInputs}${dialect}
+        ${agent === "agy" ? '<p class="rt-wide rt-note">CLI 和桌面版共用网关，所选模型需使用同一种协议。</p>' : ""}
+        ${agent === "dsh" ? '<p class="rt-wide rt-note">Web 和 Desktop 共用供应商。已初始化的 Headless 和 ACP 也会同步。</p>' : ""}
+        ${agent === "claude-desktop" ? '<p class="rt-wide rt-note">切换到 Turbo 网关配置档案，重启 Claude Desktop 后生效。</p>' : ""}
         ${agent === "gemini" ? '<p class="rt-wide rt-note">确认应用会改用 Gemini API Key 方式，原登录会保留。</p>' : ""}
         <details class="rt-wide"><summary>${agent === "codex" ? "端点、显示顺序与上下文" : "逐模型端点与移除设置"}</summary>${items
           .map((m) => {
@@ -509,7 +632,9 @@
                     restore ? "saved" : "",
                   )
                 : "",
-              ...Object.entries(list.formats).map(([id, label]) => option(id, label)),
+              ...Object.entries(list.formats)
+                .filter(([id]) => !app.formats || app.formats.includes(id))
+                .map(([id, label]) => option(id, label)),
             ].join("");
             return `<div class="rt-override" data-model-id="${esc(m.candidateId)}"><code>${esc(m.rawModelId)}</code><select aria-label="${esc(m.rawModelId)} 的目标端点">${choices}</select>${saved ? '<label><input type="checkbox" data-remove> 移除</label>' : ""}${agent === "codex" ? codexOptions(m, prefs) : ""}</div>`;
           })
@@ -519,7 +644,7 @@
     function assign(rows, agentId, binding) {
       const [base] = requestsFor(rows, state.catalog.revision, [{}]);
       if (!source(base.upstreamId)) throw new Error("请先编辑旧版候选，选择已授权的上游。");
-      const apps = state.agents.filter((agent) => !agentId || agent.id === agentId);
+      const apps = visibleAgents().filter((agent) => !agentId || agent.id === agentId);
       const refreshIds = new Set(binding ? [] : base.modelIds);
       const forms = apps
         .map(({ id }) => {
@@ -591,7 +716,7 @@
           removeIds,
           overrides,
           roles,
-          defaultId: ui('[name="defaultId"]', section).value,
+          defaultId: ui('[name="defaultId"]', section)?.value || "",
           project: ui('[name="project"]', section)?.value.trim() || null,
           dialect: ui('[name="dialect"]', section)?.value || "auto",
         };
@@ -614,7 +739,7 @@
           const content = results
             .map(
               ({ request, value, error }) =>
-                `<section class="rt-choice"><b>${names[request.agent]}</b>${error ? `<div class="rt-error">${problem(error)}</div>` : value.map((v) => `<p>${esc(v.path)}</p><pre>${esc(v.content)}</pre>${button("copy-text", "复制片段", "plain")}`).join("")}</section>`,
+                `<section class="rt-choice">${appTitle(client(request.agent))}${error ? `<div class="rt-error">${problem(error)}</div>` : value.map((v) => `<p>${esc(v.path)}</p><pre>${esc(v.content)}</pre>${button("copy-text", "复制片段", "plain")}`).join("")}</section>`,
             )
             .join("");
           show(
@@ -641,9 +766,9 @@
     function showPreview(results, back) {
       const content = results
         .map(({ request, value, error }, index) => {
-          const target = names[request.agent];
+          const target = appTitle(client(request.agent));
           if (error)
-            return `<section class="rt-choice"><b>${target}</b><div class="rt-error">${problem(error)}</div></section>`;
+            return `<section class="rt-choice">${target}<div class="rt-error">${problem(error)}</div></section>`;
           const defaults = value.selection.models.find(
             (m) => m.candidateId === value.selection.defaultId,
           )?.rawModelId;
@@ -664,7 +789,7 @@
             ([role, id]) =>
               role + " → " + value.selection.models.find((m) => m.candidateId === id)?.rawModelId,
           );
-          return `<section class="rt-choice" data-preview="${index}"><label class="rt-pick"><input type="checkbox" name="apply" value="${index}" ${value.warnings.length ? "" : "checked"}><b>${target}</b>${tag(value.unchanged ? "无变化" : value.warnings.length ? "需确认" : "待应用")}</label>
+          return `<section class="rt-choice" data-preview="${index}"><label class="rt-pick"><input type="checkbox" name="apply" value="${index}" ${value.warnings.length ? "" : "checked"}>${target}${tag(value.unchanged ? "无变化" : value.warnings.length ? "需确认" : "待应用")}</label>
           <div class="rt-list">${changes}${catalogOptions}</div>
           <p>默认模型　${esc(defaults || "保留原设置")}　${esc(roles.join(" · "))}</p>
           ${value.routes.map((route) => `<div class="rt-route"><b>${esc(route.model)}</b><small>${esc(list.formats[route.apiFormat] || "")} · ${esc(route.transport || "HTTP")}</small><code>${esc(route.url)}</code></div>`).join("")}
@@ -741,6 +866,12 @@
         case "close":
           close();
           break;
+        case "providers":
+          await viewProviders(id);
+          break;
+        case "manage-agents":
+          manageAgents();
+          break;
         case "reload":
           await reload();
           break;
@@ -791,6 +922,7 @@
           assign(selected());
           break;
         case "select-agent":
+          if (dialog.open) close();
           pickForAgent(id);
           break;
         case "configure":

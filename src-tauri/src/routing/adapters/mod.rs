@@ -10,23 +10,20 @@ use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
 };
+mod additive;
 mod claude;
 mod codex;
+mod gateways;
 mod gemini;
+mod installed;
+mod inventory;
 mod opencode;
 mod pi;
 #[cfg(test)]
 mod tests;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum Agent {
-    Codex,
-    Opencode,
-    Pi,
-    Claude,
-    Gemini,
-}
+pub(crate) use crate::cc_switch::apps::AppType as Agent;
+pub(crate) use installed::ProviderSummary;
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -64,114 +61,6 @@ pub(crate) struct Selection {
     pub dialect: Dialect,
 }
 
-impl Agent {
-    pub(crate) const ALL: [Self; 5] = [
-        Self::Codex,
-        Self::Opencode,
-        Self::Pi,
-        Self::Claude,
-        Self::Gemini,
-    ];
-    pub(crate) const fn name(self) -> &'static str {
-        match self {
-            Self::Codex => "Codex",
-            Self::Opencode => "OpenCode",
-            Self::Pi => "Pi",
-            Self::Claude => "Claude Code",
-            Self::Gemini => "Gemini CLI",
-        }
-    }
-    pub(crate) const fn id(self) -> &'static str {
-        match self {
-            Self::Codex => "codex",
-            Self::Opencode => "opencode",
-            Self::Pi => "pi",
-            Self::Claude => "claude",
-            Self::Gemini => "gemini",
-        }
-    }
-    pub(super) fn describe(self, home: &Path) -> Value {
-        let files = match self.files(home) {
-            Ok(paths) => paths,
-            Err(error) => return json!({"id":self,"name":self.name(),"error":error,"paths":[]}),
-        };
-        let roles = if self == Self::Opencode {
-            files
-                .first()
-                .and_then(|(path, kind)| Document::load(path, *kind).ok())
-                .map(|doc| opencode::role_names(&doc.value))
-                .unwrap_or_default()
-        } else {
-            vec![]
-        };
-        let paths = files.into_iter().map(|(path, _)| path).collect::<Vec<_>>();
-        json!({
-            "id":self,"name":self.name(), "detected":paths.iter().any(|p|p.exists()),
-            "paths":paths, "roles":roles,
-        })
-    }
-    pub(super) fn files(self, home: &Path) -> Result<Vec<(PathBuf, Kind)>> {
-        let dir = |key: &str, default: &str| -> Result<PathBuf> {
-            let root = if !cfg!(test)
-                && let Some(value) = std::env::var_os(key).filter(|v| !v.is_empty())
-            {
-                PathBuf::from(value)
-            } else {
-                home.join(default)
-            };
-            if !root.is_absolute() {
-                return Err(format!("{key} 需要使用绝对路径"));
-            }
-            Ok(root)
-        };
-        Ok(match self {
-            Self::Codex => {
-                let root = dir("CODEX_HOME", ".codex")?;
-                vec![
-                    (root.join("config.toml"), Kind::Toml),
-                    (root.join("model-catalogs/ai_cove_turbo.json"), Kind::Json),
-                ]
-            }
-            Self::Opencode => {
-                let root = dir("XDG_CONFIG_HOME", ".config")?.join("opencode");
-                let mut path = open_code_file(&root)?;
-                if !cfg!(test)
-                    && let Some(value) =
-                        std::env::var_os("OPENCODE_CONFIG").filter(|v| !v.is_empty())
-                {
-                    path = PathBuf::from(value);
-                    if !path.is_absolute()
-                        || !matches!(
-                            path.extension().and_then(|v| v.to_str()),
-                            Some("json" | "jsonc")
-                        )
-                    {
-                        return Err("OpenCode 配置路径无法安全识别".into());
-                    }
-                }
-                vec![(path, Kind::Jsonc)]
-            }
-            Self::Pi => {
-                let root = dir("PI_CODING_AGENT_DIR", ".pi/agent")?;
-                vec![
-                    (root.join("models.json"), Kind::Jsonc),
-                    (root.join("settings.json"), Kind::Jsonc),
-                ]
-            }
-            Self::Claude => vec![(
-                dir("CLAUDE_CONFIG_DIR", ".claude")?.join("settings.json"),
-                Kind::Json,
-            )],
-            Self::Gemini => {
-                let root = dir("GEMINI_CLI_HOME", "")?.join(".gemini");
-                vec![
-                    (root.join(".env"), Kind::Env),
-                    (root.join("settings.json"), Kind::Json),
-                ]
-            }
-        })
-    }
-}
 // CC Switch opencode_config.rs:67–75, MIT © 2025 Jason Young. Do not guess between two active files.
 fn open_code_file(dir: &Path) -> Result<PathBuf> {
     let json = dir.join("opencode.json");
@@ -186,7 +75,7 @@ fn open_code_file(dir: &Path) -> Result<PathBuf> {
 }
 impl Selection {
     pub(crate) fn id(&self) -> String {
-        let source = if matches!(self.agent, Agent::Pi | Agent::Opencode) {
+        let source = if self.agent.spec().additive {
             self.upstream_id.as_str()
         } else {
             ""
@@ -203,6 +92,15 @@ impl Selection {
             "turbo-{}",
             self.id().chars().rev().take(12).collect::<String>()
         )
+    }
+    fn protocol_provider_id(&self, api: ApiFormat) -> String {
+        let suffix = match api {
+            ApiFormat::OpenAiChat => "chat",
+            ApiFormat::OpenAiResponses => "responses",
+            ApiFormat::Anthropic => "messages",
+            ApiFormat::GeminiNative => "gemini",
+        };
+        format!("{}-{suffix}", self.provider_id())
     }
     pub(super) fn files(&self, home: &Path) -> Result<Vec<(PathBuf, Kind)>> {
         let mut files = self.agent.files(home)?;
@@ -303,13 +201,7 @@ impl Selection {
             if !api.accepts_model(&m.raw_model_id) {
                 return Err("该模型 ID 不能安全用作 Gemini 请求路径".into());
             }
-            let required = match self.agent {
-                Agent::Codex => Some(ApiFormat::OpenAiResponses),
-                Agent::Claude => Some(ApiFormat::Anthropic),
-                Agent::Gemini => Some(ApiFormat::GeminiNative),
-                _ => None,
-            };
-            if required.is_some_and(|r| r != api) {
+            if api.native_value(self.agent).is_none() {
                 return Err(format!(
                     "{} 不支持 {}，请保留原配置或换用兼容模型",
                     self.agent.name(),
@@ -323,6 +215,9 @@ impl Selection {
             }
         }
         if let Some(id) = &self.default_id {
+            if !self.agent.allows_default() {
+                return Err(format!("请在 {} 中选择默认模型", self.agent.name()));
+            }
             self.model(id)?;
         }
         for (role, id) in &self.roles {
@@ -349,6 +244,30 @@ impl Selection {
             Agent::Claude => claude::project(self, docs, base, token),
             Agent::Gemini => gemini::project(self, docs, base, token),
             Agent::Codex => codex::project(self, docs, base, token),
+            Agent::Agy => gateways::agy(
+                self,
+                docs.first_mut().ok_or("缺少 Antigravity 配置")?,
+                base,
+                token,
+            ),
+            Agent::GrokBuild => gateways::grok(
+                self,
+                docs.first_mut().ok_or("缺少 Grok Build 配置")?,
+                base,
+                token,
+            ),
+            Agent::ClaudeDesktop => gateways::claude_desktop(self, docs, base, token),
+            Agent::Mcode
+            | Agent::Dsh
+            | Agent::Kimi
+            | Agent::Omp
+            | Agent::Copilot
+            | Agent::WorkBuddy
+            | Agent::Codebuddy
+            | Agent::OpenClaw
+            | Agent::Hermes
+            | Agent::ZCode
+            | Agent::Qoder => additive::project(self, docs, base, token),
         }
     }
 }

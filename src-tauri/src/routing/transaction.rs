@@ -1,4 +1,4 @@
-//! Adapted from CC Switch 4.0.62, MIT © 2025 Jason Young.
+//! Adapted from CC Switch 4.0.63, MIT © 2025 Jason Young.
 //! live/engine.rs, mode/{state,operation}.rs and config.rs. The last file is the
 //! routing receipt. It must not advance past a missing stage or an external edit.
 use super::{Result, digest, read_json, save_json, upstreams::random_id};
@@ -233,7 +233,13 @@ pub(super) fn commit(journal: &Path, plans: &[Plan]) -> Result<()> {
         return Ok(());
     }
     let mut pending = Pending::stage(journal, plans)?;
-    pending.mark_published(journal)?;
+    // CC Switch v4.0.63 abort_unpublished: an I/O error before the first
+    // publish must not turn into a resumable operation on the next start.
+    if let Err(error) = pending.mark_published(journal) {
+        pending.cleanup();
+        fs::remove_file(journal).map_err(|e| e.to_string())?;
+        return Err(error);
+    }
     let mut written: Vec<(&Plan, &PendingFile)> = Vec::new();
     for (plan, file) in plans.iter().filter(|p| !p.is_noop()).zip(&pending.files) {
         if let Err(err) = file.publish() {

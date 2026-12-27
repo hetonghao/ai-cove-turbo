@@ -122,9 +122,9 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-## CC Switch 4.0.62
+## CC Switch 4.0.63
 
-[配置补丁、客户端适配和协议映射的来源](https://github.com/farion1231/cc-switch/tree/bca0bb63986be5d99b1de4229e5a1ae3f73fe8ba)。移植范围见 `third_party/cc-switch/sources.json`。
+[智能体清单、显示偏好、客户端检测、配置补丁、协议映射和品牌图标的来源](https://github.com/farion1231/cc-switch/tree/8bd49eb5993e3e291353d111dc171e35b515ff4c)。移植范围、原始文件摘要和本地图标的映射见 `third_party/cc-switch/sources.json`。应用名称和品牌标志归各自的权利人所有，仅用于标明对应的客户端。
 
 MIT License
 

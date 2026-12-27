@@ -1,30 +1,66 @@
 {
-  "commit": "bca0bb63986be5d99b1de4229e5a1ae3f73fe8ba",
-  "version": "4.0.62",
+  "commit": "8bd49eb5993e3e291353d111dc171e35b515ff4c",
+  "version": "4.0.63",
   "license": "MIT",
   "files": {
     "LICENSE": "912b6a597d10c43b40a0909349ed95b052b17efb6502b4898e1b35dafb896755",
-    "src-tauri/Cargo.toml": "ca32f58f52ec67b32b71a0f039259fecbfb46982d8d90d29e628d7a6a1c9c676",
+    "src-tauri/Cargo.toml": "bd95e1a64202d37d8505cf0fb0050177f21a2136a7e830a1fc88b577107a03ca",
+    "src-tauri/src/agy_config.rs": "00157411d80a87841baf987360b4f69e4e123dd39a994ec7aaa217e3e61d9fc5",
+    "src-tauri/src/app_config.rs": "91e53576d9da9b63c407926a338fc5a9aab9fe4c25da468a86b994cca3c402fe",
+    "src-tauri/src/claude_desktop_config.rs": "0330e259afd3cf9aa977d17224a4cb4509eb99d02013fcb5cf17cb24e5d005b4",
+    "src-tauri/src/codebuddy_config.rs": "f146d939742d87faa81f686556401bdf0135c279d485ec84098110dfbb276ae5",
+    "src-tauri/src/commands/config.rs": "01dfbe26bf17d36a8b1ca8d86a5752c767fb3f0a387531ae3b8ba2dcdce29644",
+    "src-tauri/src/commands/misc.rs": "67330aef62ead692321142c1f6aae38779226996ebacbd4accbe76dbeeb83111",
+    "src-tauri/src/commands/tool_discovery.rs": "4a9dea37338fe5b72fb4b515f4945eec3df1d7781359fbf9a61b397de55a9c4f",
+    "src-tauri/src/commands/tool_discovery/tests.rs": "3d09bdf8b7f1e97e62b6f6bd33dca250a34b69c4b45457e08ccbe9012e78330b",
     "src-tauri/src/config.rs": "52e63aa6928b077a1ec49c512cbac921126ec793aef184c19c1f4fbaf452c1ec",
+    "src-tauri/src/copilot_config.rs": "8c87f5ecaf512270a86876bf55949ab657ba65b59b1360cf7238634235412895",
     "src-tauri/src/deeplink/provider.rs": "726fe7f2d6ca3885f5338894ed1b8a13d45db240192fe22861eaadb0fef6429e",
     "src-tauri/src/deeplink/tests.rs": "d5e7200829b9bd8318515e43ffcf3763e7d955b902dec1e6667fbb18c177fcdf",
+    "src-tauri/src/dsh_config.rs": "ce078594cccb80510ffd680dcbc538a8a64258f8d6ba9845283b9be88db48f00",
+    "src-tauri/src/grok_config.rs": "7e32dfa803b6da1529803aa02c199169675dc3058b8f1bd178ded53627cc34dc",
+    "src-tauri/src/hermes_config.rs": "3ecd6272169c71fd32c374a2eb878b3ca9e830bc052ee2ac7d4f818469fcf12f",
     "src-tauri/src/jsonc_document.rs": "edd5cecd7a5a17ddf4a267b0a038d2f5bdf64c6418447057008386a8798dcd81",
+    "src-tauri/src/kimi_config.rs": "cef651447fe42bfef9c5e98c3bcb2db64baa32c20fa9a22851af72b4cc4ac731",
     "src-tauri/src/live/engine.rs": "f13b32c364f1cbe4147d5fc9ea2e4cc0ad017e22a6f3792bb365e71097a5e575",
     "src-tauri/src/live/floor.rs": "b8e262dca56d0b1ad6bf2edf1bfe1dc9b9cbb85f2276bd19877327c785ac1e16",
     "src-tauri/src/live/patch/dotenv.rs": "f8d931536323fd1a4f23055732e1de8f5894378a138ccefc249f06c8b3f18cb4",
     "src-tauri/src/live/patch/json.rs": "9214e03c8b26cafef5677b3105206c20d626fb75e243de6985b2897e9488ebf6",
     "src-tauri/src/live/patch/mod.rs": "34d867a197a9ca50fa79159bdf3b8120d9b46cd3a7947a78757c759262a8ec2e",
     "src-tauri/src/live/patch/toml.rs": "1abf777fe8a9169a318793da2ded9b37c9f96d55ac0ad12ebdbb6b50eee139b8",
+    "src-tauri/src/live/project/agy.rs": "52122c1bd5e37ab40aa589b2a43551c450fd6d544aae7c74b8158a0f6ad60a4d",
     "src-tauri/src/live/project/claude.rs": "af0d4d518e409eb25da2b7eede505e4812e6c89f0d77a5d1a936dec4002c1214",
     "src-tauri/src/live/project/codex.rs": "ffcea9a53f4e2d36c85744dbfb1427d38afed6d6bf709ada8312a8e6aa0e2e8a",
     "src-tauri/src/live/project/gemini.rs": "e7ea2fb87345019c30c2e35229ce564cb200b7c83d12639e184a28cc348c780e",
-    "src-tauri/src/mode/operation.rs": "3e9652ed9783b1eb51cf51c3f6b8d2d7224ad00469050559f4b821df95ab20ee",
+    "src-tauri/src/live/project/grok.rs": "e06dfe3d0dcb78510278eab971455ce9c3be37ea509ef03a329f5048c19c1fa0",
+    "src-tauri/src/mcode_config.rs": "56a2b26ef9d4bdde42994e65185f1cb0f46dc0fbb434b632939cc93be4f14630",
+    "src-tauri/src/mode/operation.rs": "472940f6dbc8bf25d39f4949dbfe3e7c1e21cb6295366d6011c4ed6f7cedb48a",
     "src-tauri/src/mode/state.rs": "9461b0b9eb36a91c76787ff03f48ee9be74cac8905b4e6aef02269c84db2a120",
+    "src-tauri/src/omp_config.rs": "cad2c5a7ab1e97322a5c3bb07e508d27a73a9484f9ab732caca3ace8d78b3fc2",
+    "src-tauri/src/openclaw_config.rs": "cf5bf320b6732004a4af447f761e0cb101ade3e34c96e65b5ec9793e9b9b3f39",
     "src-tauri/src/opencode_config.rs": "7c5a87e9dfb504fafad55401b33200225ceb61fb31c32795643462505a1e91e6",
     "src-tauri/src/pi_config/mod.rs": "0c3a84f9fc9aab55742242c265d47131fe02c16bfb87c26fbfe260255ad6e6cd",
     "src-tauri/src/provider.rs": "0cdf9a9d5eab206e097897fa9f4aea143f70d16fc9de9a557e23c517ed9fbaa8",
+    "src-tauri/src/qoder_config.rs": "935c7e2d760479b521a8200324767d22b9c7993239da26b4827ee4a3baae95a8",
+    "src-tauri/src/qoder_models.rs": "6cfd3c431a7159f6102c58e266e1d638c229263402d81b7113f17d8dcb0d4b30",
     "src-tauri/src/services/provider/opencode_tests.rs": "eb5d6f634f8bfec4b2507d1fbf010ee078ebfa7e6df6ef250d495b5eed3065c7",
-    "src-tauri/src/services/provider/pi.rs": "9fa6841d04492ff3b736aa10f86bad99de7760f05187e75e3fbab019279d583c"
+    "src-tauri/src/services/provider/pi.rs": "9fa6841d04492ff3b736aa10f86bad99de7760f05187e75e3fbab019279d583c",
+    "src-tauri/src/settings.rs": "76f6aaa350dd054a20a3ac595c5dc8497f85519c34fc534d6f03de3542d2471d",
+    "src-tauri/src/workbuddy_config.rs": "8b9840a4c0ca5f92bfa6aff829ca1a5268c8014b58ec6395e6c36894ef442582",
+    "src-tauri/src/zcode_config.rs": "c0d01c42025116b52c3a74bd679f13936ef38b0cb4f60f9874184e6a0b3a4c71",
+    "src/components/BrandIcons.tsx": "79999933dc54f6a3aeb203f0ffc445cd9a31891f5bf5deadc1fa49ff229edb2c",
+    "src/components/apps/AppsPage.tsx": "9df8f8244c4da5b9526238ee556592f50f5aadc436b243fb90a928abd34bc87e",
+    "src/config/appConfig.tsx": "54bfb38544ee3c2fbbd7076bc6a9bd526ed9ba5d0075a32318d7f884ed298a96",
+    "src/config/directoryApps.ts": "67dcfb78b573cc115b58fafd8598e449b48b9bd2f4a9e9f792a538b508e705b7",
+    "src/icons/extracted/antigravity.svg": "652128cf55a28bb958563ee372d0bd00208d9e6fd446f523f77aafd811eef8ca",
+    "src/icons/extracted/claude.svg": "a3101f3047a119aa11825ad9369510f0c472428c8c52d420e31bc62db44a8364",
+    "src/icons/extracted/claw.svg": "fa7e2ec07ebfa696bcc8c27d7e36425cbb7b1772f6f7f04ce390cf5f1c35cf0e",
+    "src/icons/extracted/gemini.svg": "d7161ea5a85c51d996bb7611c665e9b531db5a4092d4978ed4d6ddf6c043257d",
+    "src/icons/extracted/hermes.png": "99c3fa3d1a4a35c115debd037f79ac0382f534733b5132e34fc7b9c6cea881b9",
+    "src/icons/extracted/index.ts": "88421f12d412baaa102e98b5d722e97736e3cdd6994781373bf53af2a76ae97f",
+    "src/icons/extracted/openai.svg": "f3cf560e84bd85915e32b887cb2abd323529be62d8b4001d2f778669b77eda35",
+    "src/icons/extracted/zcode.png": "0e5872880b0021bccb4dd942433183d3e6dcbb204334a17eaadd19c505c9fac9",
+    "tests/config/appSpecs.json": "0931b37b1b19ad198a443b7869d21f422dcebe0d94b63f83f3d701d26a454493"
   },
   "ports": {
     "LICENSE": {
@@ -48,6 +84,109 @@
       "anchor": "preserve_order",
       "changes": "仅取保序和语法树依赖，沿用 Turbo 的 Tauri 与 TOML 版本。"
     },
+    "src-tauri/src/agy_config.rs": {
+      "kind": "移植",
+      "symbols": [
+        "agy_root_from_override",
+        "has_shared_customizations",
+        "gateway_config_path"
+      ],
+      "local": "src-tauri/src/cc_switch/locations.rs",
+      "anchor": "fn has_shared_customizations",
+      "changes": "移植覆盖目录归一化和共享配置检测，分辨 Gemini CLI。",
+      "testFile": "src-tauri/src/cc_switch/locations.rs",
+      "tests": {
+        "config_status_recognizes_shared_customizations_without_cli_or_desktop_dir": "config_status_recognizes_shared_customizations_without_cli_or_desktop_dir"
+      }
+    },
+    "src-tauri/src/app_config.rs": {
+      "kind": "移植",
+      "symbols": [
+        "AppType",
+        "AppSpec",
+        "display_name",
+        "ALL",
+        "ordered"
+      ],
+      "local": "src-tauri/src/cc_switch/apps.rs",
+      "anchor": "enum AppType",
+      "changes": "移植 19 项定义、全称、顺序和能力表。序列化沿用 Turbo 的 IPC，保留既有 Opencode 拼写。",
+      "testFile": "src-tauri/src/cc_switch/apps.rs",
+      "tests": {
+        "app_specs_match_shared_fixture": "app_specs_and_wire_ids_match_cc_switch"
+      }
+    },
+    "src-tauri/src/claude_desktop_config.rs": {
+      "kind": "适配",
+      "symbols": [
+        "build_gateway_profile",
+        "MetaPatch",
+        "is_claude_safe_model_id",
+        "paths_from_dirs"
+      ],
+      "local": "src-tauri/src/routing/adapters/gateways.rs",
+      "anchor": "fn claude_desktop",
+      "changes": "复用四份配置的档案管理和模型校验，使用独立 Turbo 档案 ID，保留用户的网络策略。"
+    },
+    "src-tauri/src/codebuddy_config.rs": {
+      "kind": "适配",
+      "symbols": [
+        "validate_provider",
+        "settings_path",
+        "models_of"
+      ],
+      "local": "src-tauri/src/cc_switch/providers.rs",
+      "anchor": "fn codebuddy",
+      "changes": "复用原生模型字段校验，使用严格 JSON，保留过滤列表。",
+      "testFile": "src-tauri/src/routing/client_matrix_tests.rs",
+      "tests": {
+        "new_models_stay_visible_when_available_models_filters_the_picker": "buddy_allow_lists_and_external_models_survive_reordering"
+      }
+    },
+    "src-tauri/src/commands/config.rs": {
+      "kind": "适配",
+      "symbols": [
+        "get_config_status"
+      ],
+      "local": "src-tauri/src/routing/adapters/inventory.rs",
+      "anchor": "fn inspect",
+      "changes": "分开处理安装状态、配置存在与检测故障，检测不创建文件。"
+    },
+    "src-tauri/src/commands/misc.rs": {
+      "kind": "适配",
+      "symbols": [
+        "tool_executable",
+        "TOOLS"
+      ],
+      "local": "src-tauri/src/routing/adapters/inventory.rs",
+      "anchor": "qodercli",
+      "changes": "从应用标识映射 CLI 名称，Qoder 只认 CLI 本体。"
+    },
+    "src-tauri/src/commands/tool_discovery.rs": {
+      "kind": "适配",
+      "symbols": [
+        "extend_windows_cli_manager_search_paths",
+        "expand_env_chars_with_lookup",
+        "is_windows_app_execution_alias_dir",
+        "build_tool_search_paths"
+      ],
+      "local": "src-tauri/src/cc_switch/tool_discovery.rs",
+      "anchor": "fn expand_env_chars_with_lookup",
+      "changes": "移植 Windows 注册表路径回退、环境变量递归展开和别名目录检查。目录检测另见 inventory.rs，不在检测时执行客户端。"
+    },
+    "src-tauri/src/commands/tool_discovery/tests.rs": {
+      "kind": "原例",
+      "symbols": [
+        "expand_env_chars_resolves_nested_vars_and_guards_cycles"
+      ],
+      "local": "src-tauri/src/cc_switch/tool_discovery.rs",
+      "anchor": "fn expand_env_chars_resolves_nested_vars_and_guards_cycles",
+      "changes": "移植嵌套路径、环境覆盖和循环测试，注入字典以便在 macOS 上同样运行。",
+      "testFile": "src-tauri/src/cc_switch/tool_discovery.rs",
+      "tests": {
+        "expand_env_chars_resolves_nested_vars_and_guards_cycles": "expand_env_chars_resolves_nested_vars_and_guards_cycles"
+      }
+    },
     "src-tauri/src/config.rs": {
       "kind": "适配",
       "symbols": [
@@ -58,15 +197,33 @@
       "anchor": "fn stage_write",
       "changes": "同目录私有暂存，逐个回读文件，额外核对写前摘要和路径。"
     },
+    "src-tauri/src/copilot_config.rs": {
+      "kind": "适配",
+      "symbols": [
+        "providers_path",
+        "provider_entry",
+        "apply_provider"
+      ],
+      "local": "src-tauri/src/routing/adapters/additive.rs",
+      "anchor": "fn copilot",
+      "changes": "按 name 和 provider/id 合并原生 BYOK 列表，只管理 Turbo 的条目。"
+    },
     "src-tauri/src/deeplink/provider.rs": {
       "kind": "适配",
       "symbols": [
         "ApiFormat",
-        "native_value"
+        "native_value",
+        "build_custom_provider_settings",
+        "build_kimi_settings",
+        "build_additive_app_settings",
+        "build_workbuddy_settings",
+        "build_qoder_settings",
+        "build_omp_settings",
+        "build_copilot_settings"
       ],
       "local": "src-tauri/src/cc_switch/api_format.rs",
       "anchor": "enum ApiFormat",
-      "changes": "保留四类映射，增加 New API 别名和 OpenCode V2。未知协议不设默认值。"
+      "changes": "沿用 19 款客户端的原生协议映射、配置形状和 Kimi 缺省窗口。CodeBuddy 使用独立的模型配置。Turbo 限定原生接口，不进行协议转换。"
     },
     "src-tauri/src/deeplink/tests.rs": {
       "kind": "原例",
@@ -79,6 +236,59 @@
       "testFile": "src-tauri/src/cc_switch/mod.rs",
       "tests": {
         "api_format_maps_explicit_and_default_protocols_per_app": "api_format_maps_explicit_and_default_protocols_per_app"
+      }
+    },
+    "src-tauri/src/dsh_config.rs": {
+      "kind": "移植",
+      "symbols": [
+        "target_paths",
+        "path_identity",
+        "FileLock",
+        "replace_entry",
+        "splice_patch",
+        "validate_provider",
+        "native_provider",
+        "restore_headless_credentials",
+        "ensure_providers_not_shadowed",
+        "get_providers_from",
+        "read_paths"
+      ],
+      "local": "src-tauri/src/cc_switch/yaml.rs",
+      "anchor": "fn splice_patch",
+      "changes": "移植配置档案选择、锁、供应商校验和 YAML 插件替换。凭据引用使用 TURBO_DSH 前缀，提交和恢复统一走 Turbo。 已有供应商按档案汇总，只返回名称、网络来源和模型标识，跳过凭据文件。",
+      "testFile": "src-tauri/src/routing/client_matrix_tests.rs",
+      "tests": {
+        "provider_edits_refuse_to_reserialize_tags_and_anchors": "provider_edits_refuse_to_reserialize_tags_and_anchors",
+        "headless_gets_the_credentials_store_back_for_stored_keys": "headless_gets_the_credentials_store_back_for_stored_keys",
+        "headless_keeps_an_explicit_credentials_choice": "headless_gets_the_credentials_store_back_for_stored_keys",
+        "additive_profile_edit_preserves_other_plugins_and_providers": "minimax_and_dsh_keep_other_providers_and_settings",
+        "providers_that_only_exist_in_another_profile_are_listed": "provider_summary_combines_dsh_profiles_and_never_exposes_credentials",
+        "editing_a_provider_is_refused_when_another_profile_differs": "edited_profile_cannot_lose_its_live_credential_reference_on_release"
+      }
+    },
+    "src-tauri/src/grok_config.rs": {
+      "kind": "适配",
+      "symbols": [
+        "DEFAULT_CONTEXT_WINDOW",
+        "validate_config_toml"
+      ],
+      "local": "src-tauri/src/routing/adapters/gateways.rs",
+      "anchor": "context_window",
+      "changes": "沿用必需字段与默认窗口。每个显式模型写入独立表。"
+    },
+    "src-tauri/src/hermes_config.rs": {
+      "kind": "移植",
+      "symbols": [
+        "find_yaml_section_range",
+        "is_top_level_key_line",
+        "normalize_provider_models_for_write"
+      ],
+      "local": "src-tauri/src/cc_switch/yaml.rs",
+      "anchor": "fn find_yaml_section_range",
+      "changes": "移植分段识别与 CRLF 原测，原生 YAML 的模型字典和只读提供商冲突由适配器处理。",
+      "testFile": "src-tauri/src/cc_switch/yaml.rs",
+      "tests": {
+        "find_section_handles_crlf": "find_section_handles_crlf"
       }
     },
     "src-tauri/src/jsonc_document.rs": {
@@ -102,6 +312,17 @@
         "appending_keeps_trailing_commas_and_does_not_copy_comments_as_indentation": "appending_keeps_trailing_commas_and_does_not_copy_comments_as_indentation",
         "rejects_invalid_roots_and_corrupted_output": "rejects_invalid_roots_and_corrupted_output"
       }
+    },
+    "src-tauri/src/kimi_config.rs": {
+      "kind": "适配",
+      "symbols": [
+        "data_dir",
+        "validate_provider",
+        "save_and_commit"
+      ],
+      "local": "src-tauri/src/cc_switch/providers.rs",
+      "anchor": "fn kimi",
+      "changes": "复用模型和供应商校验，按上游命名空间规则写 TOML。仅用户选中默认项后才设置。"
     },
     "src-tauri/src/live/engine.rs": {
       "kind": "适配",
@@ -204,6 +425,22 @@
         "broken_files_and_wrong_shapes_are_refused": "broken_files_and_wrong_shapes_are_refused"
       }
     },
+    "src-tauri/src/live/project/agy.rs": {
+      "kind": "移植",
+      "symbols": [
+        "AgyProjection",
+        "proxy_contract",
+        "model_entry",
+        "genai_models_of"
+      ],
+      "local": "src-tauri/src/routing/adapters/gateways.rs",
+      "anchor": "fn genai_models_of",
+      "changes": "使用 Turbo 的受管地址和令牌。Chat 写模型表，Gemini 由受管发现接口按默认顺序提供列表。",
+      "testFile": "src-tauri/src/routing/client_matrix_tests.rs",
+      "tests": {
+        "genai_model_list_mirrors_the_direct_model_table": "genai_routes_only_list_assigned_models_and_surface_client_restrictions"
+      }
+    },
     "src-tauri/src/live/project/claude.rs": {
       "kind": "适配",
       "symbols": [
@@ -250,15 +487,43 @@
         "settings_switch_touches_only_the_two_key_paths": "settings_switch_touches_only_the_two_key_paths"
       }
     },
+    "src-tauri/src/live/project/grok.rs": {
+      "kind": "适配",
+      "symbols": [
+        "GrokProjection",
+        "proxy_contract",
+        "PROXY_API_BACKEND"
+      ],
+      "local": "src-tauri/src/routing/adapters/gateways.rs",
+      "anchor": "fn grok",
+      "changes": "保留原表与其他选项，仅把显式选中的表设为默认。"
+    },
+    "src-tauri/src/mcode_config.rs": {
+      "kind": "移植",
+      "symbols": [
+        "explicit_data_dir",
+        "validate_provider",
+        "write_entry",
+        "ConfigLock"
+      ],
+      "local": "src-tauri/src/cc_switch/providers.rs",
+      "anchor": "fn mcode",
+      "changes": "复用原生校验、配置目录和目录锁，单独改 custom_provider 下的 Turbo 项。",
+      "testFile": "src-tauri/src/routing/client_matrix_tests.rs",
+      "tests": {
+        "additive_changes_preserve_other_providers_and_settings": "minimax_and_dsh_keep_other_providers_and_settings"
+      }
+    },
     "src-tauri/src/mode/operation.rs": {
       "kind": "适配",
       "symbols": [
         "recover",
-        "run"
+        "run",
+        "abort_unpublished"
       ],
       "local": "src-tauri/src/routing/transaction.rs",
       "anchor": "fn recover",
-      "changes": "复用发布标记与写前写后摘要判定。缺失暂存或外部改动阻止激活。",
+      "changes": "复用发布标记与写前写后摘要判定。缺失暂存或外部改动阻止激活。 新增首次发布前 I/O 失败时的撤销。",
       "testFile": "src-tauri/src/routing/transaction.rs",
       "tests": {
         "a_crash_before_publishing_is_discarded": "a_crash_before_publishing_is_discarded",
@@ -273,6 +538,33 @@
       "local": "src-tauri/src/routing/transaction.rs",
       "anchor": "struct PendingFile",
       "changes": "只保留路径、摘要及暂存信息。每个应用独立提交和恢复。"
+    },
+    "src-tauri/src/omp_config.rs": {
+      "kind": "移植",
+      "symbols": [
+        "edit_provider",
+        "validate_provider",
+        "mapping_key",
+        "normalize_profile",
+        "has_yaml_reference_tokens"
+      ],
+      "local": "src-tauri/src/cc_switch/yaml.rs",
+      "anchor": "fn edit_provider",
+      "changes": "保留块编辑器与引用检查，扩展到 MiniMax 和 DeepSeek 凭据分段，原生校验见 providers.rs。",
+      "testFile": "src-tauri/src/cc_switch/yaml.rs",
+      "tests": {
+        "surgical_edits_preserve_every_untouched_byte": "surgical_edits_preserve_every_untouched_byte"
+      }
+    },
+    "src-tauri/src/openclaw_config.rs": {
+      "kind": "适配",
+      "symbols": [
+        "get_openclaw_config_path",
+        "default_openclaw_config_value"
+      ],
+      "local": "src-tauri/src/routing/adapters/additive.rs",
+      "anchor": "fn pi_family",
+      "changes": "在用户 JSON5 文件中追加供应商。保留注释和原有模型目录，按需扩充现有允许列表。"
     },
     "src-tauri/src/opencode_config.rs": {
       "kind": "移植",
@@ -312,6 +604,26 @@
       "anchor": "enum Dialect",
       "changes": "V1 和 V2 之外增加自动检测选项。"
     },
+    "src-tauri/src/qoder_config.rs": {
+      "kind": "适配",
+      "symbols": [
+        "data_dir",
+        "QoderEdition"
+      ],
+      "local": "src-tauri/src/cc_switch/locations.rs",
+      "anchor": "qoderCnConfigDir",
+      "changes": "分别识别国际版和国内版，使用所选版本的目录。"
+    },
+    "src-tauri/src/qoder_models.rs": {
+      "kind": "适配",
+      "symbols": [
+        "validate_provider",
+        "default_model"
+      ],
+      "local": "src-tauri/src/cc_switch/providers.rs",
+      "anchor": "fn qoder",
+      "changes": "移植协议与原生模型校验，更新选定供应商与用户指定的默认项。"
+    },
     "src-tauri/src/services/provider/opencode_tests.rs": {
       "kind": "原例",
       "symbols": [
@@ -337,11 +649,225 @@
       "tests": {
         "provider_membership_never_changes_pi_auth_or_defaults": "provider_membership_never_changes_pi_auth_or_defaults"
       }
+    },
+    "src-tauri/src/settings.rs": {
+      "kind": "移植",
+      "symbols": [
+        "VisibleApps",
+        "is_visible",
+        "default_true",
+        "keep_current_providers"
+      ],
+      "local": "src-tauri/src/cc_switch/apps.rs",
+      "anchor": "struct VisibleApps",
+      "changes": "沿用上游默认全部显示和别名。只写 Turbo 自己的显示选项，避免旧设置覆盖供应商。",
+      "testFile": "src-tauri/src/cc_switch/apps.rs",
+      "tests": {
+        "visible_apps_defaults_show_every_app_like_the_frontend": "visible_apps_defaults_show_every_app_like_the_frontend"
+      }
+    },
+    "src-tauri/src/workbuddy_config.rs": {
+      "kind": "适配",
+      "symbols": [
+        "resolve_data_dir",
+        "dir_has_workbuddy_data",
+        "validate_provider",
+        "expand_entries"
+      ],
+      "local": "src-tauri/src/cc_switch/providers.rs",
+      "anchor": "fn workbuddy",
+      "changes": "使用原生模型 ID、完整 Chat 地址和已有允许列表，独立日志记录归属。",
+      "testFile": "src-tauri/src/routing/client_matrix_tests.rs",
+      "tests": {
+        "existing_allow_list_is_kept_in_sync": "buddy_allow_lists_and_external_models_survive_reordering"
+      }
+    },
+    "src-tauri/src/zcode_config.rs": {
+      "kind": "适配",
+      "symbols": [
+        "api_type_for_kind",
+        "upsert_provider_rule",
+        "provider_config_to_rule",
+        "ZCodeFileLock"
+      ],
+      "local": "src-tauri/src/routing/adapters/additive.rs",
+      "anchor": "fn zcode",
+      "changes": "复用原生协议、个人规则和锁结构。保留其他规则的顺序，使用 Turbo 账户级别的标识。"
+    },
+    "src/components/BrandIcons.tsx": {
+      "kind": "适配",
+      "symbols": [
+        "ClaudeIcon",
+        "CodexIcon",
+        "GeminiIcon",
+        "OpenClawIcon"
+      ],
+      "local": "src-tauri/src/routing/adapters/inventory.rs",
+      "anchor": "claude.svg",
+      "changes": "保留 Claude 两个客户端共用的原图标，深色界面调整单色图标亮度。"
+    },
+    "src/components/apps/AppsPage.tsx": {
+      "kind": "适配",
+      "symbols": [
+        "visibleApps",
+        "visibleCount"
+      ],
+      "local": "src/agent-settings.js",
+      "anchor": "function manageAgents",
+      "changes": "保留至少显示一个应用的限制，批量选中并显式保存。"
+    },
+    "src/config/appConfig.tsx": {
+      "kind": "适配",
+      "symbols": [
+        "APP_ICON_MAP",
+        "DEFAULT_VISIBLE_APPS",
+        "orderAppIds"
+      ],
+      "local": "src/agent-settings.js",
+      "anchor": "visibleAgents",
+      "changes": "根据上游应用 ID 和图标选择，沿用本机应用顺序，已安装或已接入的排在前面。"
+    },
+    "src/config/directoryApps.ts": {
+      "kind": "适配",
+      "symbols": [
+        "DIRECTORY_APPS",
+        "defaultFolder"
+      ],
+      "local": "src-tauri/src/cc_switch/locations.rs",
+      "anchor": "claudeDesktopConfigDir",
+      "changes": "按上游配置目录字段和默认目录读取本机覆盖，不写回 CC Switch。"
+    },
+    "src/icons/extracted/antigravity.svg": {
+      "kind": "图标",
+      "changes": "按原始文件或上游图标索引里的完整 SVG 保存，仅用于对应客户端的本地识别。"
+    },
+    "src/icons/extracted/claude.svg": {
+      "kind": "图标",
+      "changes": "按原始文件或上游图标索引里的完整 SVG 保存，仅用于对应客户端的本地识别。"
+    },
+    "src/icons/extracted/claw.svg": {
+      "kind": "图标",
+      "changes": "按原始文件或上游图标索引里的完整 SVG 保存，仅用于对应客户端的本地识别。"
+    },
+    "src/icons/extracted/gemini.svg": {
+      "kind": "图标",
+      "changes": "按原始文件或上游图标索引里的完整 SVG 保存，仅用于对应客户端的本地识别。"
+    },
+    "src/icons/extracted/hermes.png": {
+      "kind": "图标",
+      "changes": "按原始文件或上游图标索引里的完整 SVG 保存，仅用于对应客户端的本地识别。"
+    },
+    "src/icons/extracted/index.ts": {
+      "kind": "图标",
+      "changes": "按原始文件或上游图标索引里的完整 SVG 保存，仅用于对应客户端的本地识别。"
+    },
+    "src/icons/extracted/openai.svg": {
+      "kind": "图标",
+      "changes": "按原始文件或上游图标索引里的完整 SVG 保存，仅用于对应客户端的本地识别。"
+    },
+    "src/icons/extracted/zcode.png": {
+      "kind": "图标",
+      "changes": "按原始文件或上游图标索引里的完整 SVG 保存，仅用于对应客户端的本地识别。"
+    },
+    "tests/config/appSpecs.json": {
+      "kind": "对照",
+      "symbols": [
+        "additive",
+        "restartToApply"
+      ],
+      "local": "third_party/cc-switch/appSpecs.json",
+      "anchor": "\"claude-desktop\"",
+      "changes": "逐字节沿用应用顺序、标识和能力对照样本，Rust 测试核对每项。"
     }
   },
   "additionalTests": {
     "src-tauri/src/pi_config/mod.rs": "stale_models_revision_does_not_overwrite_an_external_edit",
     "src-tauri/src/mode/operation.rs": "a_broken_file_stops_the_whole_operation_up_front",
     "src-tauri/src/opencode_config.rs": "native_provider_write_and_remove_preserve_other_declarations"
+  },
+  "assets": {
+    "src/assets/agents/claude.svg": {
+      "source": "src/icons/extracted/claude.svg",
+      "sha256": "a3101f3047a119aa11825ad9369510f0c472428c8c52d420e31bc62db44a8364"
+    },
+    "src/assets/agents/codex.svg": {
+      "source": "src/icons/extracted/openai.svg",
+      "sha256": "f3cf560e84bd85915e32b887cb2abd323529be62d8b4001d2f778669b77eda35"
+    },
+    "src/assets/agents/gemini.svg": {
+      "source": "src/icons/extracted/gemini.svg",
+      "sha256": "d7161ea5a85c51d996bb7611c665e9b531db5a4092d4978ed4d6ddf6c043257d"
+    },
+    "src/assets/agents/grokbuild.svg": {
+      "source": "src/icons/extracted/index.ts",
+      "sha256": "9175fc90c22655160231976c849f25a03b888d7cc0e04c5f1b987b659bb07c95",
+      "symbol": "grok"
+    },
+    "src/assets/agents/opencode.svg": {
+      "source": "src/icons/extracted/index.ts",
+      "sha256": "502841005dbdb145bf7aa00c253315cb8097a12420250f3b6838b238f476c6ae",
+      "symbol": "opencode"
+    },
+    "src/assets/agents/openclaw.svg": {
+      "source": "src/icons/extracted/claw.svg",
+      "sha256": "fa7e2ec07ebfa696bcc8c27d7e36425cbb7b1772f6f7f04ce390cf5f1c35cf0e"
+    },
+    "src/assets/agents/hermes.png": {
+      "source": "src/icons/extracted/hermes.png",
+      "sha256": "99c3fa3d1a4a35c115debd037f79ac0382f534733b5132e34fc7b9c6cea881b9"
+    },
+    "src/assets/agents/pi.svg": {
+      "source": "src/icons/extracted/index.ts",
+      "sha256": "a9c7b4b41da207b940f9360998ecf9e2b1c42f769a51c7f51d4bce42b4002141",
+      "symbol": "pi"
+    },
+    "src/assets/agents/mcode.svg": {
+      "source": "src/icons/extracted/index.ts",
+      "sha256": "553256ae1bb6ea442649b8229a4a2e6e5a7e2008404ebd8788b06343fb5c7c1c",
+      "symbol": "minimax"
+    },
+    "src/assets/agents/kimi.svg": {
+      "source": "src/icons/extracted/index.ts",
+      "sha256": "40faf32d978f249cd4a92a1f21394bd28daa58782dc8bf38a66b049887c144d9",
+      "symbol": "kimi"
+    },
+    "src/assets/agents/dsh.svg": {
+      "source": "src/icons/extracted/index.ts",
+      "sha256": "deba5f98a5c1796e20fcac3149bcd7eb8a32f0bdd04d048819400b1f28bd1439",
+      "symbol": "deepseek"
+    },
+    "src/assets/agents/agy.svg": {
+      "source": "src/icons/extracted/antigravity.svg",
+      "sha256": "652128cf55a28bb958563ee372d0bd00208d9e6fd446f523f77aafd811eef8ca"
+    },
+    "src/assets/agents/omp.svg": {
+      "source": "src/icons/extracted/index.ts",
+      "sha256": "3bb1538b5f6470d916c414b68586d4c08920eef9aa038a90a4a9b509560f46ee",
+      "symbol": "omp"
+    },
+    "src/assets/agents/copilot.svg": {
+      "source": "src/icons/extracted/index.ts",
+      "sha256": "bbc7fddc13448236e5edea8c399d2072dc40aa5da5bca07f7a2f412405c500a3",
+      "symbol": "githubcopilot"
+    },
+    "src/assets/agents/workbuddy.svg": {
+      "source": "src/icons/extracted/index.ts",
+      "sha256": "5d5cfafb466bae12f615125d407c75473da5479b5bd0424fc4773b7fdcb0ab40",
+      "symbol": "workbuddy"
+    },
+    "src/assets/agents/codebuddy.svg": {
+      "source": "src/icons/extracted/index.ts",
+      "sha256": "abe926f4acd9d56439bb5568a267d19d5a92201dbd69ad1cf179209b5ef79f91",
+      "symbol": "codebuddy"
+    },
+    "src/assets/agents/zcode.png": {
+      "source": "src/icons/extracted/zcode.png",
+      "sha256": "0e5872880b0021bccb4dd942433183d3e6dcbb204334a17eaadd19c505c9fac9"
+    },
+    "src/assets/agents/qoder.svg": {
+      "source": "src/icons/extracted/index.ts",
+      "sha256": "f8503aacc41a58e723430488d082f6730c8a6a9ffecdd0a00c522e6bcdb4abb9",
+      "symbol": "qoder"
+    }
   }
 }

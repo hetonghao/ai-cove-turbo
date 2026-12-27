@@ -39,17 +39,11 @@ fn dialect(s: &Selection, doc: &Value) -> Result<bool> {
     }
 }
 fn key(s: &Selection, api: ApiFormat, native: bool) -> String {
-    let id = s.provider_id();
     if native {
-        return id;
+        s.provider_id()
+    } else {
+        s.protocol_provider_id(api)
     }
-    let suffix = match api {
-        ApiFormat::OpenAiChat => "chat",
-        ApiFormat::OpenAiResponses => "responses",
-        ApiFormat::Anthropic => "messages",
-        ApiFormat::GeminiNative => "gemini",
-    };
-    format!("{id}-{suffix}")
 }
 pub(super) fn project(s: &Selection, docs: &mut [Document], base: &str, token: &str) -> Result<()> {
     let (global, extra) = docs.split_first_mut().ok_or("缺少 OpenCode 配置")?;

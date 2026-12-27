@@ -79,7 +79,8 @@ pub(super) fn resolve(state: &mut ProxyState, request: &mut AxumRequest) -> Resu
         {
             return Err(WRONG_ENDPOINT);
         }
-    } else if !(request.method() == Method::GET && path == "/v1/models"
+    } else if !(request.method() == Method::GET
+        && (path == "/v1/models" || (path == "/v1beta/models" && !binding.genai_models.is_empty()))
         || request.method() == Method::POST && path_format(&path).is_some())
     {
         return Err(WRONG_ENDPOINT);

@@ -14,7 +14,14 @@ test("rejects_altered_source and an incomplete attribution", async () => {
 test("all locked sources have a verifiable import and test map", async () => {
   const { validateManifest } = await import("../scripts/check-cc-switch.mjs");
   await validateManifest(source);
+  assert.equal(Object.keys(source.assets).length, 18);
   for (const breakMap of [
+    (item) => {
+      item.version = "0.0.0";
+    },
+    (item) => {
+      delete item.assets["src/assets/agents/agy.svg"];
+    },
     (item) => {
       delete item.ports["src-tauri/src/jsonc_document.rs"];
     },

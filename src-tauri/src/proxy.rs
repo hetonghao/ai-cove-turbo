@@ -1353,6 +1353,12 @@ async fn proxy_request(
     }
     if let Some(binding) = &state.binding
         && request.method() == Method::GET
+        && request.uri().path() == "/v1beta/models"
+    {
+        return axum::Json(serde_json::json!({"models":binding.genai_models})).into_response();
+    }
+    if let Some(binding) = &state.binding
+        && request.method() == Method::GET
         && request.uri().path() == "/v1/models"
     {
         let models = binding

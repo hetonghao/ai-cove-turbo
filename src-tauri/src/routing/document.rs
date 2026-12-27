@@ -1,4 +1,6 @@
 //! Only edits explicitly selected paths. Current contents are always the starting point.
+mod arrays;
+mod yaml;
 use super::{
     Result, digest,
     transaction::{Plan, read_current},
@@ -13,12 +15,14 @@ use crate::cc_switch::{
         toml::{self, TomlPatch},
     },
 };
+pub(super) use arrays::ArrayFile;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
+pub(super) use yaml::YamlFile;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -26,6 +30,8 @@ pub(super) enum Kind {
     Jsonc,
     Toml,
     Env,
+    Arrays(ArrayFile),
+    Yaml(YamlFile),
 }
 #[derive(Clone, Serialize, Deserialize)]
 enum Original {
@@ -42,6 +48,24 @@ struct OwnedField {
     model_fields: BTreeMap<String, BTreeMap<String, String>>,
 }
 impl OwnedField {
+    fn shared_header(&self, kind: Kind) -> bool {
+        if !matches!(self.before, Original::Missing) {
+            return false;
+        }
+        match (kind, self.path.as_slice()) {
+            (Kind::Yaml(YamlFile::DshProfile), [key]) => key == "credentials",
+            (Kind::Arrays(ArrayFile::Zcode), [key]) => key == "schemaVersion",
+            (Kind::Arrays(ArrayFile::Zcode), [root, rules, key]) => {
+                root == "config"
+                    && rules == "modelConfigRules"
+                    && matches!(
+                        key.as_str(),
+                        "providerModelRules" | "manualProviderModelRules"
+                    )
+            }
+            _ => false,
+        }
+    }
     // Pi identifies a model by id. Bind individual properties to the model, not
     // the array index, so reordering and user extensions survive a release.
     fn pi_fields(
@@ -89,7 +113,7 @@ impl OwnedField {
                 properties.retain(|key, v| {
                     fields
                         .get(key)
-                        .is_none_or(|hash| *hash != field_hash(Some(v)))
+                        .is_none_or(|hash| !matches_hash(Some(v), hash))
                 });
             }
             // A renamed entry can still contain Turbo's exact per-model address.
@@ -127,7 +151,7 @@ impl Ownership {
             || Document::load(&self.path, self.kind).is_ok_and(|doc| {
                 self.fields
                     .iter()
-                    .all(|f| doc.fingerprint(&f.path) == f.written)
+                    .all(|f| doc.matches_field(&f.path, &f.written))
             })
     }
     pub(crate) fn cleanup(&self, vault: &Vault) {
@@ -137,6 +161,30 @@ impl Ownership {
             }
         }
     }
+    // With several providers, the last one removed may not be the one that
+    // created the file. Only inherit missing ancestors and structural defaults.
+    pub(super) fn share_structure(&mut self, peer: &Self) {
+        if self.kind != peer.kind || self.path != peer.path || self.fields.is_empty() {
+            return;
+        }
+        self.existed &= peer.existed;
+        for field in peer.fields.iter().filter(|f| f.shared_header(self.kind)) {
+            if !self.fields.iter().any(|f| f.path == field.path) {
+                self.fields.push(field.clone());
+            }
+        }
+        for path in &peer.parents {
+            if self.fields.iter().any(|f| f.path.starts_with(path)) {
+                self.parents.insert(path.clone());
+            }
+        }
+    }
+    pub(super) fn resume_keys(&self) -> impl Iterator<Item = &[String]> {
+        self.fields
+            .iter()
+            .filter(|f| !f.shared_header(self.kind))
+            .map(|f| f.path.as_slice())
+    }
     pub(crate) fn keys(&self) -> impl Iterator<Item = &[String]> {
         self.fields.iter().map(|field| field.path.as_slice())
     }
@@ -144,6 +192,7 @@ impl Ownership {
 
 pub(super) struct Document {
     pub path: PathBuf,
+    pub(super) exporting: bool,
     kind: Kind,
     bytes: Option<Vec<u8>>,
     existed: bool,
@@ -154,14 +203,63 @@ pub(super) struct Document {
     managed: BTreeSet<Vec<String>>,
 }
 
-fn field_hash(v: Option<&Value>) -> String {
-    v.map_or_else(String::new, |v| digest(v.to_string().as_bytes()))
+fn field_hash(value: Option<&Value>) -> String {
+    let Some(value) = value else {
+        return String::new();
+    };
+    if value.is_object() || value.is_array() {
+        // Clients such as agy sort object keys after loading. Preserve the order
+        // of arrays and never change the bytes used to detect preview races.
+        let mut normalized = value.clone();
+        normalized.sort_all_objects();
+        return format!("json-{}", digest(normalized.to_string().as_bytes()));
+    }
+    digest(value.to_string().as_bytes())
+}
+fn matches_hash(value: Option<&Value>, expected: &str) -> bool {
+    if expected.starts_with("json-") {
+        return field_hash(value) == expected;
+    }
+    // The original five clients also have receipts with unsorted object digests.
+    value.map_or_else(
+        || expected.is_empty(),
+        |v| digest(v.to_string().as_bytes()) == expected,
+    )
+}
+// A native provider is an atomic entry. An external edit cannot leave half of a
+// connection in another profile when the shared credential is removed.
+fn references_local_gateway(node: &Value) -> bool {
+    [
+        "/apiKey",
+        "/api_key",
+        "/apiKeyEnv",
+        "/options/apiKey",
+        "/config/access/apiKey",
+    ]
+    .iter()
+    .filter_map(|key| node.pointer(key)?.as_str())
+    .any(|v| v.starts_with(super::LOCAL_PREFIX) || v.starts_with("TURBO_DSH_"))
+        || [
+            "/url",
+            "/baseUrl",
+            "/baseURL",
+            "/base_url",
+            "/options/baseURL",
+            "/config/api/baseUrl",
+        ]
+        .iter()
+        .filter_map(|key| node.pointer(key)?.as_str())
+        .any(|v| v.starts_with("http://127.0.0.1:") && v.contains("/t/"))
 }
 fn protected(key: &[String]) -> bool {
     key.last().is_some_and(|k| {
         matches!(
             k.as_str(),
             "apiKey"
+                | "api_key"
+                | "gateway"
+                | "inferenceGatewayApiKey"
+                | "inferenceGatewayBaseUrl"
                 | "experimental_bearer_token"
                 | "ANTHROPIC_AUTH_TOKEN"
                 | "ANTHROPIC_API_KEY"
@@ -185,6 +283,17 @@ fn read_toml(item: &toml_edit::Item) -> Value {
     }
     if let Some(b) = item.as_bool() {
         return json!(b);
+    }
+    if let Some(n) = item.as_integer() {
+        return json!(n);
+    }
+    if let Some(array) = item.as_array()
+        && let Some(strings) = array
+            .iter()
+            .map(toml_edit::Value::as_str)
+            .collect::<Option<Vec<_>>>()
+    {
+        return json!(strings);
     }
     Value::Null
 }
@@ -212,17 +321,32 @@ impl Document {
         Self::parse(path, kind, bytes)
     }
     pub(crate) fn blank(path: &Path, kind: Kind) -> Result<Self> {
-        Self::parse(path, kind, None)
+        let mut doc = Self::parse(path, kind, None)?;
+        doc.exporting = true;
+        Ok(doc)
     }
     fn parse(path: &Path, kind: Kind, bytes: Option<Vec<u8>>) -> Result<Self> {
         let fail = || format!("无法安全解析 {}，已保留原文件", path.display());
         let current = bytes.as_deref();
         let value = match kind {
             Kind::Json => json::parse(path, current).map_err(|_| fail())?.0,
+            Kind::Arrays(layout) => {
+                layout.index(json::parse(path, current).map_err(|_| fail())?.0)?
+            }
+            Kind::Yaml(layout) => layout
+                .parse(current)
+                .map_err(|e| format!("{}　{e}", path.display()))?,
             Kind::Jsonc => {
                 let text = std::str::from_utf8(current.unwrap_or(b"{}\n")).map_err(|_| fail())?;
                 let doc = JsoncDocument::parse(text).map_err(|_| fail())?;
-                for key in ["provider", "providers", "agents", "agent", "model"] {
+                for key in [
+                    "provider",
+                    "providers",
+                    "agents",
+                    "agent",
+                    "model",
+                    "models",
+                ] {
                     if doc.root_key_count(key).map_err(|_| fail())? > 1 {
                         return Err(fail());
                     }
@@ -242,6 +366,7 @@ impl Document {
         };
         Ok(Self {
             path: path.to_path_buf(),
+            exporting: false,
             kind,
             existed: bytes.is_some(),
             bytes,
@@ -251,6 +376,25 @@ impl Document {
             parents: BTreeSet::new(),
             managed: BTreeSet::new(),
         })
+    }
+    pub(super) fn remove(&mut self, path: &[&str]) -> Result<()> {
+        let key = KeyPath::new(path).0;
+        if at(&self.value, &key).is_some() {
+            self.touched.insert(key.clone());
+            self.managed.insert(key.clone());
+            apply(&mut self.value, &self.path, &key, None)?;
+        }
+        Ok(())
+    }
+    pub(in crate::routing) fn insert(&mut self, path: &[&str], value: Value) -> Result<()> {
+        if path
+            .iter()
+            .try_fold(&self.value, |node, key| node.get(*key))
+            .is_some()
+        {
+            return Err("同名供应商或模型已存在，请先处理重复配置或仅导出".into());
+        }
+        self.set(path, value)
     }
     pub(crate) fn set(&mut self, path: &[&str], value: Value) -> Result<()> {
         if path.is_empty() || path.iter().any(|k| k.is_empty()) {
@@ -276,6 +420,7 @@ impl Document {
         for (base, auth) in [
             ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"),
             ("GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY"),
+            ("inferenceGatewayBaseUrl", "inferenceGatewayApiKey"),
         ] {
             let find = |name: &str| {
                 owner
@@ -296,11 +441,22 @@ impl Document {
             }
         }
         let mut conflict = false;
-        for f in &owner.fields {
-            if field_hash(at(&self.value, &f.path)) != f.written {
+        let mut fields = owner.fields.iter().collect::<Vec<_>>();
+        fields.sort_by_key(|f| f.shared_header(self.kind));
+        for f in fields {
+            if f.shared_header(self.kind) && self.has_remaining_providers() {
+                continue;
+            }
+            if !self.matches_field(&f.path, &f.written) {
                 conflict = true;
                 if !f.model_fields.is_empty() && matches!(f.before, Original::Missing) {
                     f.release_pi_models(self)?;
+                } else if at(&self.value, &f.path).is_some_and(references_local_gateway) {
+                    return Err(format!(
+                        "{} 的 {} 已在外部修改，仍引用 Turbo 本机通道。请还原此条目，或移除其中的本机地址和令牌引用后重试。",
+                        self.path.display(),
+                        f.path.join(".")
+                    ));
                 }
                 continue;
             }
@@ -327,6 +483,31 @@ impl Document {
         self.existed = owner.existed;
         Ok(conflict)
     }
+    fn has_remaining_providers(&self) -> bool {
+        match self.kind {
+            Kind::Arrays(ArrayFile::Zcode) => self
+                .value
+                .pointer("/config/providerConfigRules/providerRules")
+                .and_then(Value::as_object)
+                .is_some_and(|p| !p.is_empty()),
+            Kind::Yaml(YamlFile::DshProfile) => self
+                .value
+                .pointer("/llm-pi-ai/config/providers")
+                .and_then(Value::as_object)
+                .is_some_and(|p| {
+                    p.values().any(|entry| {
+                        entry
+                            .get("apiKeyEnv")
+                            .and_then(Value::as_str)
+                            .is_some_and(|v| v.starts_with("TURBO_DSH_"))
+                    })
+                }),
+            _ => false,
+        }
+    }
+    pub(super) fn matches_field(&self, key: &[String], expected: &str) -> bool {
+        matches_hash(at(&self.value, key), expected)
+    }
     pub(crate) fn revision(&self) -> Option<String> {
         self.bytes.as_deref().map(digest)
     }
@@ -352,8 +533,11 @@ impl Document {
             let rendered = self.render()?;
             let empty = match self.kind {
                 Kind::Env | Kind::Toml => rendered.iter().all(u8::is_ascii_whitespace),
-                Kind::Json | Kind::Jsonc => serde_json::from_slice::<Value>(&rendered)
-                    .is_ok_and(|v| v.as_object().is_some_and(serde_json::Map::is_empty)),
+                Kind::Yaml(layout) => layout.empty(&rendered),
+                Kind::Json | Kind::Jsonc | Kind::Arrays(_) => {
+                    serde_json::from_slice::<Value>(&rendered)
+                        .is_ok_and(|v| v.as_object().is_some_and(serde_json::Map::is_empty))
+                }
             };
             (self.existed || !empty).then_some(rendered)
         };
@@ -396,12 +580,20 @@ impl Document {
         let pre = self.bytes.as_deref();
         let path = &self.path;
         let bytes = match self.kind {
-            Kind::Json => json::serialize(
-                path,
-                &self.value,
-                &json::parse(path, pre).map_err(|_| fail())?.1,
-            )
-            .map_err(|_| fail())?,
+            Kind::Json | Kind::Arrays(_) => {
+                let native;
+                let data = if let Kind::Arrays(layout) = self.kind {
+                    native = layout.native(&self.value)?;
+                    &native
+                } else {
+                    &self.value
+                };
+                json::serialize(path, data, &json::parse(path, pre).map_err(|_| fail())?.1)
+                    .map_err(|_| fail())?
+            }
+            Kind::Yaml(layout) => layout
+                .render(pre, &self.value)
+                .map_err(|e| format!("{}　{e}", path.display()))?,
             Kind::Jsonc => {
                 let mut doc = JsoncDocument::parse(
                     std::str::from_utf8(pre.unwrap_or(b"{}\n")).map_err(|_| fail())?,
@@ -417,6 +609,14 @@ impl Document {
                     let v = match at(&self.value, key) {
                         Some(Value::String(s)) => toml_edit::value(s),
                         Some(Value::Bool(b)) => toml_edit::value(*b),
+                        Some(Value::Number(n)) => toml_edit::value(n.as_i64().ok_or_else(fail)?),
+                        Some(Value::Array(values)) => {
+                            let mut array = toml_edit::Array::new();
+                            for v in values {
+                                array.push(v.as_str().ok_or_else(fail)?);
+                            }
+                            toml_edit::value(array)
+                        }
                         Some(Value::Object(_)) => continue,
                         None => {
                             edits.remove.push(path);

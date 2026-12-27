@@ -315,6 +315,27 @@ async fn wire_matrix_reaches_each_native_endpoint() -> Result<()> {
         .map_err(|e| e.to_string())?;
     assert_eq!(listing["data"].as_array().map(Vec::len), Some(4));
     assert!(!listing.to_string().contains(token));
+    let gemini = client
+        .get(format!("{root}/v1beta/models"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(gemini.status(), 200);
+    let response: Value = serde_json::from_slice(&gemini.bytes().await.map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    assert_eq!(response["models"].as_array().map(Vec::len), Some(1));
+    assert_eq!(response["models"][0]["name"], "models/gemini-test");
+    assert!(!response.to_string().contains(token));
+    assert_eq!(
+        client
+            .get(format!("{root}/v1beta/models"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .status(),
+        401
+    );
     let preview = app.preview(&choose(&app, Agent::Opencode)?)?;
     let other_id = app.apply(&preview.ticket)?;
     let other_cfg: Value = serde_json::from_slice(
@@ -833,3 +854,88 @@ fn agent_preview_preserves_siblings_and_unselected_roles() -> Result<()> {
 
 #[path = "isolation_tests.rs"]
 mod isolation_tests;
+
+#[path = "client_matrix_tests.rs"]
+mod client_matrix_tests;
+
+#[test]
+fn cc_switch_inventory_finds_real_config_layouts_without_creating_client_files() -> Result<()> {
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let home = tmp.path();
+    let known = [
+        ("codex", ".codex/auth.json"),
+        ("pi", ".pi/agent/models.json"),
+        ("mcode", ".minimax/config.yaml"),
+        ("dsh", ".dsh/profiles/desktop/cordis.patch.yml"),
+        ("agy", ".gemini/config/config.json"),
+    ];
+    for (_, file) in known {
+        let path = home.join(file);
+        fs::create_dir_all(path.parent().ok_or("parent")?).map_err(|e| e.to_string())?;
+        fs::write(path, "{}").map_err(|e| e.to_string())?;
+    }
+    let manager = Manager::new(home.into(), &home.join("data"));
+    let state = json!(manager.state());
+    let apps = state["agents"].as_array().ok_or("apps")?;
+    assert_eq!(apps.len(), 19);
+    let detected = apps
+        .iter()
+        .filter(|row| row["detected"] == true)
+        .map(|row| row["id"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(detected, ["codex", "pi", "mcode", "dsh", "agy"]);
+    assert!(
+        apps.iter()
+            .all(|row| row["visible"] == true && row["icon"].is_string())
+    );
+    assert!(!home.join(".gemini/settings.json").exists());
+    assert!(!home.join(".dsh/profiles/web").exists());
+    assert!(!home.join(".claude").exists());
+    Ok(())
+}
+
+#[test]
+fn visible_apps_follows_cc_switch_until_the_user_saves_a_turbo_selection() -> Result<()> {
+    use crate::cc_switch::apps::VisibleApps;
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let home = tmp.path();
+    let data = home.join("data");
+    let settings = home.join(".cc-switch/settings.json");
+    let mut visible = serde_json::Map::new();
+    for app in Agent::ALL {
+        visible.insert(app.id().into(), json!(app == Agent::Pi));
+    }
+    let cc = json!({"visibleApps":visible, "piConfigDir": home.join("custom"), "apiKey":"never-copy-me"});
+    super::save_json(&settings, &cc)?;
+    let manager = Manager::new(home.into(), &data);
+    let ids = |manager: &Manager| -> Result<Vec<String>> {
+        let state = json!(manager.state());
+        assert!(!state.to_string().contains("never-copy-me"));
+        Ok(state["agents"]
+            .as_array()
+            .ok_or("app list")?
+            .iter()
+            .filter(|row| row["visible"] == true)
+            .filter_map(|row| row["id"].as_str().map(str::to_owned))
+            .collect())
+    };
+    assert_eq!(ids(&manager)?, ["pi"]);
+    assert!(
+        json!(manager.state())
+            .to_string()
+            .contains("custom/models.json")
+            || cfg!(windows)
+    );
+    let prefs = |v: &serde_json::Map<String, Value>| {
+        serde_json::from_value::<VisibleApps>(json!(v)).map_err(|e| e.to_string())
+    };
+    visible.insert("pi".into(), json!(false));
+    assert!(manager.save_visible_agents(&prefs(&visible)?).is_err());
+    visible.insert("dsh".into(), json!(true));
+    manager.save_visible_agents(&prefs(&visible)?)?;
+    let reopened = Manager::new(home.into(), &data);
+    assert_eq!(ids(&reopened)?, ["dsh"]);
+    assert_eq!(super::read_json::<Value>(&settings)?, Some(cc));
+    assert!(!home.join(".dsh").exists());
+    Ok(())
+}

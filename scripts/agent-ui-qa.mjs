@@ -70,7 +70,8 @@ try {
           : route.abort(),
       );
       await page.addInitScript(install, mode);
-      const snap = (name) => page.screenshot({ path: path.join(evidence, `${width}-${name}.png`) });
+      const snap = (name) =>
+        page.screenshot({ path: path.join(evidence, `${width}-${name}.png`), animations: "disabled" });
       try {
         await page.goto(origin + "/?tab=config&view=catalog");
         await exercise(page, mode, snap);

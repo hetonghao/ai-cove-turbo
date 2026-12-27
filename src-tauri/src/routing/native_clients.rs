@@ -1,6 +1,5 @@
 //! Explicit local smoke test. Real clients only see a temporary home and a loopback fixture.
 use super::*;
-use crate::routing::ApiFormat;
 use std::path::Path;
 
 pub(super) fn check_resources(home: &Path, addr: std::net::SocketAddr) -> Result<()> {
@@ -50,11 +49,17 @@ async fn native_client_matrix() -> Result<()> {
     .await
     .map_err(|e| e.to_string())?;
     app.listen(proxy.endpoint());
+    let suite = std::env::var("TURBO_QA_DIALECT").unwrap_or_default();
+    let gemini = if suite == "agy-gemini" {
+        std::env::var("TURBO_QA_AGY_MODEL").unwrap_or_else(|_| "gemini-4-argon".into())
+    } else {
+        "gemini-2.5-flash".into()
+    };
     let models = [
         ("writer", "openai-response"),
         ("reviewer", "openai"),
         ("claude-sonnet-4-5", "anthropic"),
-        ("gemini-2.5-flash", "gemini"),
+        (gemini.as_str(), "gemini"),
     ]
     .into_iter()
     .map(|(name, api)| {
@@ -67,19 +72,33 @@ async fn native_client_matrix() -> Result<()> {
     })
     .collect::<Vec<_>>();
     app.save_candidates(1, models.clone())?;
-    for agent in Agent::ALL {
+    // Only initialize Headless in this temporary home. The client owns the default model.
+    let cases: Vec<(Agent, &[Candidate])> = match suite.as_str() {
+        "clients" => {
+            let profile = home.join(".dsh/profiles/headless");
+            fs::create_dir_all(&profile).map_err(|e| e.to_string())?;
+            fs::write(profile.join("cordis.patch.yml"), "[]\n").map_err(|e| e.to_string())?;
+            vec![
+                (Agent::Dsh, &models[..3]),
+                (Agent::Mcode, &models[..3]),
+                (Agent::Agy, &models[1..2]),
+            ]
+        }
+        "agy-gemini" => vec![(Agent::Agy, &models[3..4])],
+        _ => vec![
+            (Agent::Codex, &models[0..1]),
+            (Agent::Pi, &models[..]),
+            (Agent::Opencode, &models[..]),
+            (Agent::Claude, &models[2..3]),
+            (Agent::Gemini, &models[3..4]),
+        ],
+    };
+    for &(agent, selected) in &cases {
         let mut request = choose(&app, agent)?;
-        request.model_ids = models
-            .iter()
-            .filter(|m| match agent {
-                Agent::Codex => m.api_format == Some(ApiFormat::OpenAiResponses),
-                Agent::Claude => m.api_format == Some(ApiFormat::Anthropic),
-                Agent::Gemini => m.api_format == Some(ApiFormat::GeminiNative),
-                Agent::Opencode | Agent::Pi => true,
-            })
-            .map(|m| m.candidate_id.clone())
-            .collect();
-        request.default_id = request.model_ids.first().cloned();
+        request.model_ids = selected.iter().map(|m| m.candidate_id.clone()).collect();
+        if !matches!(agent, Agent::Dsh | Agent::Mcode) {
+            request.default_id = request.model_ids.first().cloned();
+        }
         if agent == Agent::Opencode {
             if std::env::var("TURBO_QA_DIALECT").as_deref() == Ok("v2") {
                 request.dialect = super::super::adapters::Dialect::V2;
@@ -112,13 +131,7 @@ async fn native_client_matrix() -> Result<()> {
     app.shutdown()?;
     proxy.stop().await;
     assert!(result.success(), "client checks incomplete");
-    for (agent, expected) in [
-        (Agent::Codex, &models[0..1]),
-        (Agent::Pi, &models[..]),
-        (Agent::Opencode, &models[..]),
-        (Agent::Claude, &models[2..3]),
-        (Agent::Gemini, &models[3..4]),
-    ] {
+    for (agent, expected) in cases {
         for model in expected {
             let api = model.api_format.ok_or("missing API")?;
             let path = api

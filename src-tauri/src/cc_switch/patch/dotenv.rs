@@ -1,4 +1,4 @@
-// CC Switch v4.0.62 · src-tauri/src/live/patch/dotenv.rs · MIT © 2025 Jason Young
+// CC Switch v4.0.63 · src-tauri/src/live/patch/dotenv.rs · MIT © 2025 Jason Young
 //! `.env` 补丁器（Gemini CLI 的 `~/.gemini/.env`）：按行处理，注释、空行、
 //! 认不出的行和其他变量的顺序都原样保留。
 

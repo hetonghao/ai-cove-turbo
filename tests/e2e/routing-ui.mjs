@@ -14,25 +14,65 @@ export function install(mode) {
     revision: 1,
     models: [row("writer", "openai_responses"), row("reviewer", "openai_chat")],
   };
-  const names = {
-    codex: "Codex",
-    opencode: "OpenCode",
-    pi: "Pi",
-    claude: "Claude Code",
-    gemini: "Gemini CLI",
-  };
-  const paths = {
-    codex: ["~/.codex/config.toml", "~/.codex/model-catalogs/ai_cove_turbo.json"],
-    opencode: ["~/.config/opencode/opencode.json"],
-    pi: ["~/.pi/agent/models.json", "~/.pi/agent/settings.json"],
-    claude: ["~/.claude/settings.json"],
-    gemini: ["~/.gemini/.env", "~/.gemini/settings.json"],
-  };
-  const agents = Object.entries(names).map(([id, name]) => ({
+  const clients = [
+    ["claude", "Claude Code", ".claude/settings.json"],
+    ["claude-desktop", "Claude Desktop", "Library/Application Support/Claude-3p/configLibrary/_meta.json"],
+    ["codex", "Codex", ".codex/config.toml"],
+    ["gemini", "Gemini CLI", ".gemini/settings.json"],
+    ["grokbuild", "Grok Build", ".grok/config.toml"],
+    ["opencode", "OpenCode", ".config/opencode/opencode.json"],
+    ["openclaw", "OpenClaw", ".openclaw/openclaw.json"],
+    ["hermes", "Hermes", ".hermes/config.yaml"],
+    ["pi", "Pi", ".pi/agent/models.json"],
+    ["mcode", "MiniMax Code", ".minimax/config.yaml"],
+    ["kimi", "Kimi Code", ".kimi-code/config.toml"],
+    ["dsh", "DeepSeek Harness", ".dsh/profiles/web/cordis.patch.yml"],
+    ["agy", "Antigravity", ".gemini/config/config.json"],
+    ["omp", "Oh My Pi", ".omp/agent/models.yml"],
+    ["copilot", "Copilot CLI", ".copilot/providers.json"],
+    ["workbuddy", "WorkBuddy", ".workbuddy/models.json"],
+    ["codebuddy", "CodeBuddy CLI", ".codebuddy/models.json"],
+    ["zcode", "ZCode", ".zcode/v2/provider_config.json"],
+    ["qoder", "Qoder CLI", ".qoder/settings.json"],
+  ];
+  const installed = ["codex", "pi", "mcode", "dsh", "agy"];
+  const paths = Object.fromEntries(clients.map(([id, , path]) => [id, ["~/" + path]]));
+  const agents = clients.map(([id, name]) => ({
     id,
     name,
-    detected: id !== "codex",
     paths: paths[id],
+    installed: installed.includes(id),
+    detected: installed.includes(id),
+    visible: mode !== "shell" || installed.includes(id),
+    icon: (id === "claude-desktop" ? "claude" : id) + (["hermes", "zcode"].includes(id) ? ".png" : ".svg"),
+    formats: ["codex", "grokbuild"].includes(id)
+      ? ["openai_responses"]
+      : ["claude", "claude-desktop"].includes(id)
+        ? ["anthropic"]
+        : ["codebuddy", "workbuddy"].includes(id)
+          ? ["openai_chat"]
+          : id === "gemini"
+            ? ["gemini_native"]
+            : id === "agy"
+              ? ["openai_chat", "gemini_native"]
+              : [
+                  "openai_responses",
+                  "openai_chat",
+                  "anthropic",
+                  ...(["pi", "opencode", "openclaw", "kimi", "omp"].includes(id) ? ["gemini_native"] : []),
+                ],
+    allowsDefault: ![
+      "mcode",
+      "dsh",
+      "omp",
+      "copilot",
+      "workbuddy",
+      "codebuddy",
+      "zcode",
+      "hermes",
+      "claude-desktop",
+    ].includes(id),
+    requiresDefault: ["gemini", "grokbuild", "agy"].includes(id),
   }));
   const routing = {
     catalog,
@@ -68,6 +108,28 @@ export function install(mode) {
           };
         if (command === "get_skills") return { skills: [] };
         if (command === "get_routing_state") return structuredClone(routing);
+        if (command === "list_client_providers") {
+          return [
+            {
+              name: "AI Cove",
+              origin: "https://api.ai-cove.com",
+              models: ["writer", "reviewer"],
+              profiles: ["web", "desktop"],
+            },
+            {
+              name: "AI Cove Anthropic",
+              origin: "https://api.ai-cove.com",
+              models: ["claude-sonnet-4-5"],
+              profiles: ["web", "desktop"],
+            },
+            { name: "Local", origin: "http://127.0.0.1:44175", models: ["writer"], profiles: ["acp"] },
+          ];
+        }
+        if (command === "save_visible_agents") {
+          if (!Object.values(args.visible).some(Boolean)) throw Error("请至少保留一个智能体");
+          for (const app of agents) app.visible = args.visible[app.id];
+          return;
+        }
         if (command === "discover_models")
           return { models: [row("editor", "openai_chat"), row("writer", "openai_chat")], truncated: false };
         if (command === "save_candidates") {
@@ -135,7 +197,7 @@ export async function exercise(page, mode, snap) {
   const catalog = page.locator("[data-routing-catalog]");
   const writer = catalog.locator('[data-candidate="writer"]');
   assert.ok(await writer.evaluate((row) => row.matches(".b-model-catalog__list > .b-model-row")));
-  assert.equal(await catalog.locator('select, [data-model-visibility-toggle], [data-pick]').count(), 0);
+  assert.equal(await catalog.locator("select, [data-model-visibility-toggle], [data-pick]").count(), 0);
   assert.ok(await writer.locator(".b-model-row__drag svg").isVisible());
   assert.ok(await writer.locator(".b-model-row__copy-action").isVisible());
   assert.ok(await writer.locator(".b-model-row__delete svg").isVisible());
@@ -166,12 +228,79 @@ export async function exercise(page, mode, snap) {
     await dialog.locator("[name=apiFormat]").selectOption("anthropic");
     await snap("edit");
     await button("取消").click();
-    assert.equal(await page.evaluate(() => window.agentTest.routing.catalog.models[1].apiFormat), "openai_responses");
+    assert.equal(
+      await page.evaluate(() => window.agentTest.routing.catalog.models[1].apiFormat),
+      "openai_responses",
+    );
     await page.locator('[data-config-view="catalog"][role=tab]').press("ArrowRight");
     await page.locator("[data-routing-agents] .rt-agent").first().waitFor();
+    const list = page.locator("[data-routing-agents] .rt-agent");
+    assert.deepEqual(await list.locator(".rt-name b").allTextContents(), [
+      "Codex",
+      "Pi",
+      "MiniMax Code",
+      "DeepSeek Harness",
+      "Antigravity",
+    ]);
+    assert.equal(await list.locator("img").count(), 5);
+    await list.locator("img").evaluateAll((images) => Promise.all(images.map((image) => image.decode())));
     await snap("agents");
+    assert.equal(await page.evaluate(() => window.agentTest.calls.includes("list_client_providers")), false);
+    await page.locator('[data-client="dsh"] [data-rt="providers"]').click();
+    await dialog.getByText("AI Cove Anthropic", { exact: true }).waitFor();
+    assert.equal(await dialog.locator(".rt-provider").count(), 3);
+    await snap("providers");
+    await dialog.getByRole("button", { name: "选择模型" }).click();
+    await dialog.getByText("为 DeepSeek Harness 选择模型").waitFor();
+    await page.keyboard.press("Escape");
+    await button("管理智能体").click();
+    const apps = dialog.locator("[data-visible-agent]");
+    assert.equal(await apps.count(), 19);
+    assert.equal(await dialog.locator("img").count(), 19);
+    await dialog.locator("img").evaluateAll((images) => Promise.all(images.map((image) => image.decode())));
+    await snap("app-picker");
+    for (const id of ["codex", "pi", "mcode", "agy"])
+      await dialog.locator(`[data-visible-agent="${id}"]`).uncheck();
+    assert.ok(await dialog.locator('[data-visible-agent="dsh"]').isDisabled());
+    await button("取消").click();
+    assert.equal(await list.count(), 5);
     await page.evaluate(() => {
-      window.agentTest.routing.agents[0].error = "Permission denied (os error 13)";
+      window.agentTest.routing.agents.find((app) => app.id === "omp").installed = true;
+    });
+    await button("重新检测").click();
+    await button("管理智能体").click();
+    await button("全选").click();
+    assert.equal(await dialog.locator("[data-visible-agent]:checked").count(), 19);
+    await button("只选已检测").click();
+    assert.equal(await dialog.locator("[data-visible-agent]:checked").count(), 6);
+    await dialog.locator('[data-visible-agent="agy"]').uncheck();
+    await button("保存选择").click();
+    await dialog.waitFor({ state: "hidden" });
+    await button("重新检测").click();
+    assert.deepEqual(await list.locator(".rt-name b").allTextContents(), [
+      "Codex",
+      "Pi",
+      "MiniMax Code",
+      "DeepSeek Harness",
+      "Oh My Pi",
+    ]);
+    assert.match(await list.last().innerText(), /已安装/);
+    assert.equal(await page.locator("[data-live-agent] option[value=agy]").count(), 0);
+    assert.equal(await page.locator('[data-filter="agent"] option[value=dsh]').count(), 1);
+    await page.locator('[data-config-view="catalog"][role=tab]').click();
+    await button("应用到智能体").click();
+    await role("checkbox", "选择 reviewer").check();
+    await button("下一步").click();
+    assert.equal(await dialog.locator("[data-choose-agent]").count(), 5);
+    assert.equal(await dialog.locator("[data-agent=agy]").count(), 0);
+    await dialog.locator("[data-agent=dsh] [data-choose-agent]").check();
+    assert.equal(await dialog.locator("[data-agent=dsh] [name=defaultId]").count(), 0);
+    await button("预览变更").click();
+    await dialog.getByText(/cordis.patch.yml/).waitFor();
+    await page.keyboard.press("Escape");
+    await page.locator('[data-config-view="agents"][role=tab]').click();
+    await page.evaluate(() => {
+      window.agentTest.routing.agents.find((a) => a.id === "codex").error = "Permission denied (os error 13)";
     });
     await button("重新检测").click();
     await page.getByText(/没有权限访问配置/).waitFor();

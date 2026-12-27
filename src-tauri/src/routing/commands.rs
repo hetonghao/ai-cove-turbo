@@ -13,6 +13,24 @@ pub(crate) async fn get_routing_state(runtime: Runtime<'_>) -> Result<State> {
     runtime.with_routing(|m| Ok(m.refresh())).await
 }
 #[tauri::command]
+pub(crate) async fn list_client_providers(
+    runtime: Runtime<'_>,
+    agent: super::adapters::Agent,
+) -> Result<Vec<super::adapters::ProviderSummary>> {
+    runtime
+        .with_routing(move |m| m.client_providers(agent))
+        .await
+}
+#[tauri::command]
+pub(crate) async fn save_visible_agents(
+    runtime: Runtime<'_>,
+    visible: crate::cc_switch::apps::VisibleApps,
+) -> Result<()> {
+    runtime
+        .with_routing(move |m| m.save_visible_agents(&visible))
+        .await
+}
+#[tauri::command]
 pub(crate) async fn save_upstream(runtime: Runtime<'_>, input: NewUpstream) -> Result<String> {
     runtime.with_routing(move |m| m.save_upstream(input)).await
 }

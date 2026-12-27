@@ -5,9 +5,12 @@ use super::{
     adapters::{Agent, CatalogOption, Dialect, Selection},
     candidates::{Candidate, Catalog, Discovery, DiscoveryError},
     document::{Document, Ownership},
+    read_json,
     registry::{Binding, Registry},
+    save_json,
     upstreams::{NewUpstream, Upstream, Upstreams, Vault, random_id},
 };
+use crate::cc_switch::apps::VisibleApps;
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -287,12 +290,28 @@ impl Manager {
         }
         self.state()
     }
+    pub(crate) fn client_providers(
+        &self,
+        agent: Agent,
+    ) -> Result<Vec<super::adapters::ProviderSummary>> {
+        agent.providers(&self.home)
+    }
+    pub(crate) fn save_visible_agents(&self, visible: &VisibleApps) -> Result<()> {
+        if !Agent::ALL.iter().any(|&app| visible.is_visible(app)) {
+            return Err("请至少保留一个智能体".into());
+        }
+        save_json(&self.root.join("visible-apps.json"), visible)
+    }
+
     pub(crate) fn state(&self) -> State {
-        let agents = Agent::ALL
-            .iter()
-            .map(|app| app.describe(&self.home))
-            .collect();
         let mut problems = self.problems.clone();
+        let saved = read_json::<VisibleApps>(&self.root.join("visible-apps.json")).unwrap_or_else(
+            |error| {
+                problems.insert("visibleApps".into(), error);
+                None
+            },
+        );
+        let agents = Agent::inventory(&self.home, saved.as_ref());
         let catalog = self.catalog().cloned().unwrap_or_else(|error| {
             problems.insert("catalog".into(), error);
             Catalog::empty()
@@ -528,6 +547,31 @@ impl Manager {
     }
     fn render(&self, s: &Selection, token: &str) -> Result<Vec<Document>> {
         let (mut docs, _) = self.docs(s, false)?;
+        if s.agent == Agent::Dsh {
+            // DSH applies the home patch after its profile. A later override wins even
+            // when a profile was just written. Exports and release stay available.
+            let root = docs
+                .first()
+                .and_then(|d| d.path.parent())
+                .ok_or("缺少 DeepSeek Harness 目录")?;
+            let home_patch = root.join("cordis.patch.yml");
+            if let Some(raw) = super::transaction::read_current(&home_patch)? {
+                let text =
+                    std::str::from_utf8(&raw).map_err(|_| "DeepSeek Harness 全局补丁编码无效")?;
+                if crate::cc_switch::yaml::entries(text.trim_start_matches('\u{feff}'))?
+                    .iter()
+                    .any(|row| {
+                        row.get("id").and_then(yaml_serde::Value::as_str) == Some("llm-pi-ai")
+                            && row.get("config").is_some_and(|v| !v.is_null())
+                    })
+                {
+                    return Err(format!(
+                        "{} 中的全局配置会覆盖供应商，请先核对或仅导出",
+                        home_patch.display()
+                    ));
+                }
+            }
+        }
         let endpoint = self.endpoint.as_ref().ok_or("本地通道尚未启动")?;
         s.project_into(&mut docs, &format!("{endpoint}/t/{}", s.id()), token)?;
         for doc in &docs {
@@ -581,6 +625,12 @@ impl Manager {
         let mut routes = vec![];
         for m in &selection.models {
             let api = m.api_format.ok_or("未选择协议")?;
+            if selection.agent == Agent::Agy
+                && api == ApiFormat::GeminiNative
+                && m.raw_model_id == "gemini-2.5-flash"
+            {
+                warnings.push("在 Antigravity CLI 1.6.4 的本机测试中，gemini-2.5-flash 启动会话超时。请确认当前版本支持此模型。".into());
+            }
             let declared = evidence
                 .and_then(|entry| entry.formats.get(&m.raw_model_id))
                 .map_or(&[][..], Vec::as_slice);
@@ -618,7 +668,7 @@ impl Manager {
                 == selection.catalog_options.get(index);
             match old.iter().find(|old| old.candidate_id == row.candidate_id) {
                 Some(original) if original == row && options_unchanged => {
-                    retained.push(&row.raw_model_id)
+                    retained.push(&row.raw_model_id);
                 }
                 Some(_) => updated.push(&row.raw_model_id),
                 None => added.push(&row.raw_model_id),
@@ -681,6 +731,7 @@ impl Manager {
 }
 
 mod lifecycle;
+mod native_locks;
 
 #[cfg(test)]
 impl Manager {

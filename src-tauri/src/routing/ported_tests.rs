@@ -1,4 +1,4 @@
-//! CC Switch v4.0.62 regression cases with Turbo's preview/apply/release boundary.
+//! CC Switch v4.0.63 regression cases with Turbo's preview/apply/release boundary.
 //! MIT © 2025 Jason Young. See third_party/cc-switch/sources.json for source paths.
 use super::*;
 use std::error::Error;

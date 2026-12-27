@@ -22,6 +22,7 @@ pub(crate) struct Binding {
     pub source: Upstream,
     pub websockets: bool,
     pub models: BTreeMap<String, ApiFormat>,
+    pub genai_models: Vec<serde_json::Value>,
     vault: Arc<Vault>,
     credential_digest: String,
     active: AtomicBool,
@@ -51,6 +52,7 @@ impl Binding {
             websockets: selection.websockets,
             version,
             source,
+            genai_models: selection.genai_model_list(),
             models: selection
                 .models
                 .iter()

@@ -1,4 +1,4 @@
-// CC Switch v4.0.62 · src-tauri/src/pi_config/mod.rs:248–258,622–639 · MIT © 2025 Jason Young
+// CC Switch v4.0.63 · src-tauri/src/pi_config/mod.rs:248–258,622–639 · MIT © 2025 Jason Young
 use serde_json::Value;
 
 pub(crate) fn validate_provider_node(provider_key: &str, config: &Value) -> Result<(), String> {

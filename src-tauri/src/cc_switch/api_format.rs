@@ -1,4 +1,4 @@
-// Adapted from CC Switch v4.0.62 · src-tauri/src/deeplink/provider.rs:225–294 · MIT © 2025 Jason Young
+// Adapted from CC Switch v4.0.63 · src-tauri/src/deeplink/provider.rs:225–294 · MIT © 2025 Jason Young
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -22,6 +22,46 @@ impl ApiFormat {
     pub(crate) fn parse(value: &str) -> Result<Self, String> {
         serde_json::from_value(serde_json::Value::String(value.trim().to_owned()))
             .map_err(|_| "无法识别的 API 端点，请为该模型选择接口".to_owned())
+    }
+
+    // CC Switch native_value, restricted to unconverted wire protocols. CodeBuddy's
+    // models.json uses the same complete Chat Completions URL as WorkBuddy.
+    pub(crate) const fn native_value(self, app_type: super::apps::AppType) -> Option<&'static str> {
+        use super::apps::AppType;
+        use ApiFormat::{Anthropic, GeminiNative, OpenAiChat, OpenAiResponses};
+        match (app_type, self) {
+            (
+                AppType::Claude
+                | AppType::ClaudeDesktop
+                | AppType::Qoder
+                | AppType::Kimi
+                | AppType::Copilot
+                | AppType::ZCode,
+                Anthropic,
+            ) => Some("anthropic"),
+            (AppType::Codex | AppType::GrokBuild | AppType::Kimi, OpenAiResponses) => {
+                Some("openai_responses")
+            }
+            (AppType::Gemini, GeminiNative) => Some("gemini_native"),
+            (AppType::Agy, GeminiNative) => Some("genai"),
+            (AppType::Agy | AppType::Kimi | AppType::Qoder, OpenAiChat)
+            | (AppType::ZCode, OpenAiResponses) => Some("openai"),
+            (AppType::Opencode, _) => Some(self.open_code(false)),
+            (AppType::OpenClaw | AppType::Pi | AppType::Omp, _)
+            | (AppType::Mcode | AppType::Dsh, Anthropic | OpenAiChat | OpenAiResponses)
+            | (AppType::WorkBuddy | AppType::Codebuddy, OpenAiChat)
+            | (AppType::Qoder, OpenAiResponses) => Some(self.pi()),
+            (AppType::Kimi, GeminiNative) => Some("google-genai"),
+            (AppType::Hermes, Anthropic) => Some("anthropic_messages"),
+            (AppType::Hermes, OpenAiChat) => Some("chat_completions"),
+            (AppType::Hermes, OpenAiResponses) => Some("codex_responses"),
+            (AppType::Copilot, OpenAiChat) => Some("completions"),
+            (AppType::Copilot, OpenAiResponses) => Some("responses"),
+            // ZCode 卡片的 `kind` 是 CC Switch 自己的取值（anthropic / openai-compatible /
+            // openai），写盘时再由 zcode_config 换成 ZCode 原生的 api.type。
+            (AppType::ZCode, OpenAiChat) => Some("openai-compatible"),
+            _ => None,
+        }
     }
 
     pub(crate) const fn pi(self) -> &'static str {

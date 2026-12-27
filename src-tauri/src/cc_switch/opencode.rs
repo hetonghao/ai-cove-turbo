@@ -1,4 +1,4 @@
-// CC Switch v4.0.62 · src-tauri/src/opencode_config.rs:235–435,494–509,1413–1439 · MIT © 2025 Jason Young
+// CC Switch v4.0.63 · src-tauri/src/opencode_config.rs:235–435,494–509,1413–1439 · MIT © 2025 Jason Young
 use serde_json::{Map, Value};
 
 pub(crate) fn validate_native_provider(id: &str, value: &Value) -> Result<(), String> {

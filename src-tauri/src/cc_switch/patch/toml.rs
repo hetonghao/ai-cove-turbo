@@ -1,4 +1,4 @@
-// CC Switch v4.0.62 · src-tauri/src/live/patch/toml.rs · MIT © 2025 Jason Young
+// CC Switch v4.0.63 · src-tauri/src/live/patch/toml.rs · MIT © 2025 Jason Young
 //! TOML 补丁器（Codex、Grok Build 的 `config.toml`），基于 `toml_edit`：注释、空行、
 //! 键的写法和表的位置都原样保留，只改补丁点名的键。
 

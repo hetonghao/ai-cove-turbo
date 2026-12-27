@@ -1,11 +1,17 @@
-//! CC Switch 4.0.62, MIT. Origin and local changes: third_party/cc-switch/sources.json.
+//! CC Switch 4.0.63, MIT. Origin and local changes: third_party/cc-switch/sources.json.
 pub(crate) mod api_format;
+pub(crate) mod apps;
 #[cfg(test)]
 mod floor;
 pub(crate) mod jsonc_document;
+pub(crate) mod locations;
 pub(crate) mod opencode;
 pub(crate) mod patch;
 pub(crate) mod pi;
+pub(crate) mod providers;
+#[cfg(any(windows, test))]
+pub(crate) mod tool_discovery;
+pub(crate) mod yaml;
 
 #[cfg(test)]
 mod tests {

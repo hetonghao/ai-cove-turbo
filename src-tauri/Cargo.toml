@@ -44,6 +44,7 @@ tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
 toml_edit = "0.22"
+yaml_serde = "0.10"
 url = "2"
 webpx = { version = "0.4.1", default-features = false, features = ["std", "encode", "icc"] }
 zstd = "0.13"
@@ -55,6 +56,7 @@ keyring = { version = "=3.6.3", features = ["apple-native"] }
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "=3.6.3", features = ["windows-native"] }
 tauri-plugin-single-instance = "~2.4.5"
+winreg = "0.55"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

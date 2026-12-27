@@ -1,4 +1,4 @@
-// CC Switch v4.0.62 · src-tauri/src/live/patch/json.rs · MIT © 2025 Jason Young
+// CC Switch v4.0.63 · src-tauri/src/live/patch/json.rs · MIT © 2025 Jason Young
 //! JSON 补丁器（Claude Code `settings.json`、Claude Desktop 的 profile 等）。
 //!
 //! `serde_json` 开了 `preserve_order`，键保持文件里的顺序。但 `Map::remove` 在

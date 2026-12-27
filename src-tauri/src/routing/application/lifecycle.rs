@@ -22,6 +22,10 @@ impl Manager {
         if prior.as_ref().map(|r| &r.version) != self.targets.get(&id).map(|r| &r.version) {
             return Err("本机接入记录已变化，请重试".into());
         }
+        let _locks = super::native_locks::acquire(
+            receipt.selection.agent,
+            plans.iter().filter(|p| !p.is_noop()).map(|p| &p.path),
+        )?;
         plans.push(Plan::new(path, pre, Some(bytes)));
         let intent = self.intent(&id);
         let journal = self.journal(&id);
@@ -99,7 +103,15 @@ impl Manager {
         let mut files: Vec<Ownership> = vec![];
         for doc in docs {
             match doc.prepare(&self.vault, true) {
-                Ok((plan, owned)) => {
+                Ok((plan, mut owned)) => {
+                    for peer in self
+                        .targets
+                        .iter()
+                        .filter(|(target, _)| **target != id)
+                        .flat_map(|(_, receipt)| &receipt.files)
+                    {
+                        owned.share_structure(peer);
+                    }
                     plans.push(plan);
                     files.push(owned);
                 }
@@ -143,7 +155,7 @@ impl Manager {
                 .files
                 .iter()
                 .filter(|f| f.path == doc.path)
-                .flat_map(Ownership::keys)
+                .flat_map(Ownership::resume_keys)
                 .map(|key| (key.to_vec(), doc.fingerprint(key)))
                 .collect();
             restored.insert(doc.path.clone(), expected);
@@ -232,8 +244,13 @@ impl Manager {
             .into_iter()
             .map(|(path, _)| path)
             .collect::<Vec<_>>();
-        paths.push(self.target_path(&id));
         let journal = self.journal(&id);
+        let _locks = if journal.exists() {
+            super::native_locks::acquire(selection.agent, paths.iter())?
+        } else {
+            vec![]
+        };
+        paths.push(self.target_path(&id));
         let can_finish = self.endpoint.is_some()
             && self
                 .sources
@@ -350,7 +367,7 @@ impl Manager {
                     .restored
                     .get(&doc.path)
                     .ok_or("配置位置已变更，请重新预览")?;
-                if owned.iter().any(|(k, v)| doc.fingerprint(k) != *v) {
+                if owned.iter().any(|(k, v)| !doc.matches_field(k, v)) {
                     return Err("退出后配置已变化，保留外部修改，请重新预览".into());
                 }
             }

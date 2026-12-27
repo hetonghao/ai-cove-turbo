@@ -45,6 +45,14 @@ TURBO_QA_EVIDENCE="$E" node --test tests/agent-support-docs.test.mjs
 
 最后一项按 `tests/agent-support-docs.test.mjs` 记录的 macOS arm64 客户端入口文件 SHA-256 逐条核验。更新客户端时先独立计算受测文件摘要，再更新版本和测试常量。最后一项需在已提交且干净的当前版本上运行，核对两版 OpenCode 和其他客户端的哈希、版本、角色、工具回合、协议和出站路径。证据保存在 `$E/22-native` 与 `$E/opencode-v2/22-native`。确认构建、测试和文件占用已结束后，清理本次任务的 `CARGO_TARGET_DIR`。未覆盖的系统或真实服务保持未验证标记。
 
+### 本机智能体补充验证
+
+核对 CC Switch 是否仍为最新稳定版时，使用 `node scripts/check-cc-switch.mjs --latest-stable --verify-upstream`。联网核验会检查官方发布记录、来源文件摘要和图标字节。常规测试使用随代码保存的清单。升级上游时，先检查新版本的应用、文件格式和锁规则，再更新来源摘要与回归样本。
+
+开发机上已有 MiniMax Code、DeepSeek Harness 和 Antigravity CLI 时，使用 `node scripts/agent-client-qa.mjs local-agents`。可通过 `TURBO_QA_MCODE`、`TURBO_QA_DSH`、`TURBO_QA_AGY` 指定可执行文件。测试使用临时目录、假密钥与回环模拟上游。MiniMax 运行官方供应商测试，其他两款运行一次性对话。结果位于 `$E/clients/22-native` 和 `$E/agy-gemini/22-native`。`TURBO_QA_AGY_MODEL` 可指定要复查的 Gemini 模型，默认 `gemini-4-argon`。
+
+要核对本机安装检测，运行 `TURBO_INVENTORY_HOME="$HOME" cargo test --locked --manifest-path src-tauri/Cargo.toml --lib inspect_local_inventory -- --ignored --nocapture`。该命令只输出应用 ID 与安装、配置、显示、报错状态。所有实际写入测试都使用临时目录。
+
 ## 签名 Secrets
 
 工作流只读取以下 GitHub Actions Secrets，不生成、不写入仓库：
