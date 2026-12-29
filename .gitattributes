@@ -1,0 +1,2 @@
+# Keep text byte-identical across CI checkouts, including vendored files and SVGs.
+* text=auto eol=lf
