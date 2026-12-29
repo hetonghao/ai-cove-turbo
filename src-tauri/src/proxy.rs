@@ -249,6 +249,17 @@ const fn is_context_length_exceeded(code: u16) -> bool {
     matches!(code, 413 | 1009)
 }
 
+// Rust 1.89 predates AtomicU64::try_update. Never wrap a duplicate close to u64::MAX.
+fn decrement_if_positive(counter: &AtomicU64) {
+    let mut current = counter.load(Ordering::Relaxed);
+    while let Some(next) = current.checked_sub(1) {
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
 impl Metrics {
     pub(crate) fn load_traffic(path: &Path) -> Self {
         Self {
@@ -483,19 +494,11 @@ impl Metrics {
             self.maintenance_probe_timeouts
                 .fetch_add(1, Ordering::Relaxed);
         }
-        let _ = self.maintenance_probe_active.fetch_update(
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-            |active| active.checked_sub(1),
-        );
+        decrement_if_positive(&self.maintenance_probe_active);
     }
 
     fn record_websocket_closed(&self) {
-        let _ =
-            self.websocket_active
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
-                    active.checked_sub(1)
-                });
+        decrement_if_positive(&self.websocket_active);
     }
 
     fn record_websocket_failure(&self) {
@@ -2054,6 +2057,24 @@ mod tests {
     type CapturedTarget = Arc<Mutex<Option<(String, HeaderMap, Bytes)>>>;
     type CapturedPrivateMessage = (Vec<u8>, bool, bool);
     type CapturedPrivateMessages = (CapturedPrivateMessage, CapturedPrivateMessage);
+
+    #[test]
+    fn active_counters_stop_at_zero_on_duplicate_completion() {
+        let metrics = Metrics::default();
+        for _ in 0..2 {
+            metrics.record_websocket_connected();
+            metrics.record_maintenance_probe_started();
+        }
+        for expected in [1, 0, 0] {
+            metrics.record_websocket_closed();
+            metrics.record_maintenance_probe_completed(false, false);
+            assert_eq!(metrics.websocket_active.load(Ordering::Relaxed), expected);
+            assert_eq!(
+                metrics.maintenance_probe_active.load(Ordering::Relaxed),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn http_timing_records_first_output_and_total_duration() -> Result<(), Box<dyn Error>> {
