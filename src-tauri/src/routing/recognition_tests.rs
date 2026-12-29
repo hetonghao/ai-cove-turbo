@@ -1279,14 +1279,13 @@ fn switching_preexisting_pi_loopback_to_direct_restores_only_cove_urls() -> Resu
 }
 
 #[tokio::test]
-async fn one_unlock_covers_startup_clients_requests_backups_and_restore() -> Result<()> {
+async fn startup_clients_requests_backups_and_restore_do_not_touch_the_keychain() -> Result<()> {
     let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
     let home = tmp.path();
     let mut app = prepared(home)?;
     app.set_key(Some(Agent::Codex), Some("sk-mock-codex"))?;
     app.set_key(Some(Agent::Pi), Some("sk-mock-pi"))?;
     app.shutdown()?;
-    let before = app.system_reads();
     app.prepare_credentials(false)?;
     app.listen("http://127.0.0.1:34910/v1");
     let codex = "model_provider='active'\nmodel='writer'\n[model_providers.active]\nbase_url='https://api.ai-cove.com/v1'\nwire_api='responses'\nexperimental_bearer_token='sk-previous-codex'\n";
@@ -1310,7 +1309,7 @@ async fn one_unlock_covers_startup_clients_requests_backups_and_restore() -> Res
         app.discover_for(None)?;
     }
     app.shutdown()?;
-    assert_eq!(app.system_reads() - before, 1);
+    assert_eq!(app.system_reads(), 0);
     let config = fs::read_to_string(home.join(".codex/config.toml")).map_err(|e| e.to_string())?;
     assert!(config.contains("sk-previous-codex"));
     assert_eq!(
@@ -1318,7 +1317,7 @@ async fn one_unlock_covers_startup_clients_requests_backups_and_restore() -> Res
         Some(serde_json::from_str(pi).map_err(|e| e.to_string())?)
     );
     app.prepare_credentials(false)?;
-    assert_eq!(app.system_reads() - before, 2);
+    assert_eq!(app.system_reads(), 0);
     Ok(())
 }
 
@@ -1338,7 +1337,7 @@ async fn unlock_resumes_only_unchanged_credential_routes() -> Result<()> {
     let original = fs::read_to_string(home.join(file)).map_err(|e| e.to_string())?;
     app.set_store_locked(true);
     assert!(route.authorize().await.is_err());
-    assert_eq!(app.vault_issue(), Some("locked"));
+    assert_eq!(app.vault_issue(), Some("invalid"));
     assert!(app.unlock_credentials().is_err());
     app.set_store_locked(false);
     app.unlock_credentials()?;

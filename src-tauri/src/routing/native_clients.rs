@@ -229,8 +229,8 @@ async fn native_client_matrix() -> Result<()> {
     app.shutdown()?;
     assert_eq!(
         app.system_reads(),
-        1,
-        "client requests and restore must share one master read"
+        0,
+        "client requests and restore must not query the keychain"
     );
     proxy.stop().await;
     assert!(result.success(), "client checks incomplete");

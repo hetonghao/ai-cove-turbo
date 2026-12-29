@@ -194,6 +194,11 @@
     const agents = document.querySelector("[data-routing-agents]");
     const setup = document.querySelector("[data-cove-setup]");
     const vault = document.querySelector("[data-vault-access]");
+    const keyNote = () =>
+      (state.privateKeyFile
+        ? "密钥在本机加密保存，同一 macOS 用户下的程序可能读取主密钥。"
+        : "密钥由系统凭据库保护。") +
+      "能连接 Turbo 本机端口的程序都可使用已保存密钥的额度。";
     let dialog = document.querySelector("#routing-dialog");
     const parents = [];
     const notice = document.querySelector("[data-routing-notice]");
@@ -399,12 +404,17 @@
       const [title, note, label] = issue === "migration"
         ? [
             "迁移旧版密钥",
-            `${state.migrationPending ? `还剩 ${state.migrationPending} 项。` : ""}每次点击只授权一项，取消后可继续。全部迁移后，密钥和恢复备份共用一次解锁。`,
-            "授权迁移一项",
+            (state.migrationPending
+              ? `还有 ${state.migrationPending} 项需要钥匙串授权，每次迁移一项。`
+              : "需要钥匙串授权才能迁移旧版主密钥。") +
+              "取消后可继续。迁移完成后，启动和续聊无需输入系统密码。",
+            state.migrationPending ? "授权迁移一项" : "授权迁移",
           ]
-        : issue === "invalid"
-          ? ["无法验证密钥文件", "请检查本机密钥文件和钥匙串中的主密钥。Turbo 已保留原文件。", "重试读取"]
-          : ["解锁 Turbo 密钥", "请在 macOS 中允许 Turbo 读取主密钥。解锁后，所有智能体共用本次授权。", "解锁密钥"];
+        : [
+            "无法验证密钥文件",
+            "请检查主密钥文件的权限，或从同一份备份恢复主密钥和加密数据。Turbo 已保留原文件。",
+            "重试读取",
+          ];
       ui("#vault-title", vault).textContent = title;
       ui("[data-vault-message]", vault).textContent = note;
       ui("button", vault).textContent = label;
@@ -854,9 +864,11 @@
         "从上游发现",
         "使用全局密钥获取 AI Cove 模型。",
         `<div class="rt-toolbar rt-discovery-tools"><input type="search" placeholder="搜索模型" aria-label="筛选发现结果" data-find>${button("fetch", "获取列表")}</div>
-        <p class="rt-discovery-access" hidden>点击「授权读取」后，macOS 可能会请求访问钥匙串。应用签名变化时，系统可能连续确认两次。</p>
+        <p class="rt-discovery-access" hidden>${state.privateKeyFile
+          ? "请检查本机密钥文件，修复后重试。旧版密钥可在配置页迁移。"
+          : "点击「授权读取」后，macOS 可能会请求访问钥匙串。应用签名变化时，系统可能连续确认两次。"}</p>
         <div data-found></div>`,
-        submit("加入候选") + button("reenter-key", "重新填写全局密钥", "plain") + button("authorize-discovery", "授权读取", "primary"),
+        submit("加入候选") + button("reenter-key", "重新填写全局密钥", "plain") + button("authorize-discovery", state.privateKeyFile ? "重试读取" : "授权读取", "primary"),
         async (form) => {
           const ids = new Set(new FormData(form).getAll("incoming"));
           if (!ids.size) throw new Error("请勾选需要添加的模型。");
@@ -901,7 +913,7 @@
         summary.textContent = "正在使用全局密钥获取模型…";
         try {
           if (result?.error) throw new Error("全局密钥已保存。获取列表失败，请重试。" + result.error);
-          const data = result ? result.discovery : await (interactive
+          const data = result ? result.discovery : await (interactive && !state.privateKeyFile
             ? call("discover_models", { authorize: true })
             : call("discover_models"));
           if (version !== requestVersion) return;
@@ -921,7 +933,9 @@
         } catch (error) {
           if (version !== requestVersion) return;
           if ((error?.message || error) === "GLOBAL_KEY_ACCESS_REQUIRED") {
-            summary.textContent = interactive ? "尚未获得授权，可重试或重新填写全局密钥。" : "读取已保存的全局密钥需要你的授权。";
+            summary.textContent = state.privateKeyFile
+              ? "未能读取全局密钥。"
+              : interactive ? "尚未获得授权，可重试或重新填写全局密钥。" : "读取已保存的全局密钥需要你的授权。";
             showAccess(true);
             authorize.focus({ preventScroll: true });
             return;
@@ -969,6 +983,7 @@
       const badge = document.querySelector("[data-global-key-status]");
       badge.textContent = state.globalKey ? "全局密钥 · 已设置" : "设置全局密钥";
       if (state.vaultIssue || !state.setupRequired || !setup.hidden || dialog.open || modelEditor.open) return;
+      ui("#setup-key-note", setup).textContent = keyNote();
       const installed = visibleAgents().filter(detected);
       const managed = state.agents.some((app) => connected(app.id));
       ui("[data-setup-fields]", setup).innerHTML = keyFields(null, false, true);
@@ -1058,7 +1073,7 @@
         app ? app.name + " 专属密钥" : reenter ? "重新填写全局密钥" : "AI Cove 全局密钥",
         note + keyEffect(agent),
         `<div class="rt-fields">${keyFields(agent, saved, false, reenter)}
-        <small>密钥由系统凭据库保护。能连接 Turbo 本机端口的程序都可使用已保存密钥的额度。${app && !connected(agent) ? "使用原生直连时，仍由客户端认证。" : ""}</small></div>`,
+        <small>${keyNote()}${app && !connected(agent) ? "使用原生直连时，仍由客户端认证。" : ""}</small></div>`,
         (canReset ? button("clear-key", reset, "plain", agent) : "") +
           submit(discoverAfter ? "保存并选择模型" : "保存密钥"),
         async (form) => {
@@ -1975,7 +1990,7 @@
           control.setAttribute("aria-busy", "true");
           try {
             await call("unlock_routing_vault");
-            await reload("密钥已解锁。");
+            await reload(state.vaultIssue === "migration" ? "密钥迁移完成。" : "已重新读取密钥。");
           } catch (error) {
             await reload();
             throw error;

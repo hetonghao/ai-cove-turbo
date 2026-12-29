@@ -119,7 +119,8 @@ impl Manager {
     }
 
     pub(crate) fn unlock_credentials(&mut self) -> Result<bool> {
-        self.prepare_credentials(true)?;
+        // Retrying after a file error must not unexpectedly open Keychain UI.
+        self.prepare_credentials(self.vault_issue() == Some("migration"))?;
         if self.vault_issue() == Some("migration") {
             return Ok(false);
         }
@@ -418,7 +419,6 @@ impl Manager {
         if !errors.is_empty() {
             return Err(errors.join("，"));
         }
-        self.vault.clear_session();
         self.endpoint = None;
         self.previews.clear();
         self.removal = None;

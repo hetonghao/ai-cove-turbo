@@ -1,5 +1,6 @@
-//! One macOS keychain entry protects independently authenticated credentials.
-//! The session mutex serializes first use, migration and atomic file updates.
+//! The macOS vault keeps each secret independently authenticated. Only the
+//! migration path can read the Keychain, and only an explicit action may prompt.
+mod private_key;
 use super::{KeyAccess, Result, STORE_ERROR, Vault, digest, read_json, save_json};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::{
@@ -17,11 +18,13 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+// Keep the original path and account digest so encrypted receipts, backups
+// and API keys survive the switch. Version 1 may still need legacy entries.
+const LOCAL_VERSION: u8 = 2;
 const READY: u8 = 0;
-const LOCKED: u8 = 1;
 const MIGRATION: u8 = 2;
 const INVALID: u8 = 3;
-const DAMAGED: &str = "无法验证本机密钥文件或钥匙串主密钥。已保留原文件，请检查备份。";
+const DAMAGED: &str = "无法验证本机密钥文件。已保留原文件，请检查文件权限或从备份恢复。";
 const MIGRATE: &str = "需要授权迁移旧版钥匙串条目。请在 Turbo 的配置页继续。";
 const PREFIX: &str = "vault-v1-";
 
@@ -40,14 +43,16 @@ pub(in crate::routing) struct Record {
 }
 
 struct Master {
-    account: String,
-    stamp: String,
-    bytes: Zeroizing<Vec<u8>>,
+    bytes: private_key::Bytes,
 }
 
 impl Master {
+    fn account(&self) -> String {
+        format!("{PREFIX}{}", digest(self.bytes.as_ref()))
+    }
+
     fn cipher(&self) -> Result<aead::LessSafeKey> {
-        aead::UnboundKey::new(&aead::AES_256_GCM, &self.bytes)
+        aead::UnboundKey::new(&aead::AES_256_GCM, self.bytes.as_ref())
             .map(aead::LessSafeKey::new)
             .map_err(|_| DAMAGED.into())
     }
@@ -94,25 +99,12 @@ impl Master {
     }
 }
 
-#[derive(Default)]
-struct Session {
-    master: Option<Master>,
-    startup_attempted: bool,
-}
-
-impl Session {
-    fn check_access(&mut self, vault: &Vault, account: &str) {
-        if self.master.as_ref().is_some_and(|key| {
-            key.account != account || vault.system_stamp(account).as_ref() != Some(&key.stamp)
-        }) {
-            self.master = None;
-        }
-    }
-}
-
 pub(super) struct Store {
     path: PathBuf,
-    session: Mutex<Session>,
+    key_path: PathBuf,
+    access: Mutex<()>,
+    #[cfg(test)]
+    pub(super) unavailable: std::sync::atomic::AtomicBool,
     issue: AtomicU8,
     pub(super) pending: AtomicUsize,
 }
@@ -134,8 +126,11 @@ fn legacy_id(id: &str) -> bool {
 impl Store {
     pub(super) fn new(path: PathBuf) -> Self {
         Self {
+            key_path: path.with_file_name("private").join("master.key"),
             path,
-            session: Mutex::default(),
+            access: Mutex::default(),
+            #[cfg(test)]
+            unavailable: std::sync::atomic::AtomicBool::default(),
             issue: AtomicU8::new(READY),
             pending: AtomicUsize::new(0),
         }
@@ -144,7 +139,6 @@ impl Store {
     pub(super) fn issue(&self) -> Option<&'static str> {
         match self.issue.load(Ordering::Acquire) {
             MIGRATION => Some("migration"),
-            LOCKED => Some("locked"),
             INVALID => Some("invalid"),
             _ => None,
         }
@@ -155,102 +149,76 @@ impl Store {
         message.to_owned()
     }
 
-    fn lock(&self) -> Result<MutexGuard<'_, Session>> {
-        self.session.lock().map_err(|_| STORE_ERROR.to_owned())
+    fn lock(&self) -> Result<MutexGuard<'_, ()>> {
+        self.access.lock().map_err(|_| STORE_ERROR.to_owned())
     }
 
-    pub(super) fn clear(&self) {
-        self.session
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .master = None;
+    fn invalid(&self) -> String {
+        self.report(INVALID, DAMAGED)
     }
 
     fn load(&self) -> Result<Option<File>> {
-        let file: Option<File> =
-            read_json(&self.path).map_err(|_| self.report(INVALID, DAMAGED))?;
+        let file: Option<File> = read_json(&self.path).map_err(|_| self.invalid())?;
+        if file.is_none() && self.local_key()?.is_some() {
+            // A missing vault must never cause an existing master to be replaced.
+            return Err(self.invalid());
+        }
         if let Some(f) = &file
-            && (f.version != 1 || !f.account.strip_prefix(PREFIX).is_some_and(fingerprint))
+            && (!matches!(f.version, 1 | LOCAL_VERSION)
+                || !f.account.strip_prefix(PREFIX).is_some_and(fingerprint))
         {
-            return Err(self.report(INVALID, DAMAGED));
+            return Err(self.invalid());
         }
         Ok(file)
     }
 
-    fn unlock<'a>(
-        &self,
-        vault: &Vault,
-        session: &'a mut Session,
-        account: &str,
-        access: KeyAccess,
-    ) -> Result<&'a Master> {
-        session.check_access(vault, account);
-        if session.master.is_none() {
-            let value = Zeroizing::new(
-                vault
-                    .raw_read(account, access)
-                    .map_err(|_| self.report(LOCKED, STORE_ERROR))?
-                    .ok_or_else(|| self.report(INVALID, DAMAGED))?,
-            );
-            let bytes = Zeroizing::new(
-                URL_SAFE_NO_PAD
-                    .decode(value.as_bytes())
-                    .map_err(|_| self.report(INVALID, DAMAGED))?,
-            );
-            if bytes.len() != 32 || format!("{PREFIX}{}", digest(&bytes)) != account {
-                return Err(self.report(INVALID, DAMAGED));
-            }
-            let stamp = vault
-                .system_stamp(account)
-                .ok_or_else(|| self.report(LOCKED, STORE_ERROR))?;
-            session.master = Some(Master {
-                account: account.to_owned(),
-                stamp,
-                bytes,
-            });
+    fn local_key(&self) -> Result<Option<Master>> {
+        #[cfg(test)]
+        if self.unavailable.load(Ordering::Acquire) {
+            return Err(self.invalid());
         }
-        session.master.as_ref().ok_or_else(|| STORE_ERROR.into())
+        private_key::read(&self.key_path)
+            .map(|bytes| bytes.map(|bytes| Master { bytes }))
+            .map_err(|_| self.invalid())
     }
 
-    fn create(&self, vault: &Vault) -> Result<File> {
-        let mut bytes = Zeroizing::new([0_u8; 32]);
+    // Recheck the opened file on every use, including a model-discovery cache hit.
+    // No cached key can outlive a permission change, deletion or replacement.
+    fn master(&self, file: &File) -> Result<Master> {
+        match self.local_key()? {
+            Some(key) if key.account() == file.account => Ok(key),
+            None if file.version == 1 => Err(self.report(MIGRATION, MIGRATE)),
+            _ => Err(self.invalid()),
+        }
+    }
+
+    fn create(&self, migrating: bool) -> Result<File> {
+        let mut key = Master {
+            bytes: Zeroizing::new([0; 32]),
+        };
         SystemRandom::new()
-            .fill(&mut *bytes)
+            .fill(key.bytes.as_mut())
             .map_err(|_| STORE_ERROR)?;
-        let account = format!("{PREFIX}{}", digest(&*bytes));
-        let value = Zeroizing::new(URL_SAFE_NO_PAD.encode(bytes.as_slice()));
-        vault
-            .raw_set(&account, &value)
-            .map_err(|_| self.report(LOCKED, STORE_ERROR))?;
+        private_key::install(&self.key_path, &key.bytes).map_err(|_| self.invalid())?;
         let file = File {
-            version: 1,
-            account,
+            version: if migrating { 1 } else { LOCAL_VERSION },
+            account: key.account(),
             items: BTreeMap::new(),
         };
-        if let Err(error) = save_json(&self.path, &file) {
-            let _ = vault.raw_remove(&file.account);
-            return Err(error);
-        }
+        save_json(&self.path, &file).map_err(|_| self.invalid())?;
         Ok(file)
     }
 
-    fn put(
-        &self,
-        vault: &Vault,
-        session: &mut Session,
-        file: &mut File,
-        id: &str,
-        secret: &str,
-    ) -> Result<()> {
-        let key = self.unlock(vault, session, &file.account, KeyAccess::Silent)?;
+    fn put(&self, file: &mut File, id: &str, secret: &str) -> Result<()> {
+        let key = self.master(file)?;
         file.items.insert(id.to_owned(), key.seal(id, secret)?);
         save_json(&self.path, file)?;
         let written = self.load()?.ok_or(DAMAGED)?;
-        if written.account != key.account
+        if written.account != file.account
             || Zeroizing::new(key.open(id, written.items.get(id).ok_or(DAMAGED)?)?).as_str()
                 != secret
         {
-            return Err(self.report(INVALID, DAMAGED));
+            return Err(self.invalid());
         }
         Ok(())
     }
@@ -260,25 +228,65 @@ impl Store {
     #[cfg(not(windows))]
     pub(super) fn codex_token(
         &self,
-        vault: &Vault,
         context: &str,
         previous: Option<&Record>,
     ) -> Result<(String, Record)> {
-        let mut session = self.lock()?;
+        let _guard = self.lock()?;
         let file = self.load()?.ok_or(STORE_ERROR)?;
-        let key = self.unlock(vault, &mut session, &file.account, KeyAccess::Silent)?;
-        let pair = if let Some(record) = previous {
-            let token = key
-                .open(context, record)
-                .map_err(|_| self.report(INVALID, DAMAGED))?;
-            (token, record.clone())
-        } else {
-            let token = format!("{}{}", super::LOCAL_PREFIX, super::random_id()?);
-            let record = key.seal(context, &token)?;
-            (token, record)
+        let key = self.master(&file)?;
+        if let Some(record) = previous {
+            let token = key.open(context, record).map_err(|_| self.invalid())?;
+            return Ok((token, record.clone()));
+        }
+        let token = format!("{}{}", super::LOCAL_PREFIX, super::random_id()?);
+        let record = key.seal(context, &token)?;
+        Ok((token, record))
+    }
+
+    // A legacy master is only copied after checking its identity and decrypting
+    // the old records. A crash after the copy is safe: the next launch verifies
+    // and reuses the existing private file without another authorization.
+    fn migrate_master(&self, vault: &Vault, file: &File, may_prompt: &mut bool) -> Result<()> {
+        if file.version != 1 || self.local_key()?.is_some() {
+            return Ok(());
+        }
+        let Some(encoded) = self.legacy_secret(vault, &file.account, may_prompt)? else {
+            return Err(self.invalid());
         };
-        drop(session);
-        Ok(pair)
+        let decoded = Zeroizing::new(
+            URL_SAFE_NO_PAD
+                .decode(encoded.as_bytes())
+                .map_err(|_| self.invalid())?,
+        );
+        let key = Master {
+            bytes: Zeroizing::new(decoded.as_slice().try_into().map_err(|_| self.invalid())?),
+        };
+        if key.account() != file.account {
+            return Err(self.invalid());
+        }
+        for (id, record) in &file.items {
+            let _verified = Zeroizing::new(key.open(id, record).map_err(|_| self.invalid())?);
+        }
+        private_key::install(&self.key_path, &key.bytes).map_err(|_| self.invalid())
+    }
+
+    fn legacy_secret(
+        &self,
+        vault: &Vault,
+        id: &str,
+        may_prompt: &mut bool,
+    ) -> Result<Option<Zeroizing<String>>> {
+        let value = match vault.raw_read(id, KeyAccess::Silent) {
+            Ok(value) => value,
+            Err(_) if *may_prompt => {
+                *may_prompt = false;
+                vault
+                    .raw_read(id, KeyAccess::Authorized)
+                    .map_err(|_| self.report(MIGRATION, MIGRATE))?
+            }
+            Err(_) => return Err(self.report(MIGRATION, MIGRATE)),
+        };
+        Ok(value.map(Zeroizing::new))
     }
 
     pub(super) fn prepare(
@@ -287,129 +295,109 @@ impl Store {
         ids: &BTreeSet<String>,
         interactive: bool,
     ) -> Result<()> {
-        let mut session = self.lock()?;
+        let _guard = self.lock()?;
         let mut file = self.load()?;
-        let access = if interactive || !session.startup_attempted {
-            KeyAccess::Authorized
-        } else {
-            KeyAccess::Silent
-        };
-        session.startup_attempted = true;
         let mut may_prompt = interactive;
         if let Some(existing) = &file {
-            // An unlock and a legacy ACL prompt must never share one click.
-            let access = if session.master.is_some() {
-                KeyAccess::Silent
-            } else {
-                may_prompt = false;
-                access
-            };
-            let key = self.unlock(vault, &mut session, &existing.account, access)?;
+            self.migrate_master(vault, existing, &mut may_prompt)?;
+            let key = self.master(existing)?;
             for (id, record) in &existing.items {
                 if ids.contains(id) {
-                    let _verified = Zeroizing::new(
-                        key.open(id, record)
-                            .map_err(|_| self.report(INVALID, DAMAGED))?,
-                    );
+                    let _verified =
+                        Zeroizing::new(key.open(id, record).map_err(|_| self.invalid())?);
                 }
             }
         }
-        let mut pending = 0;
-        for id in ids {
-            if !legacy_id(id) || file.as_ref().is_some_and(|f| f.items.contains_key(id)) {
-                continue;
-            }
-            // Old items have independent ACLs. Only an explicit migration may prompt.
-            let legacy = match vault.raw_read(id, KeyAccess::Silent) {
-                Ok(value) => value,
-                Err(_) if may_prompt => {
-                    may_prompt = false;
-                    vault
-                        .raw_read(id, KeyAccess::Authorized)
-                        .map_err(|_| self.report(MIGRATION, MIGRATE))?
-                }
-                Err(_) => {
-                    pending += 1;
+
+        // A completed local vault never probes Keychain, even for a missing ID.
+        if file.as_ref().is_none_or(|f| f.version != LOCAL_VERSION) {
+            let mut pending = 0;
+            for id in ids {
+                if !legacy_id(id) || file.as_ref().is_some_and(|f| f.items.contains_key(id)) {
                     continue;
                 }
-            };
-            let Some(value) = legacy.map(Zeroizing::new) else {
-                continue;
-            };
-            if file.is_none() {
-                file = Some(self.create(vault)?);
+                let allowed = may_prompt;
+                let value = match self.legacy_secret(vault, id, &mut may_prompt) {
+                    Ok(Some(value)) => value,
+                    Ok(None) => continue,
+                    Err(_) if !allowed => {
+                        pending += 1;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                if file.is_none() {
+                    file = Some(self.create(true)?);
+                }
+                self.put(file.as_mut().ok_or(STORE_ERROR)?, id, &value)?;
+                let _ = vault.raw_remove(id);
             }
-            self.put(
-                vault,
-                &mut session,
-                file.as_mut().ok_or(STORE_ERROR)?,
-                id,
-                &value,
-            )?;
-            let _ = vault.raw_remove(id);
+            self.pending.store(pending, Ordering::Release);
+            if pending > 0 {
+                self.issue.store(MIGRATION, Ordering::Release);
+                return if interactive {
+                    Ok(())
+                } else {
+                    Err(MIGRATE.into())
+                };
+            }
+            if let Some(mut completed) = file {
+                completed.version = LOCAL_VERSION;
+                save_json(&self.path, &completed).map_err(|_| self.invalid())?;
+            }
         }
-        self.pending.store(pending, Ordering::Release);
-        if pending > 0 {
-            self.issue.store(MIGRATION, Ordering::Release);
-            return if interactive {
-                Ok(())
-            } else {
-                Err(MIGRATE.into())
-            };
-        }
+        self.pending.store(0, Ordering::Release);
         self.issue.store(READY, Ordering::Release);
-        drop(session);
         Ok(())
     }
 
-    pub(super) fn get(&self, vault: &Vault, id: &str, access: KeyAccess) -> Result<String> {
-        let mut session = self.lock()?;
+    pub(super) fn get(&self, id: &str) -> Result<String> {
+        let _guard = self.lock()?;
         let file = self.load()?.ok_or(STORE_ERROR)?;
         let item = file.items.get(id).ok_or(STORE_ERROR)?;
-        let key = self.unlock(vault, &mut session, &file.account, access)?;
-        let result = key
+        self.master(&file)?
             .open(id, item)
-            .map_err(|_| self.report(INVALID, DAMAGED));
-        drop(session);
-        result
+            .map_err(|_| self.invalid())
     }
 
-    pub(super) fn set(&self, vault: &Vault, id: &str, value: &str) -> Result<()> {
-        let mut session = self.lock()?;
+    pub(super) fn set(&self, id: &str, value: &str) -> Result<()> {
+        let _guard = self.lock()?;
+        // An explicit save must not finalize a new vault while older entries
+        // are still waiting for the user's permission.
+        if self.issue() == Some("migration") {
+            return Err(MIGRATE.into());
+        }
         let mut file = match self.load()? {
-            Some(file) => file,
-            None => self.create(vault)?,
+            Some(file) if file.version == LOCAL_VERSION => file,
+            Some(_) => return Err(self.report(MIGRATION, MIGRATE)),
+            None => self.create(false)?,
         };
-        self.put(vault, &mut session, &mut file, id, value)
+        self.put(&mut file, id, value)
     }
 
-    pub(super) fn remove(&self, vault: &Vault, id: &str) -> Result<()> {
-        let mut session = self.lock()?;
+    pub(super) fn remove(&self, id: &str) -> Result<()> {
+        let _guard = self.lock()?;
         let Some(mut file) = self.load()? else {
             return Ok(());
         };
         if file.items.remove(id).is_some() {
-            self.unlock(vault, &mut session, &file.account, KeyAccess::Silent)?;
+            self.master(&file)?;
             save_json(&self.path, &file)?;
         }
         Ok(())
     }
 
-    pub(super) fn stamp(&self, vault: &Vault, id: &str) -> Option<String> {
-        let mut session = self.lock().ok()?;
+    pub(super) fn stamp(&self, id: &str) -> Option<String> {
+        let _guard = self.lock().ok()?;
         let file = self.load().ok()??;
         let item = file.items.get(id)?;
-        session.check_access(vault, &file.account);
-        let key = session.master.as_ref()?;
-        let value = format!(
-            "{}|{}|{}|{}",
-            key.account,
-            key.stamp,
+        self.master(&file).ok()?;
+        Some(format!(
+            "{}|{}|{}",
+            file.account,
             URL_SAFE_NO_PAD.encode(item.nonce),
             digest(item.ciphertext.as_bytes())
-        );
-        drop(session);
-        Some(value)
+        ))
     }
 }
 

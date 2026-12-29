@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[cfg(test)]
-type TestKeychain = std::sync::Arc<std::sync::Mutex<super::BTreeMap<String, (String, String)>>>;
+type TestKeychain = std::sync::Arc<std::sync::Mutex<super::BTreeMap<String, String>>>;
 
 // A replacement Manager starts a new session against the same system keychain.
 #[cfg(test)]
@@ -28,7 +28,7 @@ pub(in crate::routing) struct Vault {
     #[cfg(all(not(test), any(target_os = "macos", target_os = "windows")))]
     pub(super) service: &'static str,
     #[cfg(test)]
-    pub(in crate::routing) locked: AtomicBool,
+    pub(super) keychain_locked: AtomicBool,
     #[cfg(test)]
     pub(in crate::routing) reads: AtomicUsize,
     #[cfg(test)]
@@ -53,7 +53,7 @@ impl Vault {
             #[cfg(all(not(test), any(target_os = "macos", target_os = "windows")))]
             service: "com.aicove.turbo.routing",
             #[cfg(test)]
-            locked: AtomicBool::default(),
+            keychain_locked: AtomicBool::default(),
             #[cfg(test)]
             reads: AtomicUsize::default(),
             #[cfg(test)]
@@ -74,12 +74,16 @@ impl Vault {
     }
 
     pub(super) fn read(&self, id: &str, access: KeyAccess) -> Result<String> {
+        #[cfg(all(not(test), target_os = "macos"))]
+        let _ = access;
         #[cfg(test)]
-        if !self.locked.load(Ordering::Acquire) || matches!(access, KeyAccess::Authorized) {
+        if !self.store.unavailable.load(Ordering::Acquire)
+            || matches!(access, KeyAccess::Authorized)
+        {
             self.reads.fetch_add(1, Ordering::Relaxed);
         }
         #[cfg(any(test, target_os = "macos"))]
-        return self.store.get(self, id, access);
+        return self.store.get(id);
         #[cfg(not(any(test, target_os = "macos")))]
         self.raw_read(id, access)?
             .ok_or_else(|| STORE_ERROR.to_owned())
@@ -87,21 +91,21 @@ impl Vault {
 
     pub(in crate::routing) fn set(&self, id: &str, secret: &str) -> Result<()> {
         #[cfg(any(test, target_os = "macos"))]
-        return self.store.set(self, id, secret);
+        return self.store.set(id, secret);
         #[cfg(not(any(test, target_os = "macos")))]
         self.raw_set(id, secret)
     }
 
     pub(in crate::routing) fn remove(&self, id: &str) -> Result<()> {
         #[cfg(any(test, target_os = "macos"))]
-        return self.store.remove(self, id);
+        return self.store.remove(id);
         #[cfg(not(any(test, target_os = "macos")))]
         self.raw_remove(id)
     }
 
     pub(super) fn item_stamp(&self, id: &str) -> Option<String> {
         #[cfg(any(test, target_os = "macos"))]
-        return self.store.stamp(self, id);
+        return self.store.stamp(id);
         #[cfg(not(any(test, target_os = "macos")))]
         {
             let _ = id;
@@ -127,7 +131,7 @@ impl Vault {
         #[cfg(windows)]
         return super::windows_token::codex_token(context, previous);
         #[cfg(not(windows))]
-        self.store.codex_token(self, context, previous)
+        self.store.codex_token(context, previous)
     }
 
     pub(in crate::routing) fn migration_pending(&self) -> usize {
@@ -146,28 +150,27 @@ impl Vault {
         #[cfg(not(any(test, target_os = "macos")))]
         None
     }
-
-    pub(in crate::routing) fn clear_session(&self) {
-        #[cfg(any(test, target_os = "macos"))]
-        self.store.clear();
-    }
 }
 
 #[cfg(test)]
 impl Vault {
+    pub(in crate::routing) fn set_unavailable(&self, unavailable: bool) {
+        self.store.unavailable.store(unavailable, Ordering::Release);
+    }
+
     pub(super) fn raw_set(&self, id: &str, secret: &str) -> Result<()> {
-        if self.locked.load(Ordering::Acquire) {
+        if self.keychain_locked.load(Ordering::Acquire) {
             return Err(STORE_ERROR.into());
         }
         self.entries
             .lock()
             .map_err(|_| STORE_ERROR)?
-            .insert(id.to_owned(), (super::random_id()?, secret.to_owned()));
+            .insert(id.to_owned(), secret.to_owned());
         Ok(())
     }
     pub(super) fn raw_read(&self, id: &str, access: KeyAccess) -> Result<Option<String>> {
         self.system_reads.fetch_add(1, Ordering::Relaxed);
-        if self.locked.load(Ordering::Acquire) {
+        if self.keychain_locked.load(Ordering::Acquire) {
             return Err(STORE_ERROR.into());
         }
         let entry = self
@@ -175,7 +178,7 @@ impl Vault {
             .lock()
             .map_err(|_| STORE_ERROR)?
             .get(id)
-            .map(|(_, s)| s.clone());
+            .cloned();
         if entry.is_some()
             && self
                 .requires_permission
@@ -204,12 +207,9 @@ impl Vault {
     fn entry(&self, id: &str) -> Result<keyring::Entry> {
         keyring::Entry::new(self.service, id).map_err(|_| STORE_ERROR.to_owned())
     }
+    #[cfg(target_os = "windows")]
     pub(super) fn raw_set(&self, id: &str, secret: &str) -> Result<()> {
         let entry = self.entry(id)?;
-        #[cfg(target_os = "macos")]
-        return super::keychain::silently(|| entry.set_password(secret).ok())
-            .ok_or_else(|| STORE_ERROR.into());
-        #[cfg(target_os = "windows")]
         entry
             .set_password(secret)
             .map_err(|_| STORE_ERROR.to_owned())

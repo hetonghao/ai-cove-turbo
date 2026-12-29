@@ -240,7 +240,13 @@ impl Registry {
         if self.local_source(agent).as_ref() != Some(&source) {
             return Err("Turbo 密钥已更改，请重新请求。");
         }
-        headers.map_err(|_| "Turbo 无法读取已保存的密钥，请检查系统凭据库。")
+        headers.map_err(|_| {
+            if cfg!(target_os = "macos") {
+                "Turbo 无法读取已保存的密钥，请检查本机密钥文件。"
+            } else {
+                "Turbo 无法读取已保存的密钥，请检查系统凭据库。"
+            }
+        })
     }
 
     pub(crate) fn find(&self, id: &str) -> Option<Arc<Binding>> {

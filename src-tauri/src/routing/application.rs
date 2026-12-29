@@ -83,6 +83,8 @@ pub(crate) struct TargetStatus {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct State {
     pub(super) catalog: Catalog,
+    #[cfg(target_os = "macos")]
+    private_key_file: bool,
     vault_issue: Option<&'static str>,
     migration_pending: usize,
     global_key: bool,
@@ -317,7 +319,12 @@ impl Manager {
             if self.registry.locked(id) {
                 self.problems.insert(
                     id.clone(),
-                    "系统凭据不可用或已变化，接入暂停。解锁后重试或重新设置密钥".into(),
+                    if cfg!(target_os = "macos") {
+                        "本机密钥不可用或已变化，接入暂停。请检查密钥文件后重试。"
+                    } else {
+                        "系统凭据不可用或已变化，接入暂停。解锁后重试或重新设置密钥"
+                    }
+                    .into(),
                 );
             }
             if self.registry.find(id).is_some() && r.files.iter().any(|file| !file.matches_disk()) {
@@ -417,6 +424,8 @@ impl Manager {
         });
         State {
             catalog,
+            #[cfg(target_os = "macos")]
+            private_key_file: true,
             vault_issue: self.vault_issue(),
             migration_pending: self.vault.migration_pending(),
             global_key,
@@ -1040,9 +1049,7 @@ impl Manager {
         self.vault.reads.load(std::sync::atomic::Ordering::Relaxed)
     }
     pub(super) fn set_store_locked(&self, locked: bool) {
-        self.vault
-            .locked
-            .store(locked, std::sync::atomic::Ordering::Release);
+        self.vault.set_unavailable(locked);
     }
     pub(crate) fn point_to_fixture(
         &mut self,

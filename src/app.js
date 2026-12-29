@@ -1030,7 +1030,9 @@
     if (state.vaultIssue) {
       return {
         title: state.vaultIssue === "migration" ? "旧版密钥等待迁移" : "密钥需要处理",
-        message: "请前往配置页处理钥匙串授权，再继续会话。",
+        message: state.vaultIssue === "migration"
+          ? "请在配置页完成旧版密钥迁移，再继续会话。"
+          : "请在配置页检查本机密钥文件，再继续会话。",
         action: "open-config",
         label: "查看配置",
       };

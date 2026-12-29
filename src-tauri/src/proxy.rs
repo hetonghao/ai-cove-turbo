@@ -1422,7 +1422,11 @@ async fn proxy_request(
         let Ok(headers) = binding.authorize().await else {
             return json_error(
                 StatusCode::UNAUTHORIZED,
-                "Turbo 无法读取已保存的密钥，请检查智能体专属密钥、全局密钥和系统凭据库。",
+                if cfg!(target_os = "macos") {
+                    "Turbo 无法读取已保存的密钥，请检查智能体专属密钥、全局密钥和本机密钥文件。"
+                } else {
+                    "Turbo 无法读取已保存的密钥，请检查智能体专属密钥、全局密钥和系统凭据库。"
+                },
             );
         };
         request.headers_mut().extend(headers);

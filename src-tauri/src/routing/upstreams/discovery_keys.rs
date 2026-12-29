@@ -71,105 +71,13 @@ impl DiscoveryKeys {
     }
 }
 
-impl Vault {
-    #[cfg(test)]
-    pub(super) fn system_stamp(&self, id: &str) -> Option<String> {
-        if self.locked.load(std::sync::atomic::Ordering::Acquire) {
-            return None;
-        }
-        self.entries
-            .lock()
-            .ok()?
-            .get(id)
-            .map(|(stamp, _)| stamp.clone())
-    }
-
-    #[cfg(all(not(test), target_os = "macos"))]
-    pub(super) fn system_stamp(&self, id: &str) -> Option<String> {
-        super::keychain::silently(|| self.keychain_stamp(id))
-    }
-
-    #[cfg(all(not(test), target_os = "macos"))]
-    fn keychain_stamp(&self, id: &str) -> Option<String> {
-        use core_foundation::base::TCFType;
-        use security_framework::{
-            item::{ItemClass, ItemSearchOptions, SearchResult},
-            os::macos::keychain::{SecKeychain, SecPreferencesDomain},
-        };
-
-        // keyring's apple-native backend uses the user's default file keychain.
-        // Query only status and attributes here, never password data or an unlock.
-        unsafe extern "C" {
-            fn SecKeychainGetStatus(keychain: *const std::ffi::c_void, status: *mut u32) -> i32;
-        }
-        const UNLOCKED_AND_READABLE: u32 = 1 | 2;
-        let keychain = SecKeychain::default_for_domain(SecPreferencesDomain::User).ok()?;
-        let mut status = 0;
-        // SAFETY: the keychain is alive across the call and status is a writable UInt32.
-        let result = unsafe { SecKeychainGetStatus(keychain.as_CFTypeRef(), &raw mut status) };
-        if result != 0 || status & UNLOCKED_AND_READABLE != UNLOCKED_AND_READABLE {
-            return None;
-        }
-        let items = ItemSearchOptions::new()
-            .keychains(&[keychain])
-            .class(ItemClass::generic_password())
-            .service(self.service)
-            .account(id)
-            .load_attributes(true)
-            .skip_authenticated_items(true)
-            .search()
-            .ok()?;
-        let [SearchResult::Dict(attributes)] = items.as_slice() else {
-            return None;
-        };
-        item_dates(attributes)
-    }
-}
-
-// CFDate descriptions can include object addresses. Compare the values themselves.
-#[cfg(target_os = "macos")]
-fn item_dates(attributes: &core_foundation::dictionary::CFDictionary) -> Option<String> {
-    use core_foundation::{
-        base::{CFType, TCFType},
-        date::CFDate,
-        string::CFString,
-    };
-    let date = |name: &str| {
-        let key = CFString::new(name);
-        let raw = attributes.find(key.as_CFTypeRef())?;
-        // SAFETY: the Security framework returns CF objects owned by this live dictionary.
-        let value = unsafe { CFType::wrap_under_get_rule(*raw) };
-        let time = value.downcast::<CFDate>()?.abs_time();
-        time.is_finite().then_some(time.to_bits())
-    };
-    // kSecAttrCreationDate and kSecAttrModificationDate of the file-keychain item.
-    Some(format!("{}|{}", date("cdat")?, date("mdat")?))
-}
-
 #[cfg(test)]
 mod tests {
     use super::{DiscoveryKeys, KeyAccess, Result, Vault};
     use crate::routing::upstreams::{PRESET, Upstreams};
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn discovery_item_dates_use_values_across_independent_native_dictionaries() {
-        use core_foundation::{date::CFDate, dictionary::CFDictionary, string::CFString};
-        let dates = |modified| {
-            CFDictionary::from_CFType_pairs(&[
-                (CFString::new("cdat"), CFDate::new(42.0)),
-                (CFString::new("mdat"), CFDate::new(modified)),
-            ])
-            .into_untyped()
-        };
-        let first = dates(123.25);
-        assert!(super::item_dates(&first).is_some());
-        assert_eq!(super::item_dates(&first), super::item_dates(&dates(123.25)));
-        assert_ne!(super::item_dates(&first), super::item_dates(&dates(123.5)));
-    }
-
-    #[test]
-    fn discovery_rechecks_the_system_item_without_reading_its_secret() -> Result<()> {
+    fn discovery_rechecks_the_encrypted_item_before_reusing_a_cached_secret() -> Result<()> {
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
         let path = dir.path().join("upstreams.json");
         let vault = Vault::new(dir.path());

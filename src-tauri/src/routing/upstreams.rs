@@ -13,6 +13,9 @@ mod keychain;
 
 pub(crate) const PRESET: &str = "ai-cove";
 pub(crate) const LOCAL_PREFIX: &str = "turbo_local_";
+#[cfg(target_os = "macos")]
+const STORE_ERROR: &str = "本机密钥不可用，请在配置页检查密钥文件后重试。";
+#[cfg(not(target_os = "macos"))]
 const STORE_ERROR: &str = "系统凭据库不可用，已停止该绑定。请解锁后重试";
 
 pub(super) fn random_id() -> Result<String> {

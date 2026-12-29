@@ -80,6 +80,7 @@ export function install(mode) {
   const routing = {
     catalog,
     agents,
+    privateKeyFile: mode === "vault" || mode === "setup",
     targets: [],
     problems: {},
     endpoint: "http://127.0.0.1:44175",
@@ -189,7 +190,7 @@ export function install(mode) {
   const status = {};
   if (mode === "vault") {
     routing.vaultIssue = "migration";
-    routing.migrationPending = 2;
+    routing.migrationPending = 0;
     routing.endpoint = null;
     Object.assign(status, { serviceHealthy: false, vaultIssue: "migration" });
     window.agentTest.status = status;
@@ -344,6 +345,10 @@ export function install(mode) {
         if (command === "get_skills") return { skills: [], catalogState: "fresh" };
         if (command === "unlock_routing_vault") {
           if (window.agentTest.deny) throw Error("已取消钥匙串授权");
+          if (routing.vaultIssue === "migration" && routing.migrationPending === 0) {
+            routing.migrationPending = 2;
+            return;
+          }
           if (routing.vaultIssue === "migration" && --routing.migrationPending > 0) return;
           routing.endpoint = "http://127.0.0.1:44175";
           routing.vaultIssue = null;
@@ -582,32 +587,46 @@ export async function exercise(page, mode, snap) {
     const panel = page.locator("[data-vault-access]");
     const calls = () => page.evaluate(() => window.agentTest.calls.filter((c) => c === "unlock_routing_vault").length);
     await panel.getByText("迁移旧版密钥").waitFor();
+    await panel.getByText(/迁移旧版主密钥/).waitFor();
     await noOverflow();
     await snap("migration");
     assert.equal(await calls(), 0);
-    await panel.getByText(/还剩 2 项/).waitFor();
-    await button("授权迁移一项").click();
+    await button("授权迁移").click();
     await page.getByText("已取消钥匙串授权").waitFor();
     await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
     assert.equal(await calls(), 1);
     await page.evaluate(() => { window.agentTest.deny = false; });
-    await button("授权迁移一项").click();
-    await panel.getByText(/还剩 1 项/).waitFor();
+    await button("授权迁移").click();
+    await panel.getByText(/还有 2 项/).waitFor();
     assert.equal(await calls(), 2);
+    await button("授权迁移一项").click();
+    await panel.getByText(/还有 1 项/).waitFor();
+    assert.equal(await calls(), 3);
     await button("授权迁移一项").click();
     await panel.waitFor({ state: "hidden" });
     await page.evaluate(() => {
-      window.agentTest.status.vaultIssue = "locked";
-      window.agentTest.routing.vaultIssue = "locked";
+      window.agentTest.status.vaultIssue = "invalid";
+      window.agentTest.routing.vaultIssue = "invalid";
       document.dispatchEvent(new Event("visibilitychange"));
     });
-    await button("解锁密钥").waitFor();
+    await button("重试读取").waitFor();
+    assert.doesNotMatch(await panel.innerText(), /钥匙串|解锁|授权/);
     await noOverflow();
-    await snap("unlock");
-    assert.equal(await calls(), 3);
-    await button("解锁密钥").click();
-    await panel.waitFor({ state: "hidden" });
+    await snap("invalid");
     assert.equal(await calls(), 4);
+    await button("重试读取").click();
+    await panel.waitFor({ state: "hidden" });
+    assert.equal(await calls(), 5);
+    await page.locator('[data-config-view="catalog"][role=tab]').click();
+    await page.evaluate(() => { window.agentTest.requiresAccess = true; });
+    await button("从上游发现").click();
+    await dialog.getByText("未能读取全局密钥。").waitFor();
+    assert.doesNotMatch(await dialog.innerText(), /钥匙串|授权读取|解锁/);
+    await page.evaluate(() => { window.agentTest.requiresAccess = false; });
+    await button("重试读取").click();
+    await dialog.locator("[data-found] .rt-pick").first().waitFor();
+    assert.equal(await page.evaluate(() => window.agentTest.authorizations), undefined);
+    assert.equal(await calls(), 5);
     return;
   }
   if (mode === "efforts") {
@@ -1050,6 +1069,7 @@ export async function exercise(page, mode, snap) {
   if (mode === "setup") {
     const setup = page.locator("[data-cove-setup]");
     await setup.waitFor();
+    assert.match(await setup.innerText(), /同一 macOS 用户下的程序可能读取主密钥/);
     assert.equal(await page.locator("[data-config-view-panel]:visible").count(), 0);
     await noOverflow();
     await snap("first-run");
