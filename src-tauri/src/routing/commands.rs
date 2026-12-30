@@ -43,7 +43,7 @@ pub(crate) async fn save_visible_agents(
     runtime
         .with_routing(move |m| {
             m.save_visible_agents(&visible)?;
-            m.rescan();
+            m.detect_agents();
             Ok(())
         })
         .await

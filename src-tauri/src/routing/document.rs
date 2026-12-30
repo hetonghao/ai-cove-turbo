@@ -2,7 +2,9 @@
 mod arrays;
 mod yaml;
 use super::{
-    Result, digest,
+    Agent, Result,
+    adapters::Selection,
+    digest,
     transaction::{Plan, read_current},
     upstreams::{Vault, random_id},
 };
@@ -165,6 +167,58 @@ impl Ownership {
         self.fields
             .iter()
             .all(|f| doc.matches_field(&f.path, &f.written))
+    }
+
+    pub(super) fn refresh(&mut self, selection: &mut Selection) -> bool {
+        self.fields.is_empty()
+            || Document::load(&self.path, self.kind).is_ok_and(|doc| {
+                self.matches_document(&doc) || self.follow_codex_defaults(&doc, selection)
+            })
+    }
+
+    // Codex writes its active model and effort back to config.toml. Yield these
+    // preferences together without changing the models allowed by the binding.
+    pub(super) fn follow_codex_defaults(
+        &mut self,
+        doc: &Document,
+        selection: &mut Selection,
+    ) -> bool {
+        if self.kind != Kind::Toml || selection.native || selection.agent != Agent::Codex {
+            return false;
+        }
+        let Some(name) = doc.value.get("model").and_then(Value::as_str) else {
+            return false;
+        };
+        let Some(model) = selection.models.iter().find(|m| m.raw_model_id == name) else {
+            return false;
+        };
+        let preference = |field: &OwnedField| matches!(field.path.as_slice(), [key] if key == "model" || key == "model_reasoning_effort");
+        let mut changed = false;
+        for field in &self.fields {
+            if doc.matches_field(&field.path, &field.written) {
+                continue;
+            }
+            if !preference(field) {
+                return false;
+            }
+            if field.path == ["model_reasoning_effort"]
+                && !doc
+                    .value
+                    .get("model_reasoning_effort")
+                    .and_then(Value::as_str)
+                    .is_some_and(|effort| {
+                        model.reasoning_levels.iter().any(|level| level == effort)
+                    })
+            {
+                return false;
+            }
+            changed = true;
+        }
+        if changed {
+            self.fields.retain(|field| !preference(field));
+            selection.default_id = None;
+        }
+        changed
     }
 
     // An external manager may have already restored one or both providers.

@@ -463,6 +463,20 @@ experimental_bearer_token = "PROXY_MANAGED"
             .body(r#"{"model":"writer","input":"fixture"}"#)
             .send()
     };
+    app.set_key(Some(Agent::Codex), Some("sk-codex-saved"))?;
+    assert_eq!(retry().await?.status(), StatusCode::OK, "save same key");
+    app.connect_existing(Agent::Codex, true)?;
+    assert_eq!(retry().await?.status(), StatusCode::OK, "repeat takeover");
+    app.set_store_locked(true);
+    assert_eq!(retry().await?.status(), StatusCode::UNAUTHORIZED);
+    app.set_store_locked(false);
+    app.refresh();
+    let blocked = retry().await?;
+    assert_eq!(blocked.status(), StatusCode::UNAUTHORIZED);
+    let message = blocked.text().await?;
+    assert!(message.contains("本机接入验证失败") && !message.contains(cached_token));
+    app.rescan();
+    assert_eq!(retry().await?.status(), StatusCode::OK, "explicit rescan");
     let restart = app.registry.transition();
     app.shutdown()?;
     assert_eq!(retry().await?.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -497,6 +511,7 @@ experimental_bearer_token = "PROXY_MANAGED"
     }
     assert!(!fs::read_to_string(&path)?.contains("sk-codex-saved"));
     app.disconnect(Agent::Codex)?;
+    app.rescan();
     assert_eq!(retry().await?.status(), StatusCode::UNAUTHORIZED);
     app.shutdown()?;
     assert_eq!(read()?, original);

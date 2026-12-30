@@ -2194,8 +2194,44 @@ test("HTTP 502 记录显示协议、网络异常和可访问排查提示", async
   assert.match(requestStream.innerHTML, /aria-describedby="request-detail-6"/);
   assert.match(requestStream.innerHTML, /id="request-detail-6" role="tooltip"><strong>请求详情<\/strong>/);
   assert.match(requestStream.innerHTML, /<dt>模型<\/dt><dd>—<\/dd>/);
-  assert.match(requestStream.innerHTML, /<dt>异常<\/dt><dd>请求未能连接到 AI Cove 上游，疑似当前网络或代理异常。<br>请尝试切换手机热点排查，如果无法定位请联管理员。<br>诊断阶段：TCP 建连<\/dd>/);
+  assert.match(requestStream.innerHTML, /<dt>异常<\/dt><dd>TCP 连接失败。Turbo 在本机记录了 502。<br>可切换网络排查。如果问题持续，请联系管理员。<\/dd>/);
   assert.doesNotMatch(requestStream.innerHTML, /压缩 HTTP · 失败/);
+});
+
+test("自动压缩 HTTP 在传输中断时区分本机 502 和上游返回的 502", async () => {
+  const base = {
+    status: 502, result: "error", path: "/v1/responses", transport: "HTTP",
+    route: "hybridCapabilityHttp", compressed: true, rawBytes: 634010, sentBytes: 177951,
+  };
+  const cases = [
+    { failureStage: "write", failureReason: "upstream request failed (stage=write)" },
+    { failureStage: "reset", failureReason: "上游请求失败（502）" },
+    { failureStage: "upstreamHttp", route: "directHttp", failureReason: "HTTP upstream returned status 502 Bad Gateway" },
+    { failureStage: "upstreamHttp", failureReason: "上游请求失败（502）" },
+    { failureReason: "upstream request failed (stage=write)" },
+    { failureReason: "HTTP upstream returned status 502 Bad Gateway" },
+    { route: "directHttp", compressed: undefined },
+    { transport: undefined, compressed: undefined, failureReason: "HTTP stream ended before terminal response event" },
+  ];
+  const { requestStream } = await liveTailHarness({
+    recentRequests: cases.map((item, index) => ({ ...base, ...item, id: index + 1, timestampMs: 1000 + index })),
+  });
+  const rows = requestStream.innerHTML.match(/<tr\b.*?<\/tr>/g) ?? [];
+  assert.equal(rows.length, cases.length);
+  for (const index of [0, 1, 4]) {
+    assert.match(rows[index], /压缩 HTTP · 网络异常.*自动 → 压缩 HTTP.*请求体已压缩。.*Turbo 在本机记录了 502。/);
+    assert.doesNotMatch(rows[index], /上游返回状态码|上游原因|本地压缩失败|未发送|stage=/);
+  }
+  assert.match(rows[0], /发送请求或等待响应时出错/);
+  assert.match(rows[1], /连接重置或提前关闭/);
+  for (const index of [2, 3, 5]) {
+    assert.match(rows[index], /上游返回状态码 502/);
+    assert.doesNotMatch(rows[index], /网络异常|在本机记录/);
+  }
+  assert.match(rows[6], /无法确认 502 的来源/);
+  assert.doesNotMatch(rows[6], /网络异常|上游返回状态码/);
+  assert.match(rows[7], /网络异常.*读取响应时出错/);
+  assert.doesNotMatch(rows[7], /上游返回状态码|请求体已压缩/);
 });
 
 test("首批 HTTP 状态在请求列表中显示可执行的通用提示", async () => {

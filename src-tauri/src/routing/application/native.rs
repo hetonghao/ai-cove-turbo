@@ -97,6 +97,15 @@ impl Manager {
         })
     }
     pub(crate) fn rescan(&mut self) {
+        if self.registry.locked(&Agent::Codex.native_id())
+            && let Err(error) = self.retry_locked_bindings(Some(Agent::Codex))
+        {
+            self.problems.insert(Agent::Codex.native_id(), error);
+        }
+        self.detect_agents();
+    }
+
+    pub(crate) fn detect_agents(&mut self) {
         if self.problems.contains_key("references") {
             self.recover();
             self.resume();
@@ -298,6 +307,27 @@ impl Manager {
         let replace = self.manages_key_field(agent) && source.credential_version.is_some();
         // Codex can also use the shared listener with the global key.
         if agent == Agent::Codex && legacy_codex && !replace {
+            return Ok(true);
+        }
+        if agent == Agent::Codex
+            && replace
+            && let Some(current) = self.registry.find(&agent.native_id())
+            && current.native
+            && current.source == source
+            && current.websockets == self.websockets
+            && let Some(receipt) = self.targets.get(&current.target_id)
+            && receipt.version == current.version
+            && source.credential_version.as_ref() == Some(&receipt.credential_version)
+            && info.links.iter().all(|link| {
+                receipt
+                    .files
+                    .iter()
+                    .any(|file| file.path == link.file && file.keys().any(|key| key == link.field))
+            })
+            && current.matches_auth(&source.headers(&self.vault)?)
+        {
+            // docs() already verified the managed fields. Keep the running client's
+            // token and continuation history when reconnecting the same provider.
             return Ok(true);
         }
         self.install_native(agent, docs, info, replace)?;

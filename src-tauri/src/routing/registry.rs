@@ -75,6 +75,9 @@ impl Binding {
             .next()
             .map_or_else(String::new, |value| digest(value.as_bytes()))
     }
+    pub(super) fn matches_auth(&self, headers: &HeaderMap) -> bool {
+        Self::authentication_digest(headers) == self.credential_digest
+    }
     pub(crate) async fn authorize(self: &Arc<Self>) -> Result<HeaderMap, ()> {
         if !self.active.load(Ordering::Acquire) {
             return Err(());
@@ -83,7 +86,7 @@ impl Binding {
         let result =
             tokio::task::spawn_blocking(move || binding.source.headers(&binding.vault)).await;
         if let Ok(Ok(headers)) = result
-            && Self::authentication_digest(&headers) == self.credential_digest
+            && self.matches_auth(&headers)
             && self.active.load(Ordering::Acquire)
         {
             return Ok(headers);
@@ -285,9 +288,10 @@ impl Registry {
             return false;
         };
         if binding.version != version
-            || !binding.source.headers(&binding.vault).is_ok_and(|headers| {
-                Binding::authentication_digest(&headers) == binding.credential_digest
-            })
+            || !binding
+                .source
+                .headers(&binding.vault)
+                .is_ok_and(|headers| binding.matches_auth(&headers))
         {
             return false;
         }

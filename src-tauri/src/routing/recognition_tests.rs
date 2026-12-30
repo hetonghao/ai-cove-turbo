@@ -1446,6 +1446,142 @@ experimental_bearer_token = "PROXY_MANAGED"
 }
 
 #[test]
+fn codex_native_model_change_keeps_the_cached_credential_across_restart() -> Result<()> {
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let home = tmp.path();
+    let file = ".codex/config.toml";
+    write(
+        home,
+        file,
+        "model_provider='mine'\nmodel='writer'\n[model_providers.mine]\nbase_url='https://api.ai-cove.com/v1'\nwire_api='responses'\n",
+    )?;
+    let mut app = prepared(home)?;
+    app.set_key(Some(Agent::Codex), Some("sk-native-fixture"))?;
+    app.auto_connect(false, false);
+    let doc = Agent::Codex.native_documents(home, false)?.remove(0);
+    let cached = field(
+        &doc.value,
+        "/model_providers/mine/experimental_bearer_token",
+    )?
+    .as_str()
+    .ok_or("token")?;
+    let managed = fs::read_to_string(home.join(file)).map_err(|e| e.to_string())?;
+    write(home, file, &managed.replace("writer", "reviewer"))?;
+    app.shutdown()?;
+    app.listen("http://127.0.0.1:34910/v1");
+    app.recover();
+    app.auto_connect(false, false);
+    let binding = app
+        .registry
+        .find(&Agent::Codex.native_id())
+        .ok_or("binding")?;
+    assert!(
+        binding.accepts(cached),
+        "native model is not an access restriction"
+    );
+    app.shutdown()
+}
+
+#[test]
+fn codex_assigned_model_switch_keeps_auth_but_not_foreign_edits() -> Result<()> {
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let home = tmp.path();
+    let mut app = prepared(home)?;
+    let mut book = app.state().catalog;
+    for row in &mut book.models {
+        row.api_format = Some(super::super::ApiFormat::OpenAiResponses);
+        row.reasoning_levels = vec!["low".into(), "high".into()];
+        row.reasoning = Some("high".into());
+    }
+    app.save_candidates(book.revision, book.models)?;
+    let mut request = choose(&app, Agent::Codex)?;
+    request.default_id = request.model_ids.first().cloned();
+    let preview = app.preview(&request)?;
+    let id = app.apply(&preview.ticket)?;
+    let original = app.registry.find(&id).ok_or("binding")?;
+    let file = ".codex/config.toml";
+    let managed = fs::read_to_string(home.join(file)).map_err(|e| e.to_string())?;
+    let switched = managed.replace("writer", "reviewer").replace("high", "low");
+    assert_ne!(managed, switched);
+    write(home, file, &switched)?;
+    app.refresh();
+    assert_eq!(
+        app.registry
+            .find(&id)
+            .ok_or("Codex switch revoked the binding")?
+            .version,
+        original.version
+    );
+    assert!(original.allows("reviewer", super::super::ApiFormat::OpenAiResponses));
+    assert!(!original.allows("foreign", super::super::ApiFormat::OpenAiResponses));
+    assert_eq!(
+        fs::read_to_string(home.join(file)).map_err(|e| e.to_string())?,
+        switched
+    );
+    app.set_key(None, Some("fake-upstream-secret"))?;
+    assert_eq!(
+        app.registry
+            .find(&id)
+            .ok_or("same global key revoked the binding")?
+            .version,
+        original.version
+    );
+    app.shutdown()?;
+    app.listen("http://127.0.0.1:34910/v1");
+    app.recover();
+    app.resume();
+    let current = fs::read_to_string(home.join(file)).map_err(|e| e.to_string())?;
+    assert!(app.registry.find(&id).is_some());
+    assert!(current.contains("reviewer") && current.contains("low"));
+    write(
+        home,
+        file,
+        &current.replace("127.0.0.1", "external.example"),
+    )?;
+    app.refresh();
+    assert!(app.registry.find(&id).is_none());
+    Ok(())
+}
+
+#[test]
+fn codex_rejects_unassigned_defaults_and_changes_of_credential_scope() -> Result<()> {
+    for edit in [
+        "foreign-model",
+        "different-owner",
+        "rotated-key",
+        "revoked-key",
+    ] {
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let home = tmp.path();
+        let mut app = prepared(home)?;
+        let mut request = choose(&app, Agent::Codex)?;
+        request.model_ids.truncate(1);
+        request.default_id = request.model_ids.first().cloned();
+        let preview = app.preview(&request)?;
+        let id = app.apply(&preview.ticket)?;
+        let binding = app.registry.find(&id).ok_or("binding")?;
+        match edit {
+            "foreign-model" => {
+                let path = ".codex/config.toml";
+                let config = fs::read_to_string(home.join(path)).map_err(|e| e.to_string())?;
+                write(home, path, &config.replace("writer", "foreign"))?;
+            }
+            "different-owner" => app.set_key(Some(Agent::Codex), Some("fake-upstream-secret"))?,
+            "rotated-key" => app.set_key(None, Some("replacement-fixture"))?,
+            _ => app.set_key(None, None)?,
+        }
+        app.refresh();
+        app.rescan();
+        assert!(app.registry.find(&id).is_none(), "{edit}");
+        assert!(
+            !binding.allows("writer", super::super::ApiFormat::OpenAiResponses),
+            "{edit}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn stale_codex_receipt_preserves_external_custom_and_recovers_only_complete_pairs() -> Result<()> {
     let original = r#"model_provider = "ai-cove"
 model = "writer"

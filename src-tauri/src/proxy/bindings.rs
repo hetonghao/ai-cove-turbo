@@ -6,7 +6,10 @@ use crate::routing::{ApiFormat, LOCAL_PREFIX};
 use std::sync::Arc;
 
 pub(super) type Rejection = (StatusCode, &'static str);
-const AUTH_ERROR: Rejection = (StatusCode::UNAUTHORIZED, "Invalid or expired Turbo binding");
+const AUTH_ERROR: Rejection = (
+    StatusCode::UNAUTHORIZED,
+    "Invalid or expired Turbo binding. 本机接入验证失败。请在 Turbo「配置 → 智能体」中检查接入状态，确认已接管后重启对应客户端。",
+);
 const WRONG_ENDPOINT: Rejection = (
     StatusCode::BAD_REQUEST,
     "Model is not assigned to this API endpoint",

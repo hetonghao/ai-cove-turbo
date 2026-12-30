@@ -34,17 +34,15 @@
     useResponsesLite: false,
     preferWebsockets: false,
   });
-  const NETWORK_ERROR_MESSAGE = "请求未能连接到 AI Cove 上游，疑似当前网络或代理异常。\n请尝试切换手机热点排查，如果无法定位请联管理员。";
   const NETWORK_FAILURE_STAGE_LABELS = Object.freeze({
-    dns: "DNS 解析",
-    tls: "TLS 握手",
-    connect: "TCP 建连",
-    write: "请求写入",
-    read: "响应读取",
+    dns: "DNS 解析失败",
+    tls: "TLS 握手失败",
+    connect: "TCP 连接失败",
+    write: "发送请求或等待响应时出错",
+    read: "读取响应时出错",
     timeout: "请求超时",
-    reset: "连接重置",
-    upstreamHttp: "上游 HTTP",
-    unknown: "未知网络阶段",
+    reset: "连接重置或提前关闭",
+    unknown: "与上游的通信未能完成",
   });
   const IMAGE_RESULT_LABELS = {
     policy: "按策略保留", threshold: "低于阈值", preserve: "保留原图", notSmaller: "原图更小",
@@ -634,11 +632,18 @@
     return totalRequests() > 0 || Number(state.websocketHandshakes) > 0;
   }
 
-  function isNetworkIssue(request) {
-    return request?.path === "/v1/responses"
-      && request?.route === "directHttp"
-      && request?.result === "error"
-      && Number(request?.status) === 502;
+  function isHttp502(request) {
+    return request?.result === "error" && Number(request.status) === 502
+      && (request.transport === "HTTP" || (!request.transport && request.route?.endsWith("Http")));
+  }
+
+  function httpFailureStage(request) {
+    if (request.failureStage) return request.failureStage;
+    // Older records may have only Turbo's diagnostic string.
+    const reason = String(request.failureReason ?? "").trim();
+    if (reason.startsWith("HTTP upstream returned status ")) return "upstreamHttp";
+    if (reason === "HTTP response stream failed" || reason === "HTTP stream ended before terminal response event") return "read";
+    return /^upstream request failed \(stage=(\w+)\)$/.exec(reason)?.[1];
   }
 
   function isLocalCompressionFailure(request) {
@@ -662,14 +667,18 @@
     if (isLocalBodyReadFailure(request)) return request.status === 499 ? "本地接收中断" : "本地读取失败";
     if (unconfirmedLegacyResponse(request)) return "结果未确认";
     if (isLocalCompressionFailure(request)) return "本地压缩失败";
-    if (isNetworkIssue(request)) return "网络异常";
+    if (isHttp502(request) && Object.hasOwn(NETWORK_FAILURE_STAGE_LABELS, httpFailureStage(request))) return "网络异常";
     return REQUEST_FAILURE_LABELS[Number(request?.status)] ?? "请求失败";
   }
 
   function requestFailureDetail(request, { releaseRebuild = false, recovering = false } = {}) {
-    if (isNetworkIssue(request)) {
-      const stage = NETWORK_FAILURE_STAGE_LABELS[String(request?.failureStage ?? "").trim()];
-      return stage ? `${NETWORK_ERROR_MESSAGE}\n诊断阶段：${stage}` : NETWORK_ERROR_MESSAGE;
+    if (isHttp502(request)) {
+      const stage = httpFailureStage(request);
+      if (Object.hasOwn(NETWORK_FAILURE_STAGE_LABELS, stage)) {
+        const compression = request.compressed === true ? "请求体已压缩。" : "";
+        return `${compression}${NETWORK_FAILURE_STAGE_LABELS[stage]}。Turbo 在本机记录了 502。\n可切换网络排查。如果问题持续，请联系管理员。`;
+      }
+      if (stage !== "upstreamHttp") return "这条记录无法确认 502 的来源。";
     }
     const reason = String(request?.failureReason ?? "").trim();
     if (isLocalBodyReadFailure(request)) {
@@ -1114,11 +1123,11 @@
     }
     if (state.websocketEnabled && state.codexState === "active" && !noUpstreamWebsocketModels()) {
       const latestResponse = responses.at(-1);
-      const directHttp = responses.filter((request) => request.route === "directHttp" && request.status !== 401 && !isNetworkIssue(request));
+      const directHttp = responses.filter((request) => request.route === "directHttp" && request.status !== 401 && !isHttp502(request));
       const timestamps = directHttp.map((request) => Number(request.timestampMs));
       const sustained = directHttp.length >= HTTP_DEGRADATION_MIN_REQUESTS
         && latestResponse?.route === "directHttp"
-        && !isNetworkIssue(latestResponse)
+        && !isHttp502(latestResponse)
         && directHttp.length / responses.length >= 0.8
         && Math.max(...timestamps) - Math.min(...timestamps) >= HTTP_DEGRADATION_MIN_SPAN_MS;
       if (sustained) {
@@ -2866,11 +2875,14 @@
     const row = trigger.closest?.("[data-candidate]");
     const triggerBounds = activeNetworkTooltip?.request ? activeNetworkTooltip.anchor : trigger.getBoundingClientRect();
     const viewportMargin = 16;
-    if (activeNetworkTooltip?.transportCell) {
+    const sideSpace = Math.max(triggerBounds.left, window.innerWidth - triggerBounds.right) - viewportMargin;
+    // Keyboard focus can scroll the table after WebKit measures the cell.
+    if (activeNetworkTooltip?.transportCell && triggerBounds.left >= 0 &&
+        triggerBounds.right <= window.innerWidth && sideSpace >= 280) {
       const cell = activeNetworkTooltip.anchor;
       const leftSpace = cell.left - viewportMargin;
       const rightSpace = window.innerWidth - cell.right - viewportMargin;
-      tooltip.style.setProperty("--transport-detail-space", `${Math.max(leftSpace, rightSpace)}px`);
+      tooltip.style.setProperty("--transport-detail-space", `${sideSpace}px`);
       const { width, height } = tooltip.getBoundingClientRect();
       const left = leftSpace >= rightSpace ? cell.left - width : cell.right;
       const centered = (cell.top + cell.bottom - height) / 2;
@@ -2890,11 +2902,12 @@
     const verticalBounds = row && trigger.matches?.(".rt-used-by") ? row.getBoundingClientRect() : triggerBounds;
     const preferredTop = verticalBounds.top - height - gap;
     const belowTop = verticalBounds.bottom + gap;
-    const top = preferredTop >= topBoundary
+    const desiredTop = preferredTop >= topBoundary
       ? preferredTop
       : belowTop + height <= viewportHeight - viewportMargin
         ? belowTop
-        : Math.max(viewportMargin, viewportHeight - height - viewportMargin);
+        : viewportHeight - height - viewportMargin;
+    const top = Math.max(viewportMargin, Math.min(desiredTop, viewportHeight - height - viewportMargin));
     tooltip.style.setProperty("--c-network-tooltip-left", `${left}px`);
     tooltip.style.setProperty("--c-network-tooltip-top", `${top}px`);
   }
@@ -3663,18 +3676,15 @@
     const route = ["directHttp", "hybridPolicyHttp", "hybridCapabilityHttp"].includes(request.route)
       ? httpTransferLabel(request) : REQUEST_ROUTE_LABELS[request.route];
     const protocol = isLocalBodyReadFailure(request) ? "HTTP" : route ?? request.transport;
-    const networkIssue = isNetworkIssue(request);
     const detail = requestFailureDetail(request, { releaseRebuild, recovering });
     const tooltipId = requestDetailTooltipId(request.id);
-    const transportLabel = networkIssue
-      ? `${protocol} · 网络异常`
-      : releaseRebuild
-        ? "Hybrid WS · 发布重建"
-        : recovering
-          ? `${protocol} · 连接恢复`
-          : failed
-            ? `${protocol} · ${requestFailureLabel(request)}`
-            : route ?? (fallback ? `${request.transport} · 回退` : request.transport);
+    const transportLabel = releaseRebuild
+      ? "Hybrid WS · 发布重建"
+      : recovering
+        ? `${protocol} · 连接恢复`
+        : failed
+          ? `${protocol} · ${requestFailureLabel(request)}`
+          : route ?? (fallback ? `${request.transport} · 回退` : request.transport);
     const networkMarkup = requestDetailMarkup(request, detail, tooltipId, transportLabel);
     const model = [requestModel(request), request.reasoningEffort].filter(Boolean).join(" · ");
     const modelMarkup = `${requestAgentIcon(request)}<code class="c-transport__detail c-request-model" tabindex="0" aria-describedby="${tooltipId}">${escapeHtml(model)}</code>`;

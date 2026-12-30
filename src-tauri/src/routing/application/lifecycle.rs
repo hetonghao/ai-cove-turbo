@@ -46,12 +46,17 @@ impl Manager {
         #[cfg(any(test, target_os = "macos", windows))]
         if selection.agent == super::Agent::Codex {
             let id = selection.id();
-            // Only a detached, resumable receipt can carry authorization across
-            // restarts. Active edits and changes of credential always rotate.
+            // Native models describe the client's current choices. Only an explicit
+            // assignment uses that list to restrict the binding's permissions.
             let saved = self.targets.get(&id).filter(|r| {
                 r.resume
                     && r.files.is_empty()
-                    && r.selection == *selection
+                    && (r.selection == *selection
+                        || (r.selection.native
+                            && selection.native
+                            && r.selection.agent == selection.agent
+                            && r.selection.upstream_id == selection.upstream_id
+                            && r.selection.websockets == selection.websockets))
                     && r.credential_version == credential_version
                     && r.codex_token.is_some()
             });
@@ -124,17 +129,27 @@ impl Manager {
         if self.vault_issue() == Some("migration") {
             return Ok(false);
         }
+        self.retry_locked_bindings(None)?;
+        Ok(true)
+    }
+
+    pub(super) fn retry_locked_bindings(&mut self, agent: Option<super::Agent>) -> Result<()> {
         self.sources
             .check_current(&self.root.join("upstreams.json"))?;
         for (id, receipt) in &self.targets {
-            if self.registry.locked(id)
+            if agent.is_none_or(|app| app == receipt.selection.agent)
+                && self.registry.locked(id)
+                && receipt.resume
+                && !receipt.files.is_empty()
+                && read_json::<Receipt>(&self.target_path(id))?
+                    .is_some_and(|r| r.version == receipt.version)
                 && receipt.files.iter().all(Ownership::matches_disk)
                 && self.registry.reactivate(id, &receipt.version)
             {
                 self.problems.remove(id);
             }
         }
-        Ok(true)
+        Ok(())
     }
 
     fn intent(&self, id: &str) -> PathBuf {
@@ -319,6 +334,13 @@ impl Manager {
 
     fn prepare_detach(&self, saved: &mut Receipt) -> Result<(Vec<Document>, bool)> {
         let mut docs = self.client_documents(&saved.selection)?;
+        if saved.selection.agent == super::Agent::Codex && !saved.selection.native {
+            for file in &mut saved.files {
+                if let Some(doc) = docs.iter().find(|d| d.path == file.path) {
+                    file.follow_codex_defaults(doc, &mut saved.selection);
+                }
+            }
+        }
         if saved.selection.agent == super::Agent::Codex
             && saved.selection.native
             && !saved.credential_version.is_empty()

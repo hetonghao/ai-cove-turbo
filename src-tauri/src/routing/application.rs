@@ -315,7 +315,7 @@ impl Manager {
                 }
             }
         }
-        for (id, r) in &self.targets {
+        for (id, r) in &mut self.targets {
             if self.registry.locked(id) {
                 self.problems.insert(
                     id.clone(),
@@ -327,7 +327,12 @@ impl Manager {
                     .into(),
                 );
             }
-            if self.registry.find(id).is_some() && r.files.iter().any(|file| !file.matches_disk()) {
+            if self.registry.find(id).is_some()
+                && !r
+                    .files
+                    .iter_mut()
+                    .all(|file| file.refresh(&mut r.selection))
+            {
                 self.registry.publish(id, None);
                 self.problems.insert(
                     id.clone(),
@@ -502,7 +507,46 @@ impl Manager {
         self.discovering.insert(source.scope(), seq.clone());
         Ok((source, headers, seq))
     }
+    fn confirm_codex_key(&mut self, owner: Option<Agent>, value: &str) -> Result<bool> {
+        let Some(binding) = self.registry.find(&Agent::Codex.native_id()) else {
+            return Ok(false);
+        };
+        let source = &binding.source;
+        // A dedicated key and an inherited global key are different grants,
+        // even when their values happen to be identical.
+        if source.owner != owner
+            || !self.is_current(source)
+            || self.check_access(source).is_err()
+            || !source
+                .headers_for_key(value.into())
+                .is_ok_and(|auth| binding.matches_auth(&auth))
+            || !source.secret(&self.vault).is_ok_and(|saved| saved == value)
+        {
+            return Ok(false);
+        }
+        let path = self.root.join("upstreams.json");
+        self.sources.check_current(&path)?;
+        if let Some(agent) = owner {
+            if !self.sources.key_choices.contains(&agent) {
+                let mut confirmed = self.sources.clone();
+                confirmed.key_choices.insert(agent);
+                save_json(&path, &confirmed)?;
+                self.sources = confirmed;
+            }
+            self.key_notes.remove(&agent);
+        } else {
+            self.finish_setup()?;
+        }
+        self.discovery_keys.remember(source, &self.vault, value);
+        Ok(true)
+    }
+
     pub(crate) fn set_key(&mut self, agent: Option<Agent>, key: Option<&str>) -> Result<()> {
+        if let Some(value) = key
+            && self.confirm_codex_key(agent, value.trim())?
+        {
+            return Ok(());
+        }
         self.sources.set_key(
             &self.root.join("upstreams.json"),
             &self.vault,

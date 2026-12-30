@@ -731,6 +731,26 @@ export async function exercise(page, mode, snap) {
     await requests.first().locator(".c-request-model").focus();
     await page.locator("#request-detail-1").getByText("Pi", { exact: true }).waitFor();
     await page.keyboard.press("Escape");
+    await page.evaluate(() => {
+      const recent = window.agentTest.status.recentRequests;
+      recent.push({
+        ...recent[1], id: 7, timestampMs: Date.now(), status: 502, result: "error",
+        failureStage: "write", firstFrameMs: null, durationMs: 41900,
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await requests.getByText("压缩 HTTP · 网络异常", { exact: true }).focus();
+    const networkDetail = page.locator("#request-detail-7");
+    await networkDetail.waitFor();
+    const detailBox = await networkDetail.boundingBox();
+    const viewport = page.viewportSize();
+    assert.ok(detailBox.width >= 280 && detailBox.x >= 0 && detailBox.x + detailBox.width <= viewport.width);
+    assert.ok(detailBox.y >= 0 && detailBox.y + detailBox.height <= viewport.height);
+    assert.match(await networkDetail.innerText(), /请求体已压缩。发送请求或等待响应时出错/);
+    assert.doesNotMatch(await networkDetail.innerText(), /上游返回状态码/);
+    await noOverflow();
+    await snap("codex-network");
+    await page.keyboard.press("Escape");
     await page.locator('[data-tab="statistics"]').click();
     const stats = page.locator('[data-filter="agent"]');
     await selectAgent(stats, "dsh");
