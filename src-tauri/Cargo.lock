@@ -37,6 +37,7 @@ dependencies = [
  "keyring",
  "libc",
  "memchr",
+ "plist",
  "reqwest 0.12.28",
  "ring",
  "rustls",

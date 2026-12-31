@@ -13,6 +13,8 @@ pub(crate) mod config;
 #[cfg(target_os = "macos")]
 mod desktop_instance;
 mod image_processing;
+#[cfg(target_os = "macos")]
+mod macos_autostart;
 pub(crate) mod proxy;
 mod routing;
 pub(crate) mod runtime;
@@ -206,7 +208,7 @@ pub fn run() -> tauri::Result<()> {
                     let _ = event_app.emit("turbo-capabilities-changed", ());
                 }
             });
-            initialize_desktop_preferences(app.handle(), &runtime);
+            initialize_desktop_preferences(app.handle(), &runtime, &home);
             install_tray(app)?;
             let tray_app = app.handle().clone();
             if background_requested() {
@@ -353,14 +355,26 @@ fn open_ai_cove_url() -> Result<(), String> {
     Ok(())
 }
 
-fn initialize_desktop_preferences(app: &AppHandle, runtime: &Arc<AppRuntime>) {
+fn initialize_desktop_preferences(app: &AppHandle, runtime: &AppRuntime, home: &std::path::Path) {
     let autolaunch = app.autolaunch();
-    let enabled = if runtime.autostart_initialized() {
-        autolaunch.is_enabled().unwrap_or(false)
-    } else {
-        autolaunch.enable().is_ok()
+    let initialized = runtime.autostart_initialized();
+    #[cfg(target_os = "macos")]
+    let register = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .is_ok_and(|exe| {
+            macos_autostart::should_register(home, &app.package_info().name, &exe, initialized)
+        });
+    #[cfg(not(target_os = "macos"))]
+    let register = {
+        let _ = home;
+        !initialized
     };
-    runtime.set_autostart_state(enabled, true);
+    let enabled = if register {
+        autolaunch.enable().is_ok()
+    } else {
+        autolaunch.is_enabled().unwrap_or(false)
+    };
+    runtime.set_autostart_state(enabled, initialized || register || enabled);
 }
 
 #[cfg(target_os = "macos")]

@@ -1,7 +1,6 @@
 name: AI Cove Turbo Desktop Release
 
 on:
-  workflow_dispatch:
   push:
     tags:
       - "turbo-v*"
@@ -12,50 +11,31 @@ permissions:
 env:
   NODE_VERSION: 22
   DOWNLOAD_BASE_URL: https://ai-cove.com/downloads/turbo
+  TURBO_UPDATER_PUBLIC_KEY: ${{ vars.AI_COVE_TURBO_TAURI_SIGNING_PUBLIC_KEY }}
 
 jobs:
   build:
-    name: ${{ matrix.task }} ${{ matrix.platform }}
-    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.task }} windows-x86_64
+    runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
         task: [check, bundle]
-        platform: [darwin-aarch64, windows-x86_64]
-        include:
-          - platform: darwin-aarch64
-            os: macos-15
-            bundles: app,dmg
-            apple_signing_identity: "-"
-          - platform: windows-x86_64
-            os: windows-latest
-            bundles: nsis
-            apple_signing_identity: ""
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
-
       - name: Check desktop version and tag
         run: node scripts/desktop-version.mjs
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
+      - uses: dtolnay/rust-toolchain@stable
       - name: Restore Rust dependencies
         uses: ./.github/actions/rust-dependencies
         with:
           task: ${{ matrix.task }}
-
       - name: Install dependencies
         run: npm ci --no-audit --no-fund
-
       - name: Check and test
         if: matrix.task == 'check'
         env:
@@ -64,15 +44,12 @@ jobs:
         run: |
           npm run check
           npm test
-
       - name: Build Tauri bundle
         if: matrix.task == 'bundle'
         shell: bash
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.AI_COVE_TURBO_TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.AI_COVE_TURBO_TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          TURBO_UPDATER_PUBLIC_KEY: ${{ vars.AI_COVE_TURBO_TAURI_SIGNING_PUBLIC_KEY }}
-          APPLE_SIGNING_IDENTITY: ${{ matrix.apple_signing_identity }}
         run: |
           test -n "$TAURI_SIGNING_PRIVATE_KEY"
           test -n "$TURBO_UPDATER_PUBLIC_KEY"
@@ -83,31 +60,20 @@ jobs:
             plugins: { updater: { pubkey: process.env.TURBO_UPDATER_PUBLIC_KEY } }
           }));
           NODE
-          npx tauri build --ci --bundles "${{ matrix.bundles }}" --config tauri-release-config.json
-
-          if [ "${{ matrix.platform }}" = "darwin-aarch64" ]; then
-            app="$(find src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app' -print -quit)"
-            test -n "$app"
-            codesign --verify --deep --strict --verbose=4 "$app"
-          fi
-
+          npx --no-install tauri build --ci --bundles nsis --config tauri-release-config.json -- --locked
       - name: Collect release artifacts
         if: matrix.task == 'bundle'
         shell: bash
         run: |
-          mkdir -p release-inputs/${{ matrix.platform }}
-          find src-tauri/target/release/bundle -type f \
-            \( -name '*.dmg' -o -name '*.exe' -o -name '*.app.tar.gz' -o \
-               -name '*.dmg.sig' -o -name '*.exe.sig' -o -name '*.app.tar.gz.sig' -o \
-               -name 'latest.json' \) -exec cp {} release-inputs/${{ matrix.platform }}/ \;
-          test -n "$(find release-inputs/${{ matrix.platform }} -type f -print -quit)"
-
+          mkdir -p release-inputs/windows-x86_64
+          find src-tauri/target/release/bundle/nsis -type f \
+            \( -name '*.exe' -o -name '*.exe.sig' \) -exec cp {} release-inputs/windows-x86_64/ \;
       - name: Upload platform artifacts
         if: matrix.task == 'bundle'
         uses: actions/upload-artifact@v4
         with:
-          name: ai-cove-turbo-${{ matrix.platform }}
-          path: release-inputs/${{ matrix.platform }}
+          name: ai-cove-turbo-windows-x86_64
+          path: release-inputs/windows-x86_64
           if-no-files-found: error
           compression-level: 0
 
@@ -117,22 +83,33 @@ jobs:
     needs: build
     permissions:
       contents: write
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Download platform artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
         with:
-          path: release-inputs
-          pattern: ai-cove-turbo-*
-
-      - name: Assemble merged latest.json
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: node scripts/desktop-version.mjs
+      - uses: actions/download-artifact@v4
+        with:
+          name: ai-cove-turbo-windows-x86_64
+          path: release-inputs/windows-x86_64
+      - name: Verify local macOS draft
         env:
-          DOWNLOAD_BASE_URL: ${{ env.DOWNLOAD_BASE_URL }}
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/macos-draft.mjs fetch release-inputs/darwin-aarch64
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Sign macOS update
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.AI_COVE_TURBO_TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.AI_COVE_TURBO_TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          test -n "$TAURI_SIGNING_PRIVATE_KEY"
+          node_modules/.bin/tauri signer sign release-inputs/darwin-aarch64/ai-cove-turbo-macos-aarch64.app.tar.gz
+      - name: Assemble merged latest.json
         run: node scripts/desktop-release.mjs assemble-ci release-inputs desktop-release
-
       - name: Upload publish directory
         uses: actions/upload-artifact@v4
         with:
@@ -141,10 +118,24 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-      - name: Publish GitHub release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+  publish:
+    name: Publish GitHub release
+    needs: assemble
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
         with:
-          tag_name: ${{ github.ref_name }}
-          generate_release_notes: true
-          files: desktop-release/*
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: ai-cove-turbo-downloads
+          path: desktop-release
+      - name: Verify and publish the six files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/macos-draft.mjs publish desktop-release

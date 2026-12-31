@@ -49,13 +49,7 @@ runs:
           cargo test --locked --no-run
           cargo clean --locked -p ai-cove-turbo
         else
-          if [ "$RUNNER_OS" = macOS ]; then
-            # 与正式打包使用同一 CLI 和 macOS 部署目标，避免重新编译原生依赖。
-            (cd .. && npm ci --ignore-scripts --no-audit --no-fund &&
-              npx --no-install tauri build --ci --no-bundle -- --locked)
-          else
-            cargo build --locked --release
-          fi
+          cargo build --locked --release
           cargo clean --locked --release -p ai-cove-turbo
         fi
 

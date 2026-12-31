@@ -7,7 +7,6 @@ on:
     paths:
       - src-tauri/Cargo.toml
       - src-tauri/Cargo.lock
-      - src-tauri/tauri.conf.json
       - package-lock.json
       - rust-toolchain.toml
       - scripts/rust-cache-key.mjs
@@ -45,11 +44,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, windows-latest]
         task: [check, bundle]
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     concurrency:
-      group: turbo-rust-${{ matrix.os }}-${{ matrix.task }}
+      group: turbo-rust-windows-latest-${{ matrix.task }}
       cancel-in-progress: true
     steps:
       - uses: actions/checkout@v4

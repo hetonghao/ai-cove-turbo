@@ -308,7 +308,7 @@ export async function main(args = process.argv.slice(2)) {
   return buildLocalRelease();
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href)) {
   await main().catch((error) => {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
     process.exit(1);

@@ -25,11 +25,6 @@ test('依赖版本、功能、工具链及构建配置的变化均触发预热',
   for (const [path, change] of [
     ['src-tauri/Cargo.lock', (text) => text.replace(/version = "[^"]+"/, 'version = "9.9.9"')],
     ['src-tauri/Cargo.toml', (text) => text.replace('"rt-multi-thread"', '"rt"')],
-    ['src-tauri/tauri.conf.json', (text) => {
-      const config = JSON.parse(text);
-      config.bundle.macOS = { minimumSystemVersion: '99.0' };
-      return JSON.stringify(config);
-    }],
     ['package-lock.json', (text) => {
       const lock = JSON.parse(text);
       lock.packages['node_modules/@tauri-apps/cli'].version = '99.0.0';
@@ -53,10 +48,16 @@ test('仅 main 预热任务可写入缓存，签名任务复用相同的读取�
   assert.match(warm, /branches: \[main\]/);
   assert.match(warm, /workflow_dispatch:/);
   assert.match(warm, /needs.changes.outputs.warm == 'true'/);
-  assert.match(action, /RUNNER_OS" = macOS[\s\S]*npm ci --ignore-scripts[\s\S]*tauri build --ci --no-bundle -- --locked/);
+  assert.doesNotMatch(warm + action, /macos-\d+|RUNNER_OS" = macOS/);
+  assert.match(warm, /runs-on: windows-latest/);
+  assert.match(action, /cargo build --locked --release/);
   assert.match(action, /cargo clean --locked --release -p ai-cove-turbo/);
+  assert.equal(fingerprint((path) => {
+    assert.notEqual(path, 'src-tauri/tauri.conf.json', 'Mac 最低系统版本与 Windows 依赖无关');
+    return read(path);
+  }), current);
   assert.match(warm, /package-lock\.json/);
-  assert.match(warm, /tauri\.conf\.json/);
+  assert.doesNotMatch(warm, /tauri\.conf\.json/);
   assert.doesNotMatch(warm + action, /secrets\.|TAURI_SIGNING|contents: write/);
   assert.match(action, /if: inputs.warm == 'true' && github.ref == 'refs\/heads\/main'.*\r?\n +uses: actions\/cache\/save/);
 });

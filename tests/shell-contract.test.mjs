@@ -672,34 +672,29 @@ test("开机自启动保持后台且发布流程收集真实 updater 包", async
   assert.match(rust, /args_os\(\)[\s\S]*--background/);
   assert.match(workflow, /TAURI_SIGNING_PRIVATE_KEY_PASSWORD/);
   assert.doesNotMatch(workflow, /test -n "\$TAURI_SIGNING_PRIVATE_KEY_PASSWORD"/);
-  assert.match(workflow, /platform: darwin-aarch64[\s\S]*bundles: app,dmg/);
-  assert.match(workflow, /platform: windows-x86_64[\s\S]*bundles: nsis/);
-  assert.match(
-    workflow,
-    /npx tauri build --ci --bundles "\$\{\{ matrix\.bundles \}\}" --config tauri-release-config\.json/,
-  );
+  assert.match(workflow, /runs-on: windows-latest/);
+  assert.match(workflow, /tauri build --ci --bundles nsis --config tauri-release-config\.json -- --locked/);
   assert.match(workflow, /node scripts\/desktop-release\.mjs assemble-ci release-inputs desktop-release/);
   assert.match(workflow, /createUpdaterArtifacts: true/);
-  assert.match(workflow, /platform: darwin-aarch64[\s\S]*apple_signing_identity: "-"/);
-  assert.match(workflow, /APPLE_SIGNING_IDENTITY: \$\{\{ matrix\.apple_signing_identity \}\}/);
-  assert.match(workflow, /codesign --verify --deep --strict/);
   assert.match(workflow, /\.exe\.sig/);
-  assert.doesNotMatch(workflow, /\.exe\.zip/);
+  assert.doesNotMatch(workflow, /\.exe\.zip|runs-on: macos|self-hosted/);
 });
 
-test("双平台检查与打包并行，全部通过才能汇总发布", async () => {
-  const workflow = await readFile(
+test("Windows 检查和打包通过后，核对 Mac 草稿、签名并发布同一份官方产物", async () => {
+  const workflow = (await readFile(
     new URL("../.github/workflows/desktop-release.yml", import.meta.url), "utf8",
-  );
-  const [build, assemble] = workflow.replaceAll("\r\n", "\n").split("\n  assemble:");
+  )).replaceAll("\r\n", "\n");
+  const [build, assemble, publish] = workflow.split(/\n  (?:assemble|publish):\n/);
   assert.match(build, /task: \[check, bundle\]/);
-  assert.match(build, /platform: \[darwin-aarch64, windows-x86_64\]/);
-  assert.match(build, /Check and test\s+if: matrix.task == 'check'[\s\S]*npm run check\s+npm test/);
+  assert.match(build, /Check and test\s+if: matrix.task == 'check'[\s\S]*npm run check[\s\S]*npm test/);
   for (const step of ["Build Tauri bundle", "Collect release artifacts", "Upload platform artifacts"]) {
     assert.ok(build.includes(step + "\n        if: matrix.task == 'bundle'"));
   }
   assert.match(assemble, /needs: build/);
-  assert.doesNotMatch(workflow, /continue-on-error: true|always\(\)/);
+  assert.match(assemble, /macos-draft\.mjs fetch[\s\S]*TAURI_SIGNING_PRIVATE_KEY[\s\S]*tauri signer sign .*\.app\.tar\.gz[\s\S]*assemble-ci[\s\S]*ai-cove-turbo-downloads/);
+  assert.match(publish, /needs: assemble[\s\S]*ai-cove-turbo-downloads[\s\S]*macos-draft\.mjs publish/);
+  assert.doesNotMatch(publish, /TAURI_SIGNING_PRIVATE_KEY/);
+  assert.doesNotMatch(workflow, /continue-on-error: true|always\(\)|pull_request|macos-\d+/);
 });
 
 test("桌面版本和 updater endpoint 由同一编译期契约驱动", async () => {
