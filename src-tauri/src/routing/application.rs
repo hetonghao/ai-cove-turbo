@@ -172,6 +172,13 @@ impl Manager {
                 .unwrap_or_else(|| "Codex 接入暂停，请在智能体页重新应用".into())
         }))
     }
+    pub(crate) fn codex_assignment_pending_or_active(&self) -> bool {
+        self.targets.values().any(|r| {
+            r.selection.agent == Agent::Codex
+                && !r.selection.native
+                && (r.resume || !r.files.is_empty())
+        })
+    }
     pub(crate) fn codex_bound(&self) -> bool {
         self.targets.values().any(|r| {
             r.selection.agent == Agent::Codex && !r.selection.native && !r.files.is_empty()

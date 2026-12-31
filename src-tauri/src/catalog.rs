@@ -239,6 +239,23 @@ pub(crate) fn configured_model(config_path: &Path) -> Result<Option<String>, Cat
         .map(str::to_owned))
 }
 
+pub(crate) fn resume_native_context(
+    home: &Path,
+    config: &Path,
+    recovery: &Path,
+) -> Result<Option<CatalogStatus>, CatalogError> {
+    let Some(record) = read_record(recovery)? else {
+        return Ok(None);
+    };
+    if !matches!(
+        record.window_policy,
+        context::WindowPolicy::PerModel(_) | context::WindowPolicy::External
+    ) {
+        return Ok(None);
+    }
+    resume_existing(home, config, recovery, record, None).map(Some)
+}
+
 pub(crate) fn ensure_catalog(
     home: &Path,
     config_path: &Path,
@@ -253,43 +270,70 @@ fn ensure_catalog_with_executable(
     recovery_path: &Path,
     bundled_executable: Option<&Path>,
 ) -> Result<CatalogStatus, CatalogError> {
-    let fixed_path = fixed_catalog_path(home);
-    if let Some(mut record) = read_record(recovery_path)? {
-        if !owned_record(&record, &fixed_path, config_path) {
-            return Err(CatalogError::OwnershipConflict);
-        }
-        let pointer = read_catalog_pointer(config_path)?;
-        if !record.released && !is_fixed_pointer(pointer.as_deref(), &fixed_path) {
-            return Err(CatalogError::OwnershipConflict);
-        }
-        let reinitialized = !read_fixed_catalog(&fixed_path)?;
-        if reinitialized {
-            catalog_repair::restore_missing_catalog(
-                &fixed_path,
-                pointer.as_deref(),
-                bundled_executable,
-                &record,
-            )?;
-        }
-        // 异常退出后不能从目录内容推断旧进程是否已经加载过窗口变更。
-        let managed_window = matches!(record.window_policy, context::WindowPolicy::PerModel(_));
-        if record.released {
-            context::acquire(&mut record, recovery_path, pointer.as_deref())?;
-        } else {
-            context::observe(&mut record, recovery_path)?;
-            rewrite_stale_fixed_pointer(config_path, pointer.as_deref(), &fixed_path)?;
-        }
-        let (record, changed) = sync_catalog_from_root_with_executable(
-            &fixed_path,
-            recovery_path,
-            record,
-            bundled_executable,
-            "",
-        )?;
-        let modified = changed || reinitialized || managed_window;
-        return status_from_file(&fixed_path, &record, modified, !modified, false);
+    if let Some(record) = read_record(recovery_path)? {
+        return resume_existing(home, config_path, recovery_path, record, bundled_executable);
     }
+    create_catalog(home, config_path, recovery_path, bundled_executable)
+}
 
+fn resume_existing(
+    home: &Path,
+    config_path: &Path,
+    recovery_path: &Path,
+    mut record: OwnershipRecord,
+    bundled_executable: Option<&Path>,
+) -> Result<CatalogStatus, CatalogError> {
+    let fixed_path = fixed_catalog_path(home);
+    if !owned_record(&record, &fixed_path, config_path) {
+        return Err(CatalogError::OwnershipConflict);
+    }
+    let pointer = read_catalog_pointer(config_path)?;
+    let original = record.original_model_catalog_json.as_deref().map(Path::new);
+    if !is_fixed_pointer(pointer.as_deref(), &fixed_path)
+        && (!record.released || pointer.as_deref() != original)
+    {
+        return Err(CatalogError::OwnershipConflict);
+    }
+    let reinitialized = !read_fixed_catalog(&fixed_path)?;
+    if reinitialized {
+        catalog_repair::restore_missing_catalog(
+            &fixed_path,
+            pointer.as_deref(),
+            bundled_executable,
+            &record,
+        )?;
+    }
+    // 异常退出后不能从目录内容推断旧进程是否已经加载过窗口变更。
+    let managed_window = matches!(record.window_policy, context::WindowPolicy::PerModel(_));
+    if record.released {
+        context::acquire(&mut record, recovery_path, pointer.as_deref())?;
+        if record.released {
+            let mut pending = status_from_file(&fixed_path, &record, false, false, false)?;
+            pending.state = "external".into();
+            return Ok(pending);
+        }
+    } else {
+        context::observe(&mut record, recovery_path)?;
+        rewrite_stale_fixed_pointer(config_path, pointer.as_deref(), &fixed_path)?;
+    }
+    let (record, changed) = sync_catalog_from_root_with_executable(
+        &fixed_path,
+        recovery_path,
+        record,
+        bundled_executable,
+        "",
+    )?;
+    let modified = changed || reinitialized || managed_window;
+    status_from_file(&fixed_path, &record, modified, !modified, false)
+}
+
+fn create_catalog(
+    home: &Path,
+    config_path: &Path,
+    recovery_path: &Path,
+    bundled_executable: Option<&Path>,
+) -> Result<CatalogStatus, CatalogError> {
+    let fixed_path = fixed_catalog_path(home);
     let current_pointer = read_catalog_pointer(config_path)?;
     let source_path = match current_pointer.as_ref() {
         Some(source) if !paths_eq(source, &fixed_path) => {
@@ -429,6 +473,9 @@ pub(crate) fn reclaim_catalog(
     }
     let pointer = read_catalog_pointer(config_path)?;
     context::acquire(&mut record, recovery_path, pointer.as_deref())?;
+    if record.released {
+        return Err(CatalogError::OwnershipConflict);
+    }
     status_from_file(&fixed_path, &record, true, false, false)
 }
 
@@ -2335,7 +2382,16 @@ mod tests {
         write_catalog_pointer(&config, Some(&customer))?;
         let missing_executable = root.path().join("no-such-codex");
 
-        ensure_catalog_with_executable(root.path(), &config, &recovery, Some(&missing_executable))?;
+        assert!(matches!(
+            ensure_catalog_with_executable(
+                root.path(),
+                &config,
+                &recovery,
+                Some(&missing_executable)
+            ),
+            Err(CatalogError::OwnershipConflict)
+        ));
+        assert_eq!(read_catalog_pointer(&config)?.as_ref(), Some(&customer));
         restore_catalog(root.path(), &config, &recovery)?;
 
         assert_eq!(

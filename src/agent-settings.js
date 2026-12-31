@@ -1337,6 +1337,48 @@
         ${target.problem ? `<div class="rt-error">${problem(target.problem)}</div>` : ""}</div>
         <div class="rt-actions">${actions}</div></div>`;
     }
+    function contextHint(model) {
+      return `<span class="rt-context-hint" data-model="${esc(model || "")}" hidden>
+        <button type="button" aria-label="Codex 上下文提示" aria-controls="rt-context" aria-expanded="false">!</button>
+        <span id="rt-context" popover="auto" role="group" aria-label="Codex 上下文设置">
+          <strong></strong><span data-context-description></span>
+          <span class="rt-context-actions" hidden>
+            <button type="button" class="rt-button primary" data-action="use-model-windows">恢复按模型管理</button>
+            <button type="button" class="rt-button" data-action="keep-global-window">保留全局设置</button>
+          </span>
+        </span>
+      </span>`;
+    }
+
+    function bindContextHint(hint) {
+      const trigger = hint.querySelector("button");
+      const panel = hint.querySelector("[popover]");
+      let timer;
+      const show = () => {
+        clearTimeout(timer);
+        if (!panel.matches(":popover-open")) panel.showPopover();
+        const rect = trigger.getBoundingClientRect();
+        const left = Math.min(rect.right - panel.offsetWidth / 2, innerWidth - panel.offsetWidth - 12);
+        panel.style.left = Math.max(12, left) + "px";
+        panel.style.top = (rect.bottom + panel.offsetHeight + 16 < innerHeight
+          ? rect.bottom + 6 : Math.max(8, rect.top - panel.offsetHeight - 6)) + "px";
+      };
+      function dismiss() {
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          if (panel.matches(":popover-open") && !hint.matches(":hover") && !panel.matches(":focus-within")
+              && !trigger.matches(":focus-visible")) panel.hidePopover();
+        }, 160);
+      }
+      trigger.onmouseenter = trigger.onclick = show;
+      trigger.onfocus = () => requestAnimationFrame(() => {
+        if (document.activeElement === trigger && !hint.hidden) show();
+      });
+      hint.onmouseleave = hint.onfocusout = dismiss;
+      panel.onmouseenter = () => clearTimeout(timer);
+      panel.ontoggle = () => trigger.setAttribute("aria-expanded", String(panel.matches(":popover-open")));
+    }
+
     function renderAgents() {
       const visible = visibleAgents();
       const group = document.querySelector("[data-managed-agents]");
@@ -1370,7 +1412,10 @@
           const version = app.nativeVersion || groups.assignments.find((t) => t.active)?.version || "";
           const actionStatus = desktop
             ? `<button type="button" class="rt-button plain rt-restart" data-action="restart-codex" data-managed="${connected(app.id)}" data-version="${esc(version)}" hidden>重启</button>
-              <span data-codex-status class="rt-status ${tone}" data-fallback="${esc(status)}"></span>`
+              <span class="rt-codex-status">
+                <span data-codex-status class="rt-status ${tone}" data-fallback="${esc(status)}"></span>
+                ${connected(app.id) && !groups.assignments.length ? contextHint(groups.defaultModel) : ""}
+              </span>`
             : status ? `<span class="rt-status ${tone}">${status}</span>` : "";
           const controls = editable(app)
             ? `<div class="rt-actions">
@@ -1390,6 +1435,8 @@
           ? `<p class="rt-note">${esc(hiddenActive.map((app) => app.name).join("、"))} 的接入仍保留。重新勾选后可以调整。</p>`
           : "");
       const restart = ui('[data-action="restart-codex"]', agents);
+      const hint = ui(".rt-context-hint", agents);
+      if (hint) bindContextHint(hint);
       if (restart) renderCodexAction(restart);
     }
     function modelSources(app, groups, modelId, forDefault = false) {

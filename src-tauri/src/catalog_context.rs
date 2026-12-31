@@ -66,7 +66,7 @@ pub(super) fn acquire(
 ) -> Result<(), CatalogError> {
     let fixed = &record.fixed_path;
     let was_owned = is_fixed_pointer(pointer, fixed);
-    if !was_owned {
+    if !was_owned && record.original_model_catalog_json.as_deref().map(Path::new) != pointer {
         record.original_model_catalog_json = pointer.map(|path| path.display().to_string());
         write_record(recovery, record)?;
     }
@@ -79,10 +79,14 @@ pub(super) fn acquire(
                 record.window_policy = WindowPolicy::External;
             }
         }
+        // An external edit while Turbo was stopped revokes the previous choice.
+        if record.released && !was_owned && record.window_policy == WindowPolicy::External {
+            return Ok(());
+        }
         catalog_storage::set_pointer(doc, Some(fixed));
+        record.released = false;
         Ok(())
     })?;
-    record.released = false;
     write_record(recovery, record)
 }
 
@@ -127,14 +131,25 @@ pub(crate) fn choose_context_window(
 ) -> Result<ContextStatus, CatalogError> {
     let fixed = fixed_catalog_path(home);
     let mut record = read_record(recovery)?.ok_or(CatalogError::SourceUnavailable)?;
-    if record.released || !owned_record(&record, &fixed, config) {
+    if !owned_record(&record, &fixed, config)
+        || (record.released && record.window_policy != WindowPolicy::External)
+    {
         return Err(CatalogError::OwnershipConflict);
     }
-    catalog_storage::edit_config(config, Some(&fixed), |doc| {
+    let original = record.original_model_catalog_json.clone();
+    let expected_pointer = if record.released {
+        original.as_deref().map(Path::new)
+    } else {
+        Some(fixed.as_path())
+    };
+    catalog_storage::edit_config(config, expected_pointer, |doc| {
         if positive(doc, WINDOW) != Some(expected_window) {
             return Err(CatalogError::ContentChanged);
         }
         record.window_policy = if per_model {
+            if record.released {
+                catalog_storage::set_pointer(doc, Some(&fixed));
+            }
             doc.remove(WINDOW);
             WindowPolicy::PerModel(expected_window)
         } else {
@@ -143,5 +158,9 @@ pub(crate) fn choose_context_window(
         // 先持久化原值，再提交 TOML 变更。
         write_record(recovery, &record)
     })?;
+    if per_model && record.released {
+        record.released = false;
+        write_record(recovery, &record)?;
+    }
     status(&record)
 }

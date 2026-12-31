@@ -380,9 +380,18 @@ impl AppRuntime {
             return Err("Turbo 正在退出".into());
         }
         let runtime = self.clone();
-        tauri::async_runtime::spawn_blocking(move || f(&mut lock_mutex(&runtime.routing)))
-            .await
-            .map_err(|_| "无法完成配置操作".to_owned())?
+        tauri::async_runtime::spawn_blocking(move || {
+            let mut routing = lock_mutex(&runtime.routing);
+            let was_connected = routing.native_active(crate::routing::Agent::Codex);
+            let result = f(&mut routing);
+            if !was_connected && routing.native_active(crate::routing::Agent::Codex) {
+                drop(routing);
+                runtime.resume_codex_catalog();
+            }
+            result
+        })
+        .await
+        .map_err(|_| "无法完成配置操作".to_owned())?
     }
 
     pub(crate) async fn apply_model_removal(
@@ -548,6 +557,8 @@ impl AppRuntime {
             routing.auto_connect(legacy_codex, skip_codex);
             routing.resume();
         }
+        let _catalog = self.catalog_write_lock.lock().await;
+        self.resume_codex_catalog();
         self.transport_changes.send_replace(());
     }
 
@@ -597,7 +608,8 @@ impl AppRuntime {
                     }
                 }
                 drop(owner);
-                if lock_mutex(&runtime.catalog).state == "owned" {
+                // Sync can fail after the catalog pointer and window were already written.
+                if runtime.paths.catalog_recovery_path().exists() {
                     let restored = catalog::restore_catalog(
                         runtime.paths.catalog_home(),
                         &runtime.paths.config_path,
@@ -723,14 +735,35 @@ impl AppRuntime {
         if let Some(error) = clear_session_handoff(&handoff_path) {
             self.report_session_handoff_error(&error);
         }
+    }
 
-        let catalog_result = catalog::ensure_catalog(
-            self.paths.catalog_home(),
-            &self.paths.config_path,
-            &self.paths.catalog_recovery_path(),
-        );
-        match catalog_result {
-            Ok(catalog) => {
+    // Called with the lifecycle and catalog locks held, after routing has settled.
+    fn resume_codex_catalog(&self) {
+        let legacy = lock_mutex(&self.managed).is_some();
+        {
+            let routing = lock_mutex(&self.routing);
+            if routing.codex_assignment_pending_or_active()
+                || routing.prefers_direct(crate::routing::Agent::Codex)
+                || (!legacy
+                    && (!matches!(routing.codex_binding(), Some(Ok(binding)) if binding.native)
+                        || !routing.legacy_codex_allowed(&self.paths.config_path)))
+                || self.paths.model_settings_journal_path().exists()
+                || lock_mutex(&self.catalog).state == "owned"
+            {
+                return;
+            }
+        }
+        let home = self.paths.catalog_home();
+        let config = &self.paths.config_path;
+        let recovery = self.paths.catalog_recovery_path();
+        let result = if legacy {
+            catalog::ensure_catalog(home, config, &recovery).map(Some)
+        } else {
+            catalog::resume_native_context(home, config, &recovery)
+        };
+        match result {
+            Ok(None) => {}
+            Ok(Some(catalog)) => {
                 self.catalog_last_sync_ms
                     .store(unix_time_ms(), Ordering::Relaxed);
                 self.publish_catalog(catalog);
@@ -1222,11 +1255,18 @@ impl AppRuntime {
         self.check_legacy_catalog_write()
             .map_err(|e| e.problem().detail)?;
         let mut next = lock_mutex(&self.catalog).clone();
-        if next.state != "owned"
+        if !matches!(next.state.as_str(), "owned" | "external")
             || next.problem.is_some()
             || self.shutting_down.load(Ordering::Acquire)
         {
             return Err("请等待模型目录恢复后重试。".to_owned());
+        }
+        if per_model {
+            let bytes = fs::read(catalog::fixed_catalog_path(self.paths.catalog_home()))
+                .map_err(|_| "无法读取模型目录，请检查后重试。")?;
+            if catalog::revision(&bytes) != next.revision {
+                return Err("模型目录已变化，请重新核对后再选择。".into());
+            }
         }
         // 与 WebSocket 模式切换串行写入同一份配置。
         let managed_guard = lock_mutex(&self.managed);
@@ -1245,6 +1285,7 @@ impl AppRuntime {
         })?;
         drop(managed_guard);
         if per_model {
+            next.state = "owned".into();
             next.restart_required = true;
             next.loaded = false;
             next.request_verified = false;
@@ -4627,3 +4668,7 @@ supports_websockets = false
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "runtime_context_tests.rs"]
+mod context_tests;

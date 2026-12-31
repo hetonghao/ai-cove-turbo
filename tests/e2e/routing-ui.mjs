@@ -334,6 +334,13 @@ export function install(mode) {
             upstream: "https://api.ai-cove.com/v1",
             ...structuredClone(status),
           };
+        if (command === "choose_context_window" && mode === "actions") {
+          if (args.expectedWindow !== status.catalog.context.globalWindow) throw Error("窗口已变化");
+          status.catalog.context = args.perModel ? { mode: "perModel" } : { mode: "global", globalWindow: args.expectedWindow };
+          status.catalog.state = "owned";
+          status.catalog.restartRequired = args.perModel;
+          return structuredClone(status.catalog);
+        }
         if (command === "restart_codex") {
           if (window.agentTest.restartFails) {
             Object.assign(status, { codexState: "restart_failed", configMessage: "请手动启动桌面端后重试" });
@@ -988,6 +995,54 @@ export async function exercise(page, mode, snap) {
       document.dispatchEvent(new Event("visibilitychange"));
     });
     await codex.getByText("已生效", { exact: true }).waitFor();
+    const warning = codex.getByRole("button", { name: "Codex 上下文提示" });
+    const panel = codex.getByRole("group", { name: "Codex 上下文设置" });
+    await page.evaluate(() => {
+      window.agentTest.status.catalog = {
+        state: "external", context: { mode: "external", globalWindow: 600000 },
+        models: [
+          { slug: "another", contextWindow: 128000 },
+          { slug: "gpt-6.3-astra", contextWindow: 872000, effectiveContextWindowPercent: 95 },
+        ],
+      };
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await warning.hover();
+    await panel.waitFor();
+    assert.match(await panel.innerText(), /872k.*600k/s);
+    assert.match(await panel.innerText(), /828.4k.*570k/s);
+    await noOverflow();
+    await snap("context");
+    await panel.getByRole("button", { name: "恢复按模型管理" }).click();
+    await codex.getByText("待重启", { exact: true }).waitFor();
+    await warning.focus();
+    await panel.getByText(/重新加载/).waitFor();
+    await page.keyboard.press("Escape");
+    await panel.waitFor({ state: "hidden" });
+    await page.evaluate(() => {
+      window.agentTest.status.catalog.restartRequired = false;
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await warning.waitFor({ state: "hidden" });
+    await page.evaluate(() => {
+      const catalog = window.agentTest.status.catalog;
+      catalog.context = { mode: "external", globalWindow: 400000 };
+      catalog.models[1].effectiveContextWindowPercent = 90;
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await warning.hover();
+    await panel.getByText(/784.8k.*360k/).waitFor();
+    await panel.getByRole("button", { name: "保留全局设置" }).click();
+    await warning.waitFor({ state: "hidden" });
+    await page.evaluate(() => {
+      window.agentTest.status.catalog.problem = { message: "已保留外部模型目录。", canRepair: false };
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await warning.hover();
+    await panel.getByText("已保留外部模型目录。").waitFor();
+    assert.equal(await panel.getByRole("button").count(), 0);
+    await page.mouse.move(1, 1);
+    await panel.waitFor({ state: "hidden" });
     await manage("pi");
     const removeDefault = button("从 Pi 移除 gpt-6.2-sol");
     await removeDefault.click();

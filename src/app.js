@@ -1140,7 +1140,47 @@
     return "";
   }
 
+  function renderCodexContextHint(catalog) {
+    const hint = $(".rt-context-hint");
+    if (!hint) return;
+    const panel = hint.querySelector("[popover]");
+    const { mode, globalWindow } = catalog?.context || {};
+    const model = catalog?.models?.find((row) => row.slug === hint.dataset.model);
+    let title = "";
+    let detail = "";
+    let choices = false;
+    if (catalog?.problem) {
+      title = "上下文配置未恢复";
+      detail = catalog.problem.message;
+    } else if (mode === "invalid") {
+      title = "无法识别全局上下文窗口";
+      detail = "请检查 Codex 配置中的 model_context_window。";
+    } else if (globalWindow && ["ask", "external"].includes(mode)) {
+      const configured = configuredWindow(model || {}, globalWindow);
+      const reduced = model?.contextWindow > configured;
+      title = reduced ? "上下文窗口已缩小" : "全局窗口覆盖了模型设置";
+      const percent = model?.effectiveContextWindowPercent ?? 95;
+      const estimate = (n) => windowSize(Math.floor(n * percent / 100));
+      detail = reduced
+        ? `${model.slug} 的模型窗口为 ${windowSize(model.contextWindow)}，全局设置为 ${windowSize(globalWindow)}。预计可用上下文从 ${estimate(model.contextWindow)} 降至 ${estimate(configured)}。`
+        : `当前全局窗口为 ${windowSize(globalWindow)}。按模型管理会暂时移除全局设置，退出 Turbo 时恢复。`;
+      choices = true;
+    } else if (catalog?.state === "external" && mode !== "global") {
+      title = "上下文设置已在外部更改";
+      detail = "已保留当前配置，未自动切换模型目录。";
+    } else if (catalog?.restartRequired && mode === "perModel") {
+      title = "按模型管理已写入";
+      detail = "请在任务结束后重启 Codex 桌面端。使用 T3 时，请单独重新加载 Codex 服务。";
+    }
+    hint.hidden = !title;
+    if (!title && panel.matches(":popover-open")) panel.hidePopover();
+    panel.querySelector("strong").textContent = title;
+    panel.querySelector("[data-context-description]").textContent = detail;
+    panel.querySelector(".rt-context-actions").hidden = !choices;
+  }
+
   function renderCodexAction(control) {
+    renderCodexContextHint(state.catalog);
     const codex = String(state.codexState).toLowerCase();
     const responses = recentCodexResponses(control.dataset.version);
     const authFailed = ["active", "assigned", "waiting_request"].includes(codex) && codexAuthFailed(responses);
@@ -4058,10 +4098,14 @@
         if (inEditor) {
           clearEditorError();
           modelEditorElement('[data-model-field="context-window"]')?.focus();
+        } else if (control?.closest?.(".rt-context-hint")) {
+          control.closest("[popover]").hidePopover();
+          queueMicrotask(() => $("[data-action='restart-codex']")?.focus());
         } else $("[data-model-catalog-info]")?.focus();
       } catch (error) {
         const message = "未能更新上下文设置。" + (error instanceof Error ? error.message : String(error));
         if (inEditor) $("[data-model-editor-error]").textContent = message;
+        else if (control?.closest?.(".rt-context-hint")) routing?.notify?.(message, true);
         else modelCatalogActionMessage = message;
       } finally {
         pendingAction = "";
