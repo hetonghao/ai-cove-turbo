@@ -132,7 +132,7 @@ pub(crate) fn choose_context_window(
     let fixed = fixed_catalog_path(home);
     let mut record = read_record(recovery)?.ok_or(CatalogError::SourceUnavailable)?;
     if !owned_record(&record, &fixed, config)
-        || (record.released && record.window_policy != WindowPolicy::External)
+        || (record.released && matches!(record.window_policy, WindowPolicy::PerModel(_)))
     {
         return Err(CatalogError::OwnershipConflict);
     }

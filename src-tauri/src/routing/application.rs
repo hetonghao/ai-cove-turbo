@@ -172,6 +172,19 @@ impl Manager {
                 .unwrap_or_else(|| "Codex 接入暂停，请在智能体页重新应用".into())
         }))
     }
+    pub(crate) fn native_codex_uses_root(&self, config: &Path) -> bool {
+        let Some(Ok(binding)) = self.codex_binding() else {
+            return false;
+        };
+        binding.native
+            && self.targets.get(&binding.target_id).is_some_and(|r| {
+                r.files
+                    .iter()
+                    .any(|file| file.path == config && file.matches_disk())
+            })
+            && Document::load(config, super::document::Kind::Toml)
+                .is_ok_and(|doc| doc.value.get("profile").is_none())
+    }
     pub(crate) fn codex_assignment_pending_or_active(&self) -> bool {
         self.targets.values().any(|r| {
             r.selection.agent == Agent::Codex

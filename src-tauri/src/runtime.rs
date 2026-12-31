@@ -599,14 +599,14 @@ impl AppRuntime {
             m.disconnect(agent)?;
             if agent == crate::routing::Agent::Codex {
                 let mut owner = lock_mutex(&runtime.managed);
-                if let Some(managed) = owner.as_ref() {
+                let provider_conflict = if let Some(managed) = owner.as_ref() {
                     let outcome = restore(managed, &runtime.paths.recovery_path())
                         .map_err(|e| e.to_string())?;
                     owner.take();
-                    if outcome == RestoreOutcome::Conflict {
-                        return Err("外部已修改 Codex，保留了外部值。".into());
-                    }
-                }
+                    outcome == RestoreOutcome::Conflict
+                } else {
+                    false
+                };
                 drop(owner);
                 // Sync can fail after the catalog pointer and window were already written.
                 if runtime.paths.catalog_recovery_path().exists() {
@@ -619,6 +619,9 @@ impl AppRuntime {
                     runtime.publish_catalog(restored);
                 }
                 runtime.native_codex_status();
+                if provider_conflict {
+                    return Err("外部已修改 Codex，保留了外部值。".into());
+                }
             }
             m.direct_manual_urls(agent)
         })
@@ -744,9 +747,7 @@ impl AppRuntime {
             let routing = lock_mutex(&self.routing);
             if routing.codex_assignment_pending_or_active()
                 || routing.prefers_direct(crate::routing::Agent::Codex)
-                || (!legacy
-                    && (!matches!(routing.codex_binding(), Some(Ok(binding)) if binding.native)
-                        || !routing.legacy_codex_allowed(&self.paths.config_path)))
+                || (!legacy && !routing.native_codex_uses_root(&self.paths.config_path))
                 || self.paths.model_settings_journal_path().exists()
                 || lock_mutex(&self.catalog).state == "owned"
             {
@@ -764,6 +765,9 @@ impl AppRuntime {
         match result {
             Ok(None) => {}
             Ok(Some(catalog)) => {
+                if !legacy && catalog.restart_required {
+                    *lock_mutex(&self.codex_pid_before_restart) = codex_desktop_process_id();
+                }
                 self.catalog_last_sync_ms
                     .store(unix_time_ms(), Ordering::Relaxed);
                 self.publish_catalog(catalog);
@@ -1261,7 +1265,17 @@ impl AppRuntime {
         {
             return Err("请等待模型目录恢复后重试。".to_owned());
         }
-        if per_model {
+        if next.state == "external" {
+            let refreshed = self
+                .refresh_pending_context()
+                .map_err(|e| e.problem().detail)?;
+            if refreshed.revision != next.revision
+                || refreshed.context.global_window != Some(expected_window)
+            {
+                return Err("Codex 配置已变化，请核对最新窗口后重新选择。".into());
+            }
+            next = refreshed;
+        } else if per_model {
             let bytes = fs::read(catalog::fixed_catalog_path(self.paths.catalog_home()))
                 .map_err(|_| "无法读取模型目录，请检查后重试。")?;
             if catalog::revision(&bytes) != next.revision {
@@ -1285,6 +1299,7 @@ impl AppRuntime {
         })?;
         drop(managed_guard);
         if per_model {
+            *lock_mutex(&self.codex_pid_before_restart) = codex_desktop_process_id();
             next.state = "owned".into();
             next.restart_required = true;
             next.loaded = false;
@@ -2003,11 +2018,17 @@ impl AppRuntime {
     }
 
     pub(crate) async fn verify_codex_restart(&self) {
-        if !matches!(
-            read_lock(&self.status).codex_state.as_str(),
-            "restart_required" | "waiting_start" | "restart_failed"
-        ) {
-            return;
+        {
+            let status = read_lock(&self.status);
+            if status.codex_state == "restarting"
+                || (!status.catalog.restart_required
+                    && !matches!(
+                        status.codex_state.as_str(),
+                        "restart_required" | "waiting_start" | "restart_failed"
+                    ))
+            {
+                return;
+            }
         }
         let previous = *lock_mutex(&self.codex_pid_before_restart);
         let current = tauri::async_runtime::spawn_blocking(codex_desktop_process_id)
@@ -2481,6 +2502,27 @@ impl AppRuntime {
         });
     }
 
+    pub(crate) fn after_agent_rescan(&self, routing: &crate::routing::Manager) {
+        if !routing.codex_assignment_pending_or_active()
+            && lock_mutex(&self.catalog).state == "external"
+        {
+            let _ = self.refresh_pending_context();
+        }
+    }
+
+    fn refresh_pending_context(&self) -> Result<CatalogStatus, catalog::CatalogError> {
+        let result = catalog::pending_context(
+            self.paths.catalog_home(),
+            &self.paths.config_path,
+            &self.paths.catalog_recovery_path(),
+        );
+        match &result {
+            Ok(snapshot) => self.publish_catalog(snapshot.clone()),
+            Err(error) => self.report_catalog_error(error),
+        }
+        result
+    }
+
     fn refresh_catalog_sync(&self) {
         if lock_mutex(&self.routing).codex_bound() {
             return;
@@ -2490,6 +2532,10 @@ impl AppRuntime {
             return;
         };
         let current = lock_mutex(&self.catalog).clone();
+        if current.state == "external" {
+            let _ = self.refresh_pending_context();
+            return;
+        }
         if current.state != "owned" {
             return;
         }

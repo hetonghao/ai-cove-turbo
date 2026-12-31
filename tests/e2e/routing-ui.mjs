@@ -337,7 +337,7 @@ export function install(mode) {
         if (command === "choose_context_window" && mode === "actions") {
           if (args.expectedWindow !== status.catalog.context.globalWindow) throw Error("窗口已变化");
           status.catalog.context = args.perModel ? { mode: "perModel" } : { mode: "global", globalWindow: args.expectedWindow };
-          status.catalog.state = "owned";
+          if (args.perModel) status.catalog.state = "owned";
           status.catalog.restartRequired = args.perModel;
           return structuredClone(status.catalog);
         }

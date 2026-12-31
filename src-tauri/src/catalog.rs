@@ -247,13 +247,40 @@ pub(crate) fn resume_native_context(
     let Some(record) = read_record(recovery)? else {
         return Ok(None);
     };
-    if !matches!(
-        record.window_policy,
-        context::WindowPolicy::PerModel(_) | context::WindowPolicy::External
-    ) {
-        return Ok(None);
+    if record.released && !matches!(record.window_policy, context::WindowPolicy::PerModel(_)) {
+        let snapshot = pending_snapshot(home, config, &record)?;
+        return Ok((snapshot.context.mode != "perModel"
+            || record.window_policy == context::WindowPolicy::External)
+            .then_some(snapshot));
     }
     resume_existing(home, config, recovery, record, None).map(Some)
+}
+
+pub(crate) fn pending_context(
+    home: &Path,
+    config: &Path,
+    recovery: &Path,
+) -> Result<CatalogStatus, CatalogError> {
+    let record = read_record(recovery)?.ok_or(CatalogError::SourceUnavailable)?;
+    pending_snapshot(home, config, &record)
+}
+
+fn pending_snapshot(
+    home: &Path,
+    config: &Path,
+    record: &OwnershipRecord,
+) -> Result<CatalogStatus, CatalogError> {
+    let fixed = fixed_catalog_path(home);
+    if !owned_record(record, &fixed, config)
+        || !record.released
+        || read_catalog_pointer(config)?.as_deref()
+            != record.original_model_catalog_json.as_deref().map(Path::new)
+    {
+        return Err(CatalogError::OwnershipConflict);
+    }
+    let mut status = status_from_file(&fixed, record, false, false, false)?;
+    status.state = "external".into();
+    Ok(status)
 }
 
 pub(crate) fn ensure_catalog(
@@ -308,9 +335,7 @@ fn resume_existing(
     if record.released {
         context::acquire(&mut record, recovery_path, pointer.as_deref())?;
         if record.released {
-            let mut pending = status_from_file(&fixed_path, &record, false, false, false)?;
-            pending.state = "external".into();
-            return Ok(pending);
+            return pending_snapshot(home, config_path, &record);
         }
     } else {
         context::observe(&mut record, recovery_path)?;

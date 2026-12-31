@@ -26,10 +26,12 @@ pub(crate) async fn unlock_routing_vault(runtime: Runtime<'_>) -> Result<()> {
 
 #[tauri::command]
 pub(crate) async fn get_routing_state(runtime: Runtime<'_>, rescan: Option<bool>) -> Result<State> {
+    let app = runtime.inner().clone();
     runtime
         .with_routing(move |m| {
             if rescan == Some(true) {
                 m.rescan();
+                app.after_agent_rescan(m);
             }
             Ok(m.refresh())
         })

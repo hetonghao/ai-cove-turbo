@@ -71,6 +71,13 @@ async fn per_model_window_survives_native_and_legacy_restarts() -> TestResult {
             assert!(fs::read_to_string(&paths.config_path)?.contains("/t/codex-"));
             check_window(&paths, true)?;
             assert_eq!(status.catalog.context.mode, "perModel");
+            assert!(
+                status
+                    .catalog
+                    .models
+                    .iter()
+                    .any(|model| model.slug == "writer" && model.context_window == Some(872_000))
+            );
             assert!(status.catalog.restart_required && !status.catalog.loaded);
             app.shutdown().await?;
             check_window(&paths, false)?;
@@ -204,6 +211,13 @@ async fn native_reconnect_requires_a_saved_per_model_choice() -> TestResult {
     app.initialize().await;
     assert_eq!(app.status().await.config_state, "managed");
     check_window(&paths, false)?;
+    let status = app.status().await.catalog;
+    assert_eq!(status.context.mode, "ask");
+    assert_eq!(status.context.global_window, Some(600_000));
+    assert_eq!(
+        status.models.first().and_then(|m| m.context_window),
+        Some(872_000)
+    );
     app.shutdown().await?;
     check_window(&paths, false)
 }
@@ -221,5 +235,85 @@ async fn pending_choice_rejects_a_catalog_replaced_after_preview() -> TestResult
     assert!(app.choose_context_window(400_000, true).await.is_err());
     assert_eq!(fs::read(&paths.config_path)?, before);
     app.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_releases_catalog_even_when_provider_was_edited() -> TestResult {
+    let dir = tempdir()?;
+    let paths = released_window(dir.path(), AI_COVE_UPSTREAM)?;
+    let app = AppRuntime::new(paths.clone());
+    app.initialize().await;
+    check_window(&paths, true)?;
+    let current = fs::read_to_string(&paths.config_path)?;
+    let local = app.status().await.endpoint;
+    assert!(current.contains(&local));
+    fs::write(
+        &paths.config_path,
+        current.replace(&local, "https://outside.example/v1"),
+    )?;
+    assert!(app.set_agent_mode(Agent::Codex, false).await.is_err());
+    check_window(&paths, false)?;
+    assert!(fs::read_to_string(&paths.config_path)?.contains("https://outside.example/v1"));
+    app.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn top_level_loopback_and_hidden_existing_binding_resume_context() -> TestResult {
+    let dir = tempdir()?;
+    let port = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port();
+    let local = format!("http://127.0.0.1:{port}/v1");
+    let paths = released_window(dir.path(), &local)?;
+    let config = fs::read_to_string(&paths.config_path)?;
+    fs::write(
+        &paths.config_path,
+        format!("openai_base_url='{local}'\n{config}"),
+    )?;
+    for boot in 0..2 {
+        let app = AppRuntime::with_listen_port(paths.clone(), port);
+        if boot == 0 {
+            lock_mutex(&app.routing).set_key(Some(Agent::Codex), Some("sk-fixture"))?;
+        }
+        app.initialize().await;
+        assert_eq!(app.status().await.config_state, "managed");
+        check_window(&paths, true)?;
+        lock_mutex(&app.routing).save_visible_agents(&crate::cc_switch::apps::VisibleApps {
+            codex: false,
+            ..Default::default()
+        })?;
+        app.shutdown().await?;
+        check_window(&paths, false)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_context_refreshes_after_another_edit_and_allows_reselection() -> TestResult {
+    let dir = tempdir()?;
+    let paths = released_window(dir.path(), AI_COVE_UPSTREAM)?;
+    let change = |from: &str, to: &str| -> TestResult {
+        fs::write(
+            &paths.config_path,
+            fs::read_to_string(&paths.config_path)?.replace(from, to),
+        )?;
+        Ok(())
+    };
+    change("600000", "400000")?;
+    let app = AppRuntime::new(paths.clone());
+    app.initialize().await;
+    change("400000", "300000")?;
+    assert!(app.choose_context_window(400_000, true).await.is_err());
+    assert_eq!(
+        app.status().await.catalog.context.global_window,
+        Some(300_000)
+    );
+    app.choose_context_window(300_000, false).await?;
+    app.choose_context_window(300_000, true).await?;
+    check_window(&paths, true)?;
+    app.shutdown().await?;
+    assert!(fs::read_to_string(&paths.config_path)?.contains("300000"));
     Ok(())
 }
