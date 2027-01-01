@@ -18,8 +18,6 @@ use super::{
 pub(super) fn status_from_file(
     fixed_path: &Path,
     record: &OwnershipRecord,
-    restart_required: bool,
-    loaded: bool,
     request_verified: bool,
 ) -> Result<CatalogStatus, CatalogError> {
     let bytes = fs::read(fixed_path).map_err(CatalogError::Read)?;
@@ -53,8 +51,6 @@ pub(super) fn status_from_file(
                 ))
             })
             .collect(),
-        restart_required,
-        loaded,
         request_verified,
         revision: digest(&bytes),
         problem: None,

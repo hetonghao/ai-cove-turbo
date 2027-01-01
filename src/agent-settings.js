@@ -188,7 +188,7 @@
   const title = (name, note, actions = "") =>
     `<header class="rt-header"><div><h2>${name}</h2><p>${note}</p></div><div class="rt-actions">${actions}</div></header>`;
   const tag = (label, style = "") => `<span class="rt-tag ${style}">${esc(label)}</span>`;
-  function bind({ invoke, bindFilterReset, candidateRow, openModelEditor, renderCodexAction, navigate, onAgentsReady }) {
+  function bind({ invoke, bindFilterReset, candidateRow, openModelEditor, renderCodexStatus, navigate, onAgentsReady }) {
     const catalog = document.querySelector("[data-routing-catalog]");
     if (!catalog) return;
     const agents = document.querySelector("[data-routing-agents]");
@@ -273,6 +273,9 @@
     notice.addEventListener("mouseleave", scheduleDismissal);
     notice.addEventListener("focusin", () => clearTimeout(noticeTimer));
     notice.addEventListener("focusout", scheduleDismissal);
+    function reloadHint(agent) {
+      return agent === "codex" ? "请重新加载正在使用的 Codex 客户端。" : "请重新加载对应客户端。";
+    }
     function tell(message, error = false) {
       if (!message) return dismissNotice();
       // The active modal owns the browser's top layer. A body sibling would be inert.
@@ -712,8 +715,8 @@
             selecting = false;
           }
           close();
-          const synced = agents.length ? `，已同步 ${agents.length} 个智能体，请重载客户端` : "";
-          await reload(`已删除 ${rows.length} 个候选模型${synced}。`);
+          const synced = agents.length ? `，已同步 ${agents.length} 个智能体。${reloadHint(agents.length === 1 ? agents[0] : null)}` : "。";
+          await reload(`已删除 ${rows.length} 个候选模型${synced}`);
           ui('[data-rt="start-pick"]:enabled, [data-rt="cancel-pick"], [data-search]', catalog)?.focus({ preventScroll: true });
         },
       );
@@ -1107,7 +1110,7 @@
     function verificationLabel(target) {
       if (!target.active) return target.problem ? "需要处理" : "等待接入";
       const { matched, total } = verification(target, recent);
-      return matched ? `本次配置已验证 ${matched}/${total}` : "已写入 · 待重载和请求验证";
+      return matched ? `本次配置已验证 ${matched}/${total}` : "尚未观察到当前接入的成功请求";
     }
     function appliedLabel(model) {
       const candidate = find(model.candidateId);
@@ -1154,7 +1157,7 @@
           await reload(
             keeping
               ? `已保留 ${app.name} 的原配置`
-              : `${app.name} 已${managed ? "切换到 Turbo 接管" : "切回原生直连"}。请重新加载客户端。`,
+              : `${app.name} 已${managed ? "切换到 Turbo 接管" : "切回原生直连"}。${reloadHint(agent)}`,
           );
         },
       );
@@ -1405,15 +1408,14 @@
             : connected(app.id)
               ? "已接管"
               : app.native?.providers.length
-                ? "已检测到配置"
+                ? app.id === "codex" ? "原生直连" : "已检测到配置"
                 : "";
           const tone = issue ? "warning" : connected(app.id) ? "managed" : "";
-          const desktop = app.id === "codex" && !issue;
+          const codex = app.id === "codex" && !issue;
           const version = app.nativeVersion || groups.assignments.find((t) => t.active)?.version || "";
-          const actionStatus = desktop
-            ? `<button type="button" class="rt-button plain rt-restart" data-action="restart-codex" data-managed="${connected(app.id)}" data-version="${esc(version)}" hidden>重启</button>
-              <span class="rt-codex-status">
-                <span data-codex-status class="rt-status ${tone}" data-fallback="${esc(status)}"></span>
+          const actionStatus = codex
+            ? `<span class="rt-codex-status">
+                <span data-codex-status data-managed="${connected(app.id)}" data-version="${esc(version)}" class="rt-status ${tone}" data-fallback="${esc(status)}"></span>
                 ${connected(app.id) && !groups.assignments.length ? contextHint(groups.defaultModel) : ""}
               </span>`
             : status ? `<span class="rt-status ${tone}">${status}</span>` : "";
@@ -1424,7 +1426,7 @@
         </div>`
             : "";
           return `<article class="rt-agent" data-client="${esc(app.id)}"><div class="rt-line">
-          ${icon(app)}<div class="rt-name"><b>${esc(app.name)}</b><small title="${summary}">${summary}</small>${desktop ? '<small data-codex-advice hidden></small>' : ""}</div>
+          ${icon(app)}<div class="rt-name"><b>${esc(app.name)}</b><small title="${summary}">${summary}</small>${codex ? '<small data-codex-advice hidden></small>' : ""}</div>
           ${controls}</div></article>`;
         })
         .join("");
@@ -1434,10 +1436,9 @@
         (hiddenActive.length
           ? `<p class="rt-note">${esc(hiddenActive.map((app) => app.name).join("、"))} 的接入仍保留。重新勾选后可以调整。</p>`
           : "");
-      const restart = ui('[data-action="restart-codex"]', agents);
       const hint = ui(".rt-context-hint", agents);
       if (hint) bindContextHint(hint);
-      if (restart) renderCodexAction(restart);
+      renderCodexStatus();
     }
     function modelSources(app, groups, modelId, forDefault = false) {
       const sources = groups.assignments
@@ -1535,9 +1536,9 @@
           await reload();
           manageAgent(agent, undefined, selected);
           ui("#rt-configured").scrollTop = top;
-          tell(setDefault ? `已将 ${modelId} 设为 ${app.name} 的默认模型。请重新加载客户端。`
-            : missing ? `已修复 ${app.name} 的默认模型。请重新加载客户端。`
-            : `已从 ${app.name} 的所选配置移除 ${modelId}。请重新加载客户端。`);
+          tell(setDefault ? `已将 ${modelId} 设为 ${app.name} 的默认模型。${reloadHint(agent)}`
+            : missing ? `已修复 ${app.name} 的默认模型。${reloadHint(agent)}`
+            : `已从 ${app.name} 的所选配置移除 ${modelId}。${reloadHint(agent)}`);
           ui('[role="tab"][aria-selected="true"]').focus({ preventScroll: true });
         },
         null,
@@ -1601,6 +1602,26 @@
       };
       void prepare();
     }
+    async function checkDesktopRestart(control) {
+      control.hidden = true;
+      try {
+        control.hidden = (await call("codex_desktop_running")) !== true;
+      } catch {
+        // A failed process check must never offer to launch a desktop app.
+      }
+    }
+    async function restartDesktop(control) {
+      control.disabled = true;
+      control.textContent = "正在重启…";
+      try {
+        await call("restart_codex");
+        tell("Codex 桌面端已重启。");
+      } finally {
+        control.disabled = false;
+        control.textContent = "重启 Codex 桌面端";
+        await checkDesktopRestart(control);
+      }
+    }
     function manageAgent(agent, issue, selectedIds = new Set()) {
       const app = client(agent);
       if (!editable(app)) return;
@@ -1649,6 +1670,7 @@
         <div class="rt-model-tabs"><div role="tablist" aria-label="${esc(app.name)} 的模型">${tabList}</div>${addAll}</div>
         <div class="rt-model-panes">
         <div id="rt-configured" role="tabpanel" aria-labelledby="rt-configured-tab" tabindex="0">
+          ${agent === "codex" && managed && !assignments.length ? '<p class="rt-note" data-codex-verification></p>' : ""}
           ${assignments
             .filter((target) => target.problem)
             .map(targetRow)
@@ -1687,6 +1709,11 @@
       const controls = fields("[data-model-pane]");
       const next = ui('[type="submit"]');
       const finish = ui('footer [data-rt="dismiss"]');
+      if (agent === "codex") {
+        renderCodexStatus();
+        finish.insertAdjacentHTML("beforebegin", '<button type="button" class="rt-button plain" data-rt="restart-desktop" title="请先完成桌面端当前任务。此操作不影响 T3 或 CLI。" hidden>重启 Codex 桌面端</button>');
+        void checkDesktopRestart(ui('[data-rt="restart-desktop"]'));
+      }
       const sync = () => {
         const count = fields('[name="chosen"]:checked').length;
         next.disabled = !count;
@@ -1982,6 +2009,7 @@
           const chosen = new FormData(form).getAll("apply");
           if (!chosen.length) throw new Error("没有选中可以应用的目标。");
           let count = 0;
+          const changed = new Set();
           for (const i of chosen) {
             const section = ui(`[data-preview="${i}"]`);
             const row = results[i];
@@ -1990,6 +2018,7 @@
             box.disabled = true;
             try {
               await call("apply_application", { ticket: row.value.ticket });
+              if (!row.value.unchanged) changed.add(row.value.selection.agent);
               outcome.textContent = "已写入，等待请求验证。";
               count++;
             } catch (error) {
@@ -2016,7 +2045,9 @@
             navigate("agents");
           }
           await reload(
-            `已应用 ${count} 个目标。${count === chosen.length ? "请重载对应客户端。" : "未成功的目标可单独重试。"}`,
+            `已应用 ${count} 个目标。` +
+              (changed.size ? reloadHint(changed.size === 1 ? [...changed][0] : null) : "") +
+              (count === chosen.length ? "" : "未成功的目标可单独重试。"),
           );
         },
         null,
@@ -2051,6 +2082,9 @@
           break;
         case "close":
           close();
+          break;
+        case "restart-desktop":
+          await restartDesktop(control);
           break;
         case "manage":
           manageAgent(id);
@@ -2154,14 +2188,14 @@
             async () => {
               await call("release_target", { id });
               close();
-              await reload("已解除接入。");
+              await reload("已解除接入。" + reloadHint(target.selection.agent));
             },
           );
           break;
         case "retry":
           await call("retry_target", { id });
           close();
-          await reload("已重试，请重载对应客户端。");
+          await reload("已重试。" + reloadHint(target.selection.agent));
           break;
         case "key":
           keyEditor(id || null);
@@ -2227,6 +2261,7 @@
     return {
       reorder,
       notify: tell,
+      reloadHint,
       sourceName,
       managedAgentCount: () => managed?.length,
       managedModels: () => managedModels(state),

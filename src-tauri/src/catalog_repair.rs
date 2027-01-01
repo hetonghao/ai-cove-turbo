@@ -30,8 +30,6 @@ pub(crate) fn failed_status(mut status: CatalogStatus, error: &CatalogError) -> 
         "error".to_owned()
     };
     status.problem = Some(error.problem());
-    status.loaded = false;
-    status.restart_required = false;
     status.request_verified = false;
     status
 }
@@ -249,17 +247,13 @@ pub(super) fn repair_catalog_with_executable(
         }
         write_record(recovery_path, &repaired)?;
     }
-    let mut status = if points_to_turbo
-        && (rebuild_record || record.as_ref().is_some_and(|record| !record.released))
+    if points_to_turbo && (rebuild_record || record.as_ref().is_some_and(|record| !record.released))
     {
         // 恢复可用快照后先原样加载；下次同步再合并 Codex 内置目录。
-        read_catalog(home, config_path, recovery_path, true, false, false)?
+        read_catalog(home, config_path, recovery_path, false)
     } else {
-        ensure_catalog_with_executable(home, config_path, recovery_path, bundled_executable)?
-    };
-    status.restart_required = true;
-    status.loaded = false;
-    Ok(status)
+        ensure_catalog_with_executable(home, config_path, recovery_path, bundled_executable)
+    }
 }
 
 fn prepare_repair_document(bytes: Vec<u8>) -> Result<Vec<u8>, CatalogError> {

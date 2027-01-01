@@ -88,8 +88,6 @@ pub(crate) fn read_metadata(home: &Path) -> CatalogMetadata {
 #[derive(Clone, Copy)]
 struct CatalogSyncOptions<'a> {
     expected_revision: &'a str,
-    restart_required: bool,
-    loaded: bool,
     request_verified: bool,
     bundled_executable: Option<&'a Path>,
 }
@@ -99,8 +97,6 @@ pub(crate) fn sync_catalog(
     config_path: &Path,
     recovery_path: &Path,
     expected_revision: &str,
-    restart_required: bool,
-    loaded: bool,
     request_verified: bool,
 ) -> Result<CatalogStatus, CatalogError> {
     sync_catalog_with_executable(
@@ -109,8 +105,6 @@ pub(crate) fn sync_catalog(
         recovery_path,
         CatalogSyncOptions {
             expected_revision,
-            restart_required,
-            loaded,
             request_verified,
             bundled_executable: None,
         },
@@ -155,13 +149,7 @@ fn sync_catalog_with_executable(
         },
     )?;
     let modified = reinitialized || changed;
-    status_from_file(
-        &fixed_path,
-        &record,
-        options.restart_required || modified,
-        options.loaded && !modified,
-        options.request_verified && !modified,
-    )
+    status_from_file(&fixed_path, &record, options.request_verified && !modified)
 }
 
 pub(crate) fn revision(bytes: &[u8]) -> String {
@@ -223,8 +211,6 @@ pub(crate) fn starting_status(home: &Path) -> CatalogStatus {
         difference_counts: Default::default(),
         context: ContextStatus::default(),
         codex_context_limits: Default::default(),
-        restart_required: false,
-        loaded: false,
         request_verified: false,
         revision: String::new(),
         problem: None,
@@ -278,7 +264,7 @@ fn pending_snapshot(
     {
         return Err(CatalogError::OwnershipConflict);
     }
-    let mut status = status_from_file(&fixed, record, false, false, false)?;
+    let mut status = status_from_file(&fixed, record, false)?;
     status.state = "external".into();
     Ok(status)
 }
@@ -330,8 +316,6 @@ fn resume_existing(
             &record,
         )?;
     }
-    // 异常退出后不能从目录内容推断旧进程是否已经加载过窗口变更。
-    let managed_window = matches!(record.window_policy, context::WindowPolicy::PerModel(_));
     if record.released {
         context::acquire(&mut record, recovery_path, pointer.as_deref())?;
         if record.released {
@@ -341,15 +325,14 @@ fn resume_existing(
         context::observe(&mut record, recovery_path)?;
         rewrite_stale_fixed_pointer(config_path, pointer.as_deref(), &fixed_path)?;
     }
-    let (record, changed) = sync_catalog_from_root_with_executable(
+    let (record, _) = sync_catalog_from_root_with_executable(
         &fixed_path,
         recovery_path,
         record,
         bundled_executable,
         "",
     )?;
-    let modified = changed || reinitialized || managed_window;
-    status_from_file(&fixed_path, &record, modified, !modified, false)
+    status_from_file(&fixed_path, &record, false)
 }
 
 fn create_catalog(
@@ -416,7 +399,7 @@ fn create_catalog(
             return Err(error);
         }
     }
-    status_from_file(&fixed_path, &record, changed_config, false, false)
+    status_from_file(&fixed_path, &record, false)
 }
 
 fn new_ownership_record(
@@ -501,15 +484,13 @@ pub(crate) fn reclaim_catalog(
     if record.released {
         return Err(CatalogError::OwnershipConflict);
     }
-    status_from_file(&fixed_path, &record, true, false, false)
+    status_from_file(&fixed_path, &record, false)
 }
 
 pub(crate) fn read_catalog(
     home: &Path,
     config_path: &Path,
     recovery_path: &Path,
-    restart_required: bool,
-    loaded: bool,
     request_verified: bool,
 ) -> Result<CatalogStatus, CatalogError> {
     let fixed_path = fixed_catalog_path(home);
@@ -521,13 +502,7 @@ pub(crate) fn read_catalog(
     if !is_fixed_pointer(pointer.as_deref(), &fixed_path) {
         return Err(CatalogError::OwnershipConflict);
     }
-    status_from_file(
-        &fixed_path,
-        &record,
-        restart_required,
-        loaded,
-        request_verified,
-    )
+    status_from_file(&fixed_path, &record, request_verified)
 }
 
 pub(crate) fn update_catalog(
@@ -633,7 +608,7 @@ pub(crate) fn update_catalog(
         &previous_metadata,
         &metadata,
     )?;
-    status_from_file(&fixed_path, &record, true, false, false)
+    status_from_file(&fixed_path, &record, false)
 }
 
 pub(crate) fn save_catalog_models(
@@ -692,7 +667,7 @@ pub(crate) fn save_catalog_models_with_removals(
         &previous_metadata,
         &metadata,
     )?;
-    status_from_file(&fixed_path, &record, true, false, false)
+    status_from_file(&fixed_path, &record, false)
 }
 
 fn write_catalog_edit(
@@ -1632,7 +1607,7 @@ pub(crate) fn restore_catalog_bytes(
         return Err(CatalogError::ContentChanged);
     }
     write_atomic(&fixed_path, bytes)?;
-    status_from_file(&fixed_path, &record, true, false, false)
+    status_from_file(&fixed_path, &record, false)
 }
 
 pub(crate) fn restore_catalog(
@@ -1661,8 +1636,6 @@ pub(crate) fn restore_catalog(
         difference_counts: Default::default(),
         context: ContextStatus::default(),
         codex_context_limits: Default::default(),
-        restart_required: false,
-        loaded: false,
         request_verified: false,
         revision: String::new(),
         problem: None,
@@ -1883,7 +1856,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["alpha", "beta", "gpt-5.6-sol"]
         );
-        assert!(status.restart_required);
+        assert!(!status.request_verified);
         assert_eq!(status.models[0].display_name, "Alpha");
         Ok(())
     }
@@ -1908,8 +1881,6 @@ mod tests {
             &recovery,
             CatalogSyncOptions {
                 expected_revision: &initial.revision,
-                restart_required: false,
-                loaded: false,
                 request_verified: false,
                 bundled_executable: Some(&executable),
             },
@@ -1923,7 +1894,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["alpha", "beta", "gpt-5.6-sol"]
         );
-        assert!(status.restart_required);
+        assert!(!status.request_verified);
         Ok(())
     }
 
@@ -1955,7 +1926,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["alpha", "beta", "gpt-5.6-sol"]
         );
-        assert!(status.restart_required);
+        assert!(!status.request_verified);
         assert_eq!(status.models[0].display_name, "Alpha");
         assert_eq!(status.models[1].visibility, "hide");
         restore_catalog(root.path(), &config, &recovery)?;
@@ -2180,7 +2151,7 @@ mod tests {
         assert_eq!(status.compact_limit, Some(123_456));
         let after_crash = restart()?;
         assert_eq!(after_crash.context.global_window, None);
-        assert!(after_crash.restart_required && !after_crash.loaded);
+        assert!(!after_crash.request_verified);
         for _ in 0..2 {
             restore_catalog(home, &config, &recovery)?;
             let restored = catalog_storage::read_config(&config)?;
@@ -2196,7 +2167,7 @@ mod tests {
             assert_eq!(read_catalog_pointer(&config)?.as_ref(), Some(&source));
             let next = restart()?;
             assert_eq!(next.context.global_window, None);
-            assert!(next.restart_required && !next.loaded && !next.request_verified);
+            assert!(!next.request_verified);
         }
         restore_catalog(home, &config, &recovery)?;
         fs::write(
@@ -2239,8 +2210,6 @@ mod tests {
                     &recovery,
                     CatalogSyncOptions {
                         expected_revision: &initial.revision,
-                        restart_required: false,
-                        loaded: true,
                         request_verified: true,
                         bundled_executable: Some(&home.join("missing-cli")),
                     },
@@ -2609,13 +2578,8 @@ mod tests {
             catalog_storage::read_metadata(&fixed_catalog_path(root.path())).root_seen_slugs,
             vec!["grok-4.6".to_owned()]
         );
-        let status_after_first_root = status_from_file(
-            &fixed_catalog_path(root.path()),
-            &record,
-            true,
-            false,
-            false,
-        )?;
+        let status_after_first_root =
+            status_from_file(&fixed_catalog_path(root.path()), &record, false)?;
         let grok_after_first_root = status_after_first_root
             .models
             .iter()
@@ -2650,13 +2614,7 @@ mod tests {
             Some(&executable),
             "",
         )?;
-        let status = status_from_file(
-            &fixed_catalog_path(root.path()),
-            &record,
-            true,
-            false,
-            false,
-        )?;
+        let status = status_from_file(&fixed_catalog_path(root.path()), &record, false)?;
         let gemini = status
             .models
             .iter()
@@ -2716,13 +2674,7 @@ mod tests {
             Some(&invalid),
             "",
         )?;
-        let status = status_from_file(
-            &fixed_catalog_path(root.path()),
-            &record,
-            false,
-            false,
-            false,
-        )?;
+        let status = status_from_file(&fixed_catalog_path(root.path()), &record, false)?;
         let grok = status
             .models
             .iter()
@@ -2786,13 +2738,7 @@ mod tests {
             Some(&bundled),
             "",
         )?;
-        let synced = status_from_file(
-            &fixed_catalog_path(root.path()),
-            &record,
-            true,
-            false,
-            false,
-        )?;
+        let synced = status_from_file(&fixed_catalog_path(root.path()), &record, false)?;
         let synced_alpha = synced
             .models
             .iter()
@@ -2882,13 +2828,7 @@ mod tests {
             Some(&bundled),
             "",
         )?;
-        let status = status_from_file(
-            &fixed_catalog_path(root.path()),
-            &record,
-            false,
-            true,
-            false,
-        )?;
+        let status = status_from_file(&fixed_catalog_path(root.path()), &record, false)?;
         assert!(!status.models.iter().any(|m| m.slug == "remote-basic"));
         let review = catalog_differences(root.path(), &config, &recovery)?;
         assert!(!review.models.contains_key("remote-basic"));
@@ -3034,7 +2974,7 @@ mod tests {
         metadata.root_seen_slugs = vec!["alpha".to_owned()];
         metadata.root_removed_slugs = vec!["beta".to_owned()];
         save_metadata(root.path(), &metadata)?;
-        let owned = read_catalog(root.path(), &config, &recovery, false, false, false)?;
+        let owned = read_catalog(root.path(), &config, &recovery, false)?;
 
         write_catalog_pointer(&config, None)?;
         let error = ensure_catalog(root.path(), &config, &recovery).unwrap_err();
@@ -3056,13 +2996,13 @@ mod tests {
         fs::copy(&source, &external)?;
         write_catalog_pointer(&config, Some(&external))?;
         assert!(matches!(
-            read_catalog(root.path(), &config, &recovery, false, false, false),
+            read_catalog(root.path(), &config, &recovery, false),
             Err(CatalogError::OwnershipConflict)
         ));
         let status = ensure_catalog(root.path(), &config, &recovery);
         assert!(matches!(status, Err(CatalogError::OwnershipConflict)));
         let reclaimed = reclaim_catalog(root.path(), &config, &recovery)?;
-        assert!(reclaimed.restart_required);
+        assert!(!reclaimed.request_verified);
         assert!(fs::read_to_string(config)?.contains("ai_cove_turbo.json"));
         Ok(())
     }
@@ -3087,7 +3027,7 @@ mod tests {
             }],
             &current.revision,
         )?;
-        assert!(status.restart_required);
+        assert!(!status.request_verified);
         assert_eq!(status.changes.len(), 2);
         let written = fs::read_to_string(fixed_catalog_path(root.path()))?;
         assert!(written.contains("unknown"));
@@ -3159,7 +3099,7 @@ mod tests {
             r#"{"models":[{"slug":"alpha","display_name":"Alpha v2","description":"a2","visibility":"list","priority":2,"unknown":"changed","truncation_policy":{"mode":"bytes","limit":10000},"shell_type":"shell_command","support_verbosity":true},{"slug":"gamma","display_name":"Gamma","description":"g","visibility":"list","priority":3,"new_field":{"nested":true},"truncation_policy":{"mode":"bytes","limit":10000},"shell_type":"shell_command","support_verbosity":true}]}"#,
         )?;
 
-        let status = read_catalog(root.path(), &config, &recovery, true, false, false)?;
+        let status = read_catalog(root.path(), &config, &recovery, false)?;
         let fields = status
             .changes
             .iter()

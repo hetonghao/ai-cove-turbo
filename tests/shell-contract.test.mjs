@@ -249,7 +249,6 @@ test("Tauri 前端通过约定命令读取和修改真实状态", async () => {
     "set_websocket",
     "set_autostart",
     "set_dock_visible",
-    "restart_codex",
     "retry_takeover",
     "set_ai_cove_upstream",
     "confirm_non_ai_cove",
@@ -302,8 +301,10 @@ test("模型候选共用一份清单和编辑表单，保留紧凑行、拖拽�
   assert.match(configPanel, /b-model-catalog b-model-catalog--wide/);
   assert.doesNotMatch(globalSettings, /restart-codex|restart-prerequisite|重启 Codex/);
   assert.match(configPanel, /data-model-catalog-actions[^>]*hidden/);
-  assert.equal((routing.match(/data-action="restart-codex" data-managed/g) || []).length, 1);
+  assert.doesNotMatch(routing, /data-action="restart-codex"/);
   assert.match(routing, /data-codex-status/);
+  assert.match(routing, /"codex_desktop_running"/);
+  assert.match(routing, /"restart_codex"/);
   assert.match(routing, /data-rt="start-pick"/);
   assert.match(routing, /拖动调整优先级/);
   assert.match(routing, /list.move\(state.catalog.models/);
@@ -479,7 +480,7 @@ test("模型编辑器收敛为必需字段与高级配置", async () => {
   assert.match(css, /\.b-model-editor__presets\s*\{[\s\S]*?display:\s*flex;[\s\S]*?flex:\s*0 0 auto;[\s\S]*?white-space:\s*nowrap;/);
 });
 
-test("模型请求验证必须命中重启后的目标模型", async () => {
+test("模型请求验证必须命中配置变更后的目标模型", async () => {
   const runtime = await readFile(new URL("../src-tauri/src/runtime.rs", import.meta.url), "utf8");
   const traffic = await readFile(new URL("../src-tauri/src/proxy/traffic.rs", import.meta.url), "utf8");
 
@@ -558,14 +559,14 @@ test("模型目录只在窗口回到前台和 Codex 重启后同步", async () =
   const runtime = (await readFile(new URL("../src-tauri/src/runtime.rs", import.meta.url), "utf8")).replaceAll("\r\n", "\n");
   const focusedStart = lib.indexOf("WindowEvent::Focused(true)");
   const focused = lib.slice(focusedStart, lib.indexOf(".build(tauri::generate_context", focusedStart));
-  const restartedStart = runtime.indexOf("pub(crate) fn mark_desktop_restarted");
-  const restarted = runtime.slice(restartedStart, runtime.indexOf("pub(crate) async fn model_catalog", restartedStart));
+  const restartedStart = lib.indexOf("async fn restart_codex(");
+  const restarted = lib.slice(restartedStart, lib.indexOf("async fn retry_takeover", restartedStart));
   const initializeStart = runtime.indexOf("pub(crate) async fn initialize(");
   const initialize = runtime.slice(initializeStart, runtime.indexOf("pub(crate) async fn status(", initializeStart));
 
   assert.notEqual(focusedStart, -1);
   assert.match(focused, /refresh_catalog\(/);
-  assert.match(restarted, /self\.refresh_catalog\(\)/);
+  assert.match(restarted, /runtime\.refresh_catalog\(\)/);
   assert.match(initialize, /ensure_catalog\(/);
   assert.match(initialize, /catalog_last_sync_ms\s*\.store\(/);
   assert.doesNotMatch(initialize, /self\.refresh_catalog\(\)/);

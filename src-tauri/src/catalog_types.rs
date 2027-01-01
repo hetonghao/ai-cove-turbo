@@ -447,8 +447,6 @@ pub(crate) struct CatalogStatus {
     pub(crate) difference_counts: BTreeMap<String, usize>,
     pub(crate) context: super::context::ContextStatus,
     pub(crate) codex_context_limits: BTreeMap<String, u64>,
-    pub(crate) restart_required: bool,
-    pub(crate) loaded: bool,
     pub(crate) request_verified: bool,
     pub(crate) revision: String,
     pub(crate) problem: Option<CatalogProblem>,

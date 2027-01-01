@@ -1228,10 +1228,6 @@ body:not([data-active-tab="config"]) .rt-notice,
   overflow-wrap: anywhere;
   color: var(--turbo-model-editor-error-color);
 }
-.rt-restart[data-required="true"] {
-  color: var(--rt-action);
-  border-color: var(--rt-edge);
-}
 .rt-manage {
   justify-content: center;
   gap: 4px;
@@ -1268,6 +1264,12 @@ body:not([data-active-tab="config"]) .rt-notice,
 .rt-dialog:has([data-manager]) footer {
   margin-top: 0;
   padding-block: 12px;
+}
+.rt-dialog footer [data-rt="restart-desktop"] {
+  margin-right: auto;
+}
+.rt-dialog footer:has([type="submit"]:not([hidden])) [data-rt="restart-desktop"] {
+  display: none;
 }
 .rt-body:has([data-manager]),
 [data-manager] {
@@ -1717,13 +1719,6 @@ body:not([data-active-tab="config"]) .rt-notice,
     display: grid;
     gap: 4px;
     justify-items: end;
-  }
-  .rt-agent .rt-actions:has(.rt-restart:not([hidden])) {
-    grid-template-columns: auto auto;
-    column-gap: 8px;
-  }
-  .rt-agent .rt-actions:has(.rt-restart:not([hidden])) .rt-manage {
-    grid-column: 1 / -1;
   }
   .rt-agent .rt-manage {
     padding-inline: 8px 4px;

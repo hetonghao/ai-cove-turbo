@@ -78,7 +78,7 @@ async fn per_model_window_survives_native_and_legacy_restarts() -> TestResult {
                     .iter()
                     .any(|model| model.slug == "writer" && model.context_window == Some(872_000))
             );
-            assert!(status.catalog.restart_required && !status.catalog.loaded);
+            assert!(!status.catalog.request_verified);
             app.shutdown().await?;
             check_window(&paths, false)?;
         }

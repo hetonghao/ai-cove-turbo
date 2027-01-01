@@ -66,7 +66,7 @@ export async function checkLayout(page, snap) {
   assert.equal(await page.evaluate(() => window.agentTest.calls.filter((c) => c === "discover_models").length), 2);
   await page.keyboard.press("Escape");
   await switchView("agents");
-  await read('[data-action="restart-codex"]').filter({ hasText: "启动" }).waitFor();
+  await read("[data-codex-status]").filter({ hasText: "已接管" }).waitFor();
   assert.equal(await read(".rt-agent .rt-status.managed").count(), 4);
   await align(".rt-agent .rt-status.managed", "right");
   await align(".rt-agent .rt-manage", "right");

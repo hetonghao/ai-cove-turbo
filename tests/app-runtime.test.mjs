@@ -74,8 +74,6 @@ async function catalogHarness({ context, failSave = false, failDiscovery = false
       ]),
     ],
     changes: [],
-    restartRequired: false,
-    loaded: true,
     requestVerified: false,
     revision: "revision-1",
     problem: catalogProblem,
@@ -212,7 +210,6 @@ async function catalogHarness({ context, failSave = false, failDiscovery = false
   discoveryFilter.matches = (selector) => selector.includes("[data-model-discovery-filter]");
   const importAllAction = element({ action: "import-all-models" });
   importAllAction.closest = (selector) => selector === "[data-action]" ? importAllAction : null;
-  const restartControl = element({ action: "restart-codex" });
   const repairControl = element({ action: "repair-model-catalog" });
   repairControl.hidden = true;
   repairControl.closest = (selector) => selector === "[data-action]" ? repairControl : null;
@@ -241,8 +238,7 @@ async function catalogHarness({ context, failSave = false, failDiscovery = false
     target.closest = (selector) => selector === "[data-action]" ? target : null;
     return target;
   });
-  restartControl.closest = (selector) => selector === "[data-config-view]" ? documentBody : selector === "[data-action]" ? restartControl : null;
-  actions.push(...menuActions, restartControl);
+  actions.push(...menuActions);
   actions.push(repairControl);
   actions.push(importAllAction);
   const notice = element(), summary = element(), detail = element(), choices = element();
@@ -292,7 +288,7 @@ async function catalogHarness({ context, failSave = false, failDiscovery = false
       if (args.expectedWindow !== status.catalog.context.globalWindow) throw new Error("配置已变化");
       const context = { ...status.catalog.context, mode: args.perModel ? "perModel" : "global" };
       if (args.perModel) context.globalWindow = null;
-      status.catalog = { ...status.catalog, context, restartRequired: args.perModel, loaded: !args.perModel };
+      status.catalog = { ...status.catalog, context, requestVerified: false };
       return status.catalog;
     }
     if (command === "repair_model_catalog") {
@@ -302,14 +298,12 @@ async function catalogHarness({ context, failSave = false, failDiscovery = false
         problem: null,
         models: discoveredModels,
         revision: "repaired",
-        restartRequired: true,
-        loaded: false,
       };
       return status.catalog;
     }
     if (command === "update_model_catalog") {
       if (failSave) throw new Error("save failed");
-      return { ...catalog, models: args.updates, restartRequired: true, loaded: false, revision: "revision-2" };
+      return { ...catalog, models: args.updates, revision: "revision-2" };
     }
     if (command === "discover_model_catalog") {
       if (failDiscovery) throw new Error("discovery failed");
@@ -321,7 +315,7 @@ async function catalogHarness({ context, failSave = false, failDiscovery = false
       const removed = new Set(args.removeSlugs || []);
       const models = status.catalog.models.filter((model) => !removed.has(model.slug)).map((model) => args.models.find((candidate) => candidate.slug === model.slug) || model);
       models.push(...args.models.filter(({ slug }) => !models.some((model) => model.slug === slug)));
-      return { catalog: { ...status.catalog, models, restartRequired: true, loaded: false, revision: "revision-2" }, modelPolicy: args.policy };
+      return { catalog: { ...status.catalog, models, revision: "revision-2" }, modelPolicy: args.policy };
     }
     if (command === "update_model_policy") {
       if (failSave) throw new Error("policy save failed");
@@ -506,8 +500,6 @@ async function catalogHarness({ context, failSave = false, failDiscovery = false
     visible(action) { return actions.find((target) => target.dataset.action === action)?.hidden === false; },
     catalogActionsVisible() { return catalogActions.hidden === false; },
     draftActionsVisible() { return draftActions.hidden === false; },
-    restartRequired() { return restartControl.dataset.required === "true"; },
-    restartVisible() { return restartControl.hidden === false; },
     catalogState() { return status.catalog.state; },
     order() { return [...domOrder]; },
     async tick() {
@@ -651,8 +643,6 @@ test("模型候选保存、撤销、拖拽和失败恢复走真实命令边界",
     { slug: "alpha", visibility: "hide", priority: 2 },
   ]);
   assert.equal(save.args.expectedRevision, "revision-1");
-  assert.equal(saved.restartVisible(), true);
-  assert.equal(saved.restartRequired(), true);
   assert.equal(saved.visible("save-model-settings"), false);
   assert.equal(saved.visible("undo-model-settings"), false);
   assert.equal(saved.catalogActionsVisible(), false);
@@ -908,8 +898,6 @@ test("模型按能力自动选路，旧 HTTP 偏好不会遮蔽新的 WS 能力"
   await harness.setCapabilities({ beta: { transport: "websocket", reasonCode: "ok" } });
   assert.match(harness.list.innerHTML, /data-model-slug="beta".*WS 可用/);
   assert.equal(harness.disabled("save-model-settings"), true);
-  assert.equal(harness.restartVisible(), false);
-  assert.equal(harness.restartRequired(), false);
 });
 
 test("model_not_allowed 使用面向用户的 AI Cove 提示", async () => {
@@ -1082,7 +1070,7 @@ test("上游发现失败不应把模型目录标记为保存错误", async () =>
   assert.match(harness.discoveryList().innerHTML, /discovery failed.*重新发现/);
 });
 
-test("空目录的修复按钮恢复候选，并提示重启 Codex", async () => {
+test("空目录的修复按钮恢复候选并清除错误", async () => {
   const harness = await catalogHarness({
     initialConfigView: "catalog",
     catalogProblem: { canRepair: true, message: "本地目录无法使用", detail: "invalid catalog" },
@@ -1099,7 +1087,6 @@ test("空目录的修复按钮恢复候选，并提示重启 Codex", async () =>
 
   assert.deepEqual(harness.order(), ["restored-model"]);
   assert.equal(harness.visible("repair-model-catalog"), false);
-  assert.equal(harness.restartVisible(), true);
 });
 
 test("模型上下文待确认时不再显示额外提示", async () => {
@@ -1281,7 +1268,6 @@ test("全局覆盖提示只计入受影响的模型，改为按模型管理保�
   h.toggleVisibility("alpha");
   await h.click("keep-global-window");
   assert.equal(h.notice.hidden, true);
-  assert.equal(h.restartVisible(), false);
   h.editModel();
   assert.match(h.editorField("window").textContent, /全局 600k.*上限 500k.*475k/);
   h.inputEditor("context-window", 872000);
@@ -1290,7 +1276,6 @@ test("全局覆盖提示只计入受影响的模型，改为按模型管理保�
   assert.equal(h.editorField("context-window").value, "872000");
   assert.match(h.editorField("window").textContent, /828.4k.*5%/);
   assert.equal(h.editorField("per-model").hidden, true);
-  assert.equal(h.restartVisible(), true);
   assert.equal(h.disabled("save-model-settings"), false);
   assert.deepEqual(h.calls.filter(c => c.command === "choose_context_window").map(c => [c.args.expectedWindow, c.args.perModel]), [[600000, false], [600000, true]]);
   assert.ok(!h.calls.some(c => c.command === "save_model_settings"));
@@ -1732,9 +1717,8 @@ async function liveRecoveryHarness(status, managedModels, managedAgentCount) {
   const title = element();
   const message = element();
   const action = element({ action: "open-config" });
-  const codex = element({ fallback: "" });
+  const codex = element({ fallback: "已接管", managed: "true" });
   const hint = element();
-  const restart = element({ action: "restart-codex", managed: "true" });
   const httpOnly = element({ visible: "websocket-no-models" });
   const verify = element({ visible: "websocket-verification" });
   const strands = element();
@@ -1755,7 +1739,7 @@ async function liveRecoveryHarness(status, managedModels, managedAgentCount) {
     querySelectorAll(selector) {
       if (selector === "[data-strands]") return [strands];
       if (selector === "[data-visible]") return [httpOnly, verify];
-      return selector === "[data-state]" ? states : selector === "[data-action]" ? [restart] : [];
+      return selector === "[data-state]" ? states : [];
     },
   };
   const window = {
@@ -1772,7 +1756,7 @@ async function liveRecoveryHarness(status, managedModels, managedAgentCount) {
 
   await runApp(source, { document, window, URL, Intl });
   await new Promise((resolve) => setImmediate(resolve));
-  return { action, message, recovery, title, states, codex, hint, restart, httpOnly, verify, strands, agentsReady };
+  return { action, message, recovery, title, states, codex, hint, httpOnly, verify, strands, agentsReady };
 }
 
 test("已接管模型按实际端点判断 HTTP，仅已知可用的通道免于 WS 验证", async () => {
@@ -1961,19 +1945,14 @@ test("Tauri 首帧在真实状态返回前保持未验证", async () => {
   assert.deepEqual(invoked, ["get_app_status"]);
 });
 
-test("Codex 行按桌面状态显示启动、重启和验证，运行偏好不受影响", async () => {
-  for (const [codexState, label, action] of [
-    ["restart_required", "待重启", "重启"], ["waiting_start", "已接管", "启动"],
-    ["restarting", "正在重启", "重启中…"], ["waiting_request", "等待请求", "重启"],
-    ["active", "已生效", "重启"], ["assigned", "已配置 · 待验证", "重启"],
-  ]) {
-    const { codex, restart, recovery, states } = await liveRecoveryHarness({
+test("Codex 已接管时不要求启动或重启桌面端", async () => {
+  for (const codexState of ["restart_required", "waiting_start", "restarting", "waiting_request", "active", "assigned", "restart_failed"]) {
+    const { codex, hint, recovery, states } = await liveRecoveryHarness({
       serviceHealthy: true, configState: "managed", codexState, websocketHandshakes: 1,
     });
-    assert.equal(codex.textContent, label);
-    if (codexState === "waiting_start") assert.equal(codex.classList.contains("warning"), false);
-    assert.equal(restart.textContent, action);
-    assert.equal(restart.disabled, codexState === "restarting");
+    assert.equal(codex.textContent, "已接管");
+    assert.equal(codex.classList.contains("warning"), false);
+    assert.equal(hint.hidden, true);
     assert.equal(recovery.hidden, true);
     assert.doesNotMatch(states[1].textContent, /Codex|重启/);
   }
@@ -1995,41 +1974,27 @@ test("Codex 桌面会话的 401 不会被其他会话的成功请求掩盖", asy
   ]) {
     const view = await liveRecoveryHarness({ serviceHealthy: true, configState: "managed", codexState: "active",
       websocketEnabled: false, recentRequests: events });
-    assert.equal(view.codex.textContent, warning ? "认证失败" : "已生效");
+    assert.equal(view.codex.textContent, warning ? "认证失败" : "已接管");
     assert.equal(view.codex.classList.contains("warning"), warning);
     assert.equal(view.hint.hidden, !warning);
     if (warning) assert.match(view.hint.textContent, /401.*密钥/);
-    assert.equal(view.restart.dataset.required, "false");
   }
 });
 
-test("仅 Codex 自己持续回退时才在智能体行建议重启", async () => {
-  const recentRequests = [60, 50, 40, 30, 20, 10].map((age) => ({
-    timestampMs: Date.now() - age * 1000, path: "/v1/responses", route: "directHttp", result: "success",
-  }));
-  for (const agent of [undefined, "pi", "codex"]) {
-    for (const restored of [false, true]) {
-      const events = recentRequests.map((r) => ({ ...r, origin: { agent } }));
-      if (restored) events[0].route = "hybridWs";
-      const { hint, recovery, restart } = await liveRecoveryHarness({ serviceHealthy: true, configState: "managed",
-        codexState: "active", websocketEnabled: true, recentRequests: events });
-      assert.equal(recovery.hidden, true);
-      assert.equal(hint.hidden, agent !== "codex");
-      assert.equal(restart.dataset.required, String(agent === "codex"));
-      if (agent === "codex") assert.match(hint.textContent, restored ? /部分旧任务/ : /近期请求/);
+test("Codex 接管状态独立于 HTTP、WebSocket 和模型目录重载", async () => {
+  for (const route of ["directHttp", "hybridWs"]) {
+    const recentRequests = [60, 50, 40, 30, 20, 10].map((age) => ({
+      timestampMs: Date.now() - age * 1000, path: "/v1/responses", route, result: "success",
+      agent: "codex", status: route === "directHttp" ? 200 : 101, transport: route === "directHttp" ? "HTTP" : "WS",
+    }));
+    for (const restartRequired of [false, true]) {
+      const view = await liveRecoveryHarness({ serviceHealthy: true, configState: "managed",
+        codexState: "active", websocketEnabled: true, recentRequests, catalog: { restartRequired } });
+      assert.equal(view.codex.textContent, "已接管");
+      assert.equal(view.hint.hidden, true);
+      assert.equal(view.codex.classList.contains("warning"), false);
     }
   }
-});
-
-test("Codex 重启失败时只在智能体行显示失败原因和重试入口", async () => {
-  const configMessage = "未找到 Codex Desktop 安装，请手动打开 Codex 后重试";
-  const { hint, restart, recovery, codex } = await liveRecoveryHarness({
-    serviceHealthy: true, configState: "managed", codexState: "restart_failed", restartRequired: true, configMessage,
-  });
-  assert.equal(recovery.hidden, true);
-  assert.equal(codex.textContent, "重启失败");
-  assert.equal(hint.textContent, configMessage);
-  assert.equal(restart.getAttribute("aria-label"), "重试启动 Codex");
 });
 
 test("HTTP AI Cove 上游显示 HTTPS 修复提示而不是离线故障", async () => {
@@ -2087,78 +2052,6 @@ test("HTTP AI Cove 上游的聚合状态使用待调整而不是阻塞或离线"
   assert.equal(servicePrerequisite.dataset.status, "required");
   assert.equal(http.textContent, "等待配置");
   assert.equal(http.dataset.status, "required");
-});
-
-test("最新 Responses 请求已恢复 WebSocket 时不再提示重启", async () => {
-  // Given: 一段持续 HTTP 降级之后，最新请求已经通过 Hybrid WS 完成。
-  const now = Date.now();
-  const recentRequests = [50, 40, 30, 20, 10].map((ageSeconds, index) => ({
-    id: index + 1,
-    timestampMs: now - ageSeconds * 1_000,
-    path: "/v1/responses",
-    route: "directHttp",
-  }));
-  recentRequests.push({ id: 6, timestampMs: now - 5_000, path: "/v1/responses", route: "hybridWs" });
-
-  // When: Turbo 渲染当前状态。
-  const { recovery } = await liveRecoveryHarness({
-    serviceHealthy: true,
-    configState: "managed",
-    codexState: "active",
-    websocketEnabled: true,
-    websocketState: "connected",
-    recentRequests,
-  });
-
-  // Then: 已恢复的通道不再提示用户重复重启。
-  assert.equal(recovery.hidden, true);
-});
-
-test("少量直连 HTTP 不提示重启 Codex", async () => {
-  // Given: 配置正常，但最近只有四次 Responses 直连 HTTP。
-  const now = Date.now();
-  const recentRequests = [240, 180, 120, 60].map((ageSeconds, index) => ({
-    id: index + 1,
-    timestampMs: now - ageSeconds * 1_000,
-    path: "/v1/responses",
-    route: "directHttp",
-  }));
-
-  // When: Turbo 渲染当前状态。
-  const { recovery } = await liveRecoveryHarness({
-    serviceHealthy: true,
-    configState: "managed",
-    codexState: "active",
-    websocketEnabled: true,
-    websocketState: "connected",
-    recentRequests,
-  });
-
-  // Then: 冷启动或零散 HTTP 不产生恢复提示。
-  assert.equal(recovery.hidden, true);
-});
-
-test("WebSocket 已关闭时不把直连 HTTP 误判为降级", async () => {
-  // Given: 用户主动关闭 WebSocket，最近请求自然全部使用 HTTP。
-  const now = Date.now();
-  const recentRequests = [60, 50, 40, 30, 20, 10].map((ageSeconds, index) => ({
-    id: index + 1,
-    timestampMs: now - ageSeconds * 1_000,
-    path: "/v1/responses",
-    route: "directHttp",
-  }));
-
-  // When: Turbo 渲染当前状态。
-  const { recovery } = await liveRecoveryHarness({
-    serviceHealthy: true,
-    configState: "managed",
-    codexState: "active",
-    websocketEnabled: false,
-    recentRequests,
-  });
-
-  // Then: 不提示重启 Codex。
-  assert.equal(recovery.hidden, true);
 });
 
 test("HTTP 502 记录显示协议、网络异常和可访问排查提示", async () => {
@@ -2788,8 +2681,6 @@ test("Strands 数量跟随五项聚合状态转绿", async () => {
     serviceHealthy: true,
     configState: "managed",
     codexState: "active",
-    desktopRestarted: true,
-    restartRequired: false,
     compressionEnabled: true,
     compressionVerified: true,
     websocketEnabled: true,

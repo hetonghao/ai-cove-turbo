@@ -16,8 +16,6 @@
   const LIVE_TAIL_THRESHOLD_PX = 24;
   const AI_COVE_URL = "https://ai-cove.com";
   const CODEX_RECENT_WINDOW_MS = 5 * 60_000;
-  const HTTP_DEGRADATION_MIN_SPAN_MS = 30_000;
-  const HTTP_DEGRADATION_MIN_REQUESTS = 5;
   const MODEL_CONTEXT_MIN = 125_000;
   const MODEL_CONTEXT_DEFAULT = 275_000;
   const MODEL_REASONING_OPTIONS = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
@@ -116,8 +114,6 @@
     dockVisible: false,
     dockControlAvailable: true,
     codexState: "checking",
-    restartRequired: false,
-    desktopRestarted: false,
     requests: 0,
     rawBytes: 0,
     sentBytes: 0,
@@ -128,7 +124,7 @@
     updateState: "idle",
     updateMessage: "尚未检查更新",
     updateProgress: 0,
-    catalog: { path: "~/.codex/model-catalogs/ai_cove_turbo.json", state: "starting", sourcePath: null, models: [], changes: [], restartRequired: false, loaded: false, requestVerified: false, revision: "" },
+    catalog: { path: "~/.codex/model-catalogs/ai_cove_turbo.json", state: "starting", sourcePath: null, models: [], changes: [], requestVerified: false, revision: "" },
   };
 
   function buildPreviewTelemetry() {
@@ -221,8 +217,6 @@
         { slug: "codex-auto-review", displayName: "codex-auto-review", description: "用于代码审查的低频候选", visibility: "hide", priority: 5, contextWindow: 125000, maxContextWindow: 250000, supportedReasoningLevels: [{ effort: "high", description: "深度推理" }], defaultReasoningLevel: "high", inputModalities: ["text"], fieldSources: { contextWindow: "上游", maxContextWindow: "上游", supportedReasoningLevels: "上游" } },
       ],
       changes: [],
-      restartRequired: false,
-      loaded: true,
       requestVerified: false,
       revision: "preview-revision",
       metadata: { rootAvailable: true, rootSourceType: "bundled_cli", rootRemovedSlugs: ["gpt-5.4", "gpt-5.4-mini"] },
@@ -285,7 +279,6 @@
     "toggle-websocket": ["set_websocket", () => ({ enabled: !state.websocketEnabled })],
     "toggle-autostart": ["set_autostart", () => ({ enabled: !state.autostartEnabled })],
     "toggle-dock": ["set_dock_visible", () => ({ visible: !state.dockVisible })],
-    "restart-codex": ["restart_codex"],
     "retry-takeover": ["retry_takeover"],
     "set-ai-cove-upstream": ["set_ai_cove_upstream"],
     "confirm-non-ai-cove": ["confirm_non_ai_cove"],
@@ -920,8 +913,7 @@
       "service-title": starting ? "正在读取状态" : state.serviceHealthy ? "本地通道可用" : "通道未就绪",
       endpoint: state.endpoint || "—",
       "config-state": formatConfigState(),
-      "config-message": ["restart_required", "waiting_start", "restarting", "restart_failed", "waiting_request"].includes(state.codexState) && configReady()
-        ? activationSummary(noWebsocketModels) : state.configMessage || "—",
+      "config-message": state.configMessage || "—",
       provider: state.provider === "ai-cove" ? "AI Cove" : state.provider || "—",
       upstream: state.upstream || "—",
       "compression-verified": formatVerification(),
@@ -1106,7 +1098,7 @@
     // Legacy desktop and T3 sessions can use different provider credentials.
     const failed = new Set();
     for (const request of responses) {
-      const session = request.origin?.version || request.threadId || request.sessionId || "";
+      const session = JSON.stringify([request.origin?.version, request.threadId || request.sessionId]);
       if (request.status === 401) failed.add(session);
       else if (["success", "fallback"].includes(request.result) &&
         ((request.status >= 200 && request.status < 300) ||
@@ -1115,29 +1107,6 @@
       }
     }
     return failed.size > 0;
-  }
-
-  function codexRestartAdvice(responses) {
-    if (state.codexState === "restart_failed") {
-      return state.configMessage || "Codex 未能重新启动，请手动打开或重试。";
-    }
-    if (state.websocketEnabled && state.codexState === "active" && !noUpstreamWebsocketModels()) {
-      const latestResponse = responses.at(-1);
-      const directHttp = responses.filter((request) => request.route === "directHttp" && request.status !== 401 && !isHttp502(request));
-      const timestamps = directHttp.map((request) => Number(request.timestampMs));
-      const sustained = directHttp.length >= HTTP_DEGRADATION_MIN_REQUESTS
-        && latestResponse?.route === "directHttp"
-        && !isHttp502(latestResponse)
-        && directHttp.length / responses.length >= 0.8
-        && Math.max(...timestamps) - Math.min(...timestamps) >= HTTP_DEGRADATION_MIN_SPAN_MS;
-      if (sustained) {
-        const websocketRecovered = responses.some((request) => request.route === "hybridWs" && request.result === "success");
-        return websocketRecovered
-          ? "部分旧任务仍在使用 HTTP。建议任务结束后重启 Codex。"
-          : "近期请求持续使用 HTTP。建议任务结束后重启 Codex。";
-      }
-    }
-    return "";
   }
 
   function renderCodexContextHint(catalog) {
@@ -1168,9 +1137,6 @@
     } else if (catalog?.state === "external" && mode !== "global") {
       title = "上下文设置已在外部更改";
       detail = "已保留当前配置，未自动切换模型目录。";
-    } else if (catalog?.restartRequired && mode === "perModel") {
-      title = "按模型管理已写入";
-      detail = "请在任务结束后重启 Codex 桌面端。使用 T3 时，请单独重新加载 Codex 服务。";
     }
     hint.hidden = !title;
     if (!title && panel.matches(":popover-open")) panel.hidePopover();
@@ -1179,40 +1145,24 @@
     panel.querySelector(".rt-context-actions").hidden = !choices;
   }
 
-  function renderCodexAction(control) {
-    renderCodexContextHint(state.catalog);
-    const codex = String(state.codexState).toLowerCase();
-    const responses = recentCodexResponses(control.dataset.version);
-    const authFailed = ["active", "assigned", "waiting_request"].includes(codex) && codexAuthFailed(responses);
-    const advice = authFailed ? "收到 401，请在「管理」中核对密钥。" : codexRestartAdvice(responses);
-    const pending = pendingAction === "restart-codex" || codex === "restarting";
-    const required = Boolean((advice && !authFailed) || pending || state.catalog?.restartRequired || ["restart_required", "waiting_start"].includes(codex));
-    const title = (!authFailed && advice) || (codex === "waiting_start"
-      ? "Codex 尚未运行，启动后会加载 Turbo 配置。"
-      : required ? "配置已写入，重启后会重新验证传输通道。" : "请先完成当前任务，再重启 Codex 桌面端。");
-    control.hidden = !required && control.dataset.managed !== "true";
-    control.disabled = Boolean(pendingAction) || pending;
-    control.dataset.required = String(required);
-    control.textContent = pending ? "重启中…" : codex === "waiting_start" ? "启动" : codex === "restart_failed" ? "重试启动" : "重启";
-    control.setAttribute("title", title);
-    control.setAttribute("aria-label", pending ? "正在重启 Codex" : control.textContent + " Codex");
+  function renderCodexStatus() {
     const status = $("[data-codex-status]");
-    if (status) {
-      const labels = { active: "已生效", assigned: "已配置 · 待验证", waiting_request: "等待请求" };
-      const waiting = codex === "waiting_start" && !pending;
-      const fallback = status.dataset.fallback || "";
-      if (pending) status.textContent = "正在重启";
-      else if (waiting) status.textContent = control.dataset.managed === "true" ? "已接管" : fallback;
-      else if (authFailed) status.textContent = "认证失败";
-      else if (required) status.textContent = codex === "restart_failed" ? "重启失败" : "待重启";
-      else status.textContent = labels[codex] || fallback;
-      status.classList.toggle("warning", authFailed || (required && !waiting));
-      status.hidden = !status.textContent;
+    if (!status) return;
+    renderCodexContextHint(state.catalog);
+    const managed = status.dataset.managed === "true";
+    const authFailed = managed && codexAuthFailed(recentCodexResponses(status.dataset.version));
+    status.textContent = authFailed ? "认证失败" : status.dataset.fallback;
+    status.classList.toggle("warning", authFailed);
+    status.hidden = !status.textContent;
+    const verification = $("[data-codex-verification]");
+    if (verification) {
+      verification.textContent = state.codexState === "active"
+        ? "已收到当前接入的成功请求" : "尚未观察到当前接入的成功请求";
     }
     const hint = $("[data-codex-advice]");
     if (hint) {
-      hint.hidden = !advice;
-      hint.textContent = advice;
+      hint.hidden = !authFailed;
+      hint.textContent = authFailed ? "收到 401，请在「管理」中核对密钥。" : "";
     }
   }
 
@@ -1280,6 +1230,7 @@
   }
 
   function renderControls() {
+    renderCodexStatus();
     const updateState = String(state.updateState).toLowerCase();
     const updateBusy = ["downloading", "installing"].includes(updateState);
     const dirtyModelSettings = catalogListDirty();
@@ -1330,7 +1281,6 @@
           ? "更新中"
           : updateState === "error" ? "重新下载" : "安装更新";
       }
-      if (action === "restart-codex") renderCodexAction(control);
       if (Object.hasOwn(pressed, action)) {
         control.dataset.enabled = String(pressed[action]);
         control.setAttribute("aria-pressed", String(pressed[action]));
@@ -1679,7 +1629,7 @@
     if (total) total.textContent = String(totalCount);
     if (metadata) {
       const source = catalog.metadata?.sourceVersion ? "来源 " + catalog.metadata.sourceVersion : catalog.metadata?.sourceUrl ? "已记录上游来源" : "来源待记录";
-      const lifecycle = catalog.loaded ? catalog.requestVerified ? "桌面端已加载 · 已收到请求" : "桌面端已加载 · 等待请求" : catalog.restartRequired ? "待重启 Codex" : "尚未加载";
+      const lifecycle = catalog.requestVerified ? "已收到匹配请求" : "";
       const syncState = String(catalog.syncState || catalog.sync_status || "").trim();
       const syncMessage = String(catalog.syncMessage || catalog.sync_message || "").trim();
       metadata.textContent = [source, lifecycle, syncState, syncMessage].filter(Boolean).join(" · ");
@@ -2096,9 +2046,9 @@
     }
   }
 
-  function catalogSaved(message) {
+  function catalogSaved(message, reload = true) {
     modelCatalogActionMessage = "";
-    routing?.notify?.(message);
+    routing?.notify?.(message + (reload ? routing.reloadHint("codex") : ""));
   }
 
   function revealSavedModel(slug, message) {
@@ -2275,7 +2225,7 @@
         ? previousStateModels.map((candidate) => candidate.slug === persisted.slug ? { ...candidate, displayName: persisted.displayName, description: persisted.description } : candidate)
         : [...previousStateModels.filter((candidate) => candidate.slug !== persisted.slug), persisted]
           .sort((left, right) => (Number(left.priority) || 0) - (Number(right.priority) || 0));
-      state.catalog = { ...state.catalog, models, restartRequired: true, loaded: false, requestVerified: false, state: "owned" };
+      state.catalog = { ...state.catalog, models, requestVerified: false, state: "owned" };
     }
     catalogDraft = mergeSavedModelIntoListDraft(state.catalog.models, previousDraft, previousStateModels);
   }
@@ -2307,11 +2257,11 @@
         state.modelPolicy = saved?.modelPolicy || state.modelPolicy;
         if (saved?.error) throw new Error(saved.error);
       } else {
-        state.catalog = { ...state.catalog, models: nextModels, restartRequired: true, loaded: false, requestVerified: false, state: "owned" };
+        state.catalog = { ...state.catalog, models: nextModels, requestVerified: false, state: "owned" };
       }
       catalogDraft = null;
       renderedModelCatalogMarkup = "";
-      modelCatalogActionMessage = "";
+      catalogSaved("模型已移除。");
     } catch (error) {
       state.catalog = { ...state.catalog, state: "error" };
       state.technicalDetail = error instanceof Error ? error.message : String(error);
@@ -2591,7 +2541,7 @@
         throw new Error(saved.error);
       }
     } else {
-      state.catalog = { ...state.catalog, models: [...previousStateModels, ...imported], restartRequired: true, loaded: false, requestVerified: false, state: "owned" };
+      state.catalog = { ...state.catalog, models: [...previousStateModels, ...imported], requestVerified: false, state: "owned" };
     }
     catalogDraft = mergeSavedModelIntoListDraft(state.catalog.models, previousDraft, previousStateModels);
   }
@@ -3938,16 +3888,9 @@
       state.websocketVerified = false;
       state.websocketZstdVerified = false;
       state.websocketState = args.enabled ? "waiting" : "disabled";
-      state.codexState = "restart_required";
-      state.restartRequired = true;
     }
     if (command === "set_autostart") state.autostartEnabled = args.enabled;
     if (command === "set_dock_visible") state.dockVisible = args.visible;
-    if (command === "restart_codex") {
-      state.desktopRestarted = true;
-      state.codexState = "waiting_request";
-      state.restartRequired = false;
-    }
     if (command === "retry_takeover") state.configState = "managed";
     if (command === "set_ai_cove_upstream") {
       state.aiCoveUpstream = true;
@@ -4093,14 +4036,14 @@
       try {
         state.catalog = await invoke("choose_context_window", { expectedWindow, perModel });
         catalogSaved(perModel
-          ? "已改为按模型管理。使用 T3 时，请单独重新加载它的 Codex 服务。"
-          : "已保留全局窗口。可在模型编辑器中改为按模型管理。");
+          ? "已改为按模型管理。"
+          : "已保留全局窗口。可在模型编辑器中改为按模型管理。", perModel);
         if (inEditor) {
           clearEditorError();
           modelEditorElement('[data-model-field="context-window"]')?.focus();
         } else if (control?.closest?.(".rt-context-hint")) {
           control.closest("[popover]").hidePopover();
-          queueMicrotask(() => $("[data-action='restart-codex']")?.focus());
+          queueMicrotask(() => $('[data-client="codex"] [data-rt="manage"]')?.focus());
         } else $("[data-model-catalog-info]")?.focus();
       } catch (error) {
         const message = "未能更新上下文设置。" + (error instanceof Error ? error.message : String(error));
@@ -4141,7 +4084,6 @@
         renderState();
         if (hadFocus && (document.activeElement === control || document.activeElement === document.body)) {
           const next = state.catalog?.problem ? control
-            : state.catalog?.restartRequired ? $("[data-action='restart-codex']")
             : $("[data-action='discover-models']");
           next?.focus?.();
         }
@@ -4170,9 +4112,12 @@
           const updates = catalogModels().map((model, priority) => ({ slug: model.slug, visibility: model.visibility, priority: priority + 1 }));
           state.catalog = invoke
             ? await invoke("update_model_catalog", { updates, expectedRevision: state.catalog.revision })
-            : { ...state.catalog, models: updates.map((update) => ({ ...catalogModels().find((model) => model.slug === update.slug), ...update })), restartRequired: true, loaded: false, requestVerified: false, state: "owned" };
+            : { ...state.catalog, models: updates.map((update) => ({ ...catalogModels().find((model) => model.slug === update.slug), ...update })), requestVerified: false, state: "owned" };
         }
-        if (saveCatalog) catalogDraft = null;
+        if (saveCatalog) {
+          catalogDraft = null;
+          catalogSaved("模型目录已保存。");
+        }
       } catch (error) {
         state.catalog = { ...state.catalog, state: "error" };
         state.technicalDetail = error instanceof Error ? error.message : String(error);
@@ -4195,16 +4140,12 @@
         const status = await (args ? invoke(command, args) : invoke(command));
       if (command === "confirm_non_ai_cove") state.nonAiCoveConfirmed = true;
         applyStatus(status);
+        if (command === "set_websocket" && status.configState === "managed") {
+          routing?.notify?.("传输偏好已更新。" + routing.reloadHint("codex"));
+        }
       } else applyPreviewAction(command, args);
     } catch (error) {
-      if (command === "restart_codex" && invoke) {
-        try {
-          applyStatus(await invoke("get_app_status"));
-        } catch {
-          state.codexState = "restart_failed";
-          state.configMessage = "Codex 重启未完成，请重试。";
-        }
-      } else if (command === "install_update") {
+      if (command === "install_update") {
         state.updateState = "error";
         state.updateMessage = "更新未完成，请重试。";
         state.updateProgress = 0;
@@ -4654,13 +4595,14 @@
         editorDraft = null; editorOriginal = null; editorDraftKey = "";
         const draft = catalogDraft;
         const previousModels = state.catalog.models;
+        const changed = catalog.revision !== state.catalog.revision;
         state.catalog = catalog;
         catalogDraft = draft ? mergeSavedModelIntoListDraft(catalog.models, draft, previousModels) : null;
-        catalogSaved("已保存 " + count + " 项差异选择。");
+        catalogSaved("已保存 " + count + " 项差异选择。", changed);
         renderState();
       },
     });
-    routing = window.TurboAgents?.bind({ invoke, bindFilterReset, candidateRow, openModelEditor, renderCodexAction, onAgentsReady() {
+    routing = window.TurboAgents?.bind({ invoke, bindFilterReset, candidateRow, openModelEditor, renderCodexStatus, onAgentsReady() {
       // The traffic snapshot and app inventory arrive independently at startup.
       liveStreamHydrated = false;
       renderState({ animateNew: false });

@@ -172,6 +172,7 @@ pub fn run() -> tauri::Result<()> {
             set_websocket,
             set_autostart,
             set_dock_visible,
+            codex_desktop_running,
             restart_codex,
             retry_takeover,
             set_ai_cove_upstream,
@@ -225,11 +226,7 @@ pub fn run() -> tauri::Result<()> {
         })
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::Focused(true)) {
-                let runtime = Arc::clone(window.state::<Arc<AppRuntime>>().inner());
-                tauri::async_runtime::spawn(async move {
-                    runtime.refresh_catalog();
-                    runtime.verify_codex_restart().await;
-                });
+                window.state::<Arc<AppRuntime>>().refresh_catalog();
             }
         })
         .build(tauri::generate_context!())?;
@@ -712,23 +709,19 @@ async fn set_dock_visible(
 }
 
 #[tauri::command]
-async fn restart_codex(runtime: State<'_, Arc<AppRuntime>>) -> Result<AppStatus, String> {
-    runtime.mark_desktop_restarting();
-    let restarted = tauri::async_runtime::spawn_blocking(restart_codex_desktop).await;
-    let pid = match restarted {
-        Ok(Ok(pid)) => pid,
-        Ok(Err(error)) => {
-            runtime.mark_desktop_restart_failed(&error);
-            return Err(error);
-        }
-        Err(error) => {
-            let error = error.to_string();
-            runtime.mark_desktop_restart_failed(&error);
-            return Err(error);
-        }
-    };
-    runtime.mark_desktop_restarted(pid);
-    Ok(runtime.status().await)
+async fn codex_desktop_running() -> bool {
+    tauri::async_runtime::spawn_blocking(runtime::codex_desktop_process_id)
+        .await
+        .is_ok_and(|pid| pid.is_some())
+}
+
+#[tauri::command]
+async fn restart_codex(runtime: State<'_, Arc<AppRuntime>>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(restart_codex_desktop)
+        .await
+        .map_err(|error| error.to_string())??;
+    runtime.refresh_catalog();
+    Ok(())
 }
 
 #[tauri::command]
@@ -858,7 +851,7 @@ fn updater_public_key() -> Option<&'static str> {
 }
 
 #[cfg(target_os = "macos")]
-fn restart_codex_desktop() -> Result<Option<u32>, String> {
+fn restart_codex_desktop() -> Result<(), String> {
     const EXIT_ATTEMPTS: usize = 150;
     const LAUNCH_ATTEMPTS: usize = 300;
     const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -896,7 +889,7 @@ end if"#;
         runtime::codex_desktop_process_id,
         (EXIT_ATTEMPTS, LAUNCH_ATTEMPTS, POLL_INTERVAL),
     )
-    .map(Some)
+    .map(|_| ())
 }
 
 #[cfg(any(test, target_os = "macos", target_os = "windows"))]
@@ -914,25 +907,24 @@ where
     O: FnMut() -> Result<(), String>,
     P: FnMut() -> Option<u32>,
 {
-    if let Some(old_pid) = old_pid {
-        quit()?;
-        let mut exited = false;
-        for _ in 0..limits.0 {
-            if !pid_exists(old_pid) {
-                exited = true;
-                break;
-            }
-            std::thread::sleep(limits.2);
+    let old_pid = old_pid.ok_or("Codex 桌面端未运行，未执行重启。")?;
+    quit()?;
+    let mut exited = false;
+    for _ in 0..limits.0 {
+        if !pid_exists(old_pid) {
+            exited = true;
+            break;
         }
-        if !exited {
-            return Err("Codex Desktop 未能退出，请稍后重试".to_owned());
-        }
+        std::thread::sleep(limits.2);
+    }
+    if !exited {
+        return Err("Codex Desktop 未能退出，请稍后重试".to_owned());
     }
 
     open()?;
     for _ in 0..limits.1 {
         if let Some(pid) = current_pid()
-            && Some(pid) != old_pid
+            && pid != old_pid
         {
             return Ok(pid);
         }
@@ -950,6 +942,19 @@ mod restart_codex_tests {
 
     use super::restart_codex_desktop_with;
     use std::time::Duration;
+
+    #[test]
+    fn missing_desktop_never_launches_an_application() {
+        let result = restart_codex_desktop_with(
+            None,
+            || panic!("must not quit"),
+            |_| panic!("no desktop pid"),
+            || panic!("must not launch Codex Desktop"),
+            || None,
+            (1, 1, Duration::ZERO),
+        );
+        assert!(result.is_err_and(|error| error.contains("未运行")));
+    }
 
     #[test]
     fn old_pid_must_exit_before_opening_codex() {
@@ -1003,7 +1008,7 @@ mod restart_codex_tests {
 }
 
 #[cfg(target_os = "windows")]
-fn restart_codex_desktop() -> Result<Option<u32>, String> {
+fn restart_codex_desktop() -> Result<(), String> {
     const EXIT_ATTEMPTS: usize = 150;
     const LAUNCH_ATTEMPTS: usize = 300;
     const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -1054,7 +1059,7 @@ if (-not $process.CloseMainWindow()) { exit 3 }";
         runtime::codex_desktop_process_id,
         (EXIT_ATTEMPTS, LAUNCH_ATTEMPTS, POLL_INTERVAL),
     )
-    .map(Some)
+    .map(|_| ())
 }
 
 #[cfg(target_os = "windows")]
@@ -1071,7 +1076,7 @@ fn windows_powershell(
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn restart_codex_desktop() -> Result<Option<u32>, String> {
+fn restart_codex_desktop() -> Result<(), String> {
     Err("当前平台不支持重启 Codex Desktop".to_owned())
 }
 

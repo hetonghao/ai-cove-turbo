@@ -65,7 +65,7 @@ fn review_and_badges_only_count_settings_offered_to_the_user() -> Result<(), Box
     );
     assert_eq!(fields[1].local, Some(json!("Local name")));
     assert_eq!(fields[1].codex, Some(json!("Codex name")));
-    let status = read_catalog(&f.home, &f.config, &f.recovery, false, true, false)?;
+    let status = read_catalog(&f.home, &f.config, &f.recovery, false)?;
     assert_eq!(status.difference_counts["alpha"], fields.len());
     resolve_catalog_differences(
         &f.home,
@@ -79,7 +79,7 @@ fn review_and_badges_only_count_settings_offered_to_the_user() -> Result<(), Box
     )?;
     let remaining = catalog_differences(&f.home, &f.config, &f.recovery)?;
     assert!(remaining.models.is_empty());
-    let status = read_catalog(&f.home, &f.config, &f.recovery, false, true, false)?;
+    let status = read_catalog(&f.home, &f.config, &f.recovery, false)?;
     assert!(status.difference_counts.is_empty());
     assert_eq!(status.models[0].visibility, "hide");
     Ok(())
@@ -153,7 +153,7 @@ fn context_review_keeps_or_replaces_both_values_as_one_choice() -> Result<(), Bo
             .ok_or("context")?
             .kept
     );
-    let status = || read_catalog(&f.home, &f.config, &f.recovery, false, true, false);
+    let status = || read_catalog(&f.home, &f.config, &f.recovery, false);
     assert_eq!(status()?.difference_counts["alpha"], 3);
     assert!(matches!(
         save(
@@ -208,8 +208,7 @@ fn retaining_then_adopting_one_field_preserves_other_settings_and_rejects_an_old
     assert!(kept.is_empty());
     assert_eq!(fs::read(&f.fixed)?, before);
     let counts = || {
-        read_catalog(&f.home, &f.config, &f.recovery, false, true, false)
-            .map(|status| status.difference_counts)
+        read_catalog(&f.home, &f.config, &f.recovery, false).map(|status| status.difference_counts)
     };
     let ack = read()?;
     assert!(
@@ -266,7 +265,7 @@ fn one_sided_models_do_not_appear_in_reviews_or_counts() -> Result<(), Box<dyn E
         review.models.keys().map(String::as_str).collect::<Vec<_>>(),
         ["alpha"]
     );
-    let status = read_catalog(&f.home, &f.config, &f.recovery, false, true, false)?;
+    let status = read_catalog(&f.home, &f.config, &f.recovery, false)?;
     assert_eq!(
         status.difference_counts,
         BTreeMap::from([("alpha".into(), 2)])
@@ -351,7 +350,7 @@ fn editing_context_does_not_rematerialize_an_accepted_absent_compact_limit()
         "Codex 默认",
     );
     save_metadata(&f.home, &metadata)?;
-    let status = read_catalog(&f.home, &f.config, &f.recovery, true, false, false)?;
+    let status = read_catalog(&f.home, &f.config, &f.recovery, false)?;
     let mut models = status.models;
     models[0].description = "only the description changed".into();
     models[0].context_window = Some(180_000);
@@ -544,9 +543,7 @@ fn live_sync_applies_automatic_defaults_even_with_unchanged_reference_and_requir
             &f.recovery,
             CatalogSyncOptions {
                 expected_revision: "",
-                loaded: true,
                 request_verified: true,
-                restart_required: false,
                 bundled_executable: Some(&binary),
             },
         )
@@ -571,7 +568,7 @@ fn live_sync_applies_automatic_defaults_even_with_unchanged_reference_and_requir
         .push(custom.clone());
     fs::write(&f.fixed, serde_json::to_vec(&legacy)?)?;
     let updated = sync()?;
-    assert!(updated.restart_required && !updated.loaded && !updated.request_verified);
+    assert!(!updated.request_verified);
     let bytes = fs::read(&f.fixed)?;
     let doc: Value = serde_json::from_slice(&bytes)?;
     let m = &doc["models"][0];
@@ -598,7 +595,7 @@ fn live_sync_applies_automatic_defaults_even_with_unchanged_reference_and_requir
     assert_eq!(updated.difference_counts["alpha"], 1);
     let metadata = read_metadata(&f.home);
     let repeated = sync()?;
-    assert!(!repeated.restart_required && repeated.loaded);
+    assert!(repeated.request_verified);
     assert_eq!(fs::read(&f.fixed)?, bytes);
     assert_eq!(read_metadata(&f.home), metadata);
     resolve_catalog_differences(
@@ -691,7 +688,7 @@ fn ordinary_editor_save_keeps_an_official_limit_and_resolves_a_blank_description
     m["supported_reasoning_levels"] = json!(["low"]);
     m["default_reasoning_level"] = json!("low");
     fs::write(&f.fixed, serde_json::to_vec(&doc)?)?;
-    let status = read_catalog(&f.home, &f.config, &f.recovery, false, true, false)?;
+    let status = read_catalog(&f.home, &f.config, &f.recovery, false)?;
     let mut models = status.models;
     models[0].description.clear();
     let next = save_catalog_models(&f.home, &f.config, &f.recovery, &models, &status.revision)?;
@@ -727,7 +724,7 @@ fn editor_and_preview_bound_changed_windows_by_slug_using_the_official_snapshot(
         BTreeMap::from([("max_context_window".into(), json!(160_000))]),
     );
     write_record(&f.recovery, &record)?;
-    let status = read_catalog(&f.home, &f.config, &f.recovery, false, true, false)?;
+    let status = read_catalog(&f.home, &f.config, &f.recovery, false)?;
     assert_eq!(status.codex_context_limits["alpha"], 872_000);
     assert!(!status.codex_context_limits.contains_key("custom"));
 

@@ -225,8 +225,6 @@ pub(crate) struct AppStatus {
     pub(crate) codex_state: String,
     pub(crate) vault_issue: Option<&'static str>,
     pub(crate) codex_config_present: bool,
-    pub(crate) restart_required: bool,
-    pub(crate) desktop_restarted: bool,
     pub(crate) requests: u64,
     pub(crate) raw_bytes: u64,
     pub(crate) sent_bytes: u64,
@@ -304,8 +302,6 @@ impl AppStatus {
             codex_state: "checking".to_owned(),
             vault_issue: None,
             codex_config_present: false,
-            restart_required: false,
-            desktop_restarted: false,
             requests: 0,
             raw_bytes: 0,
             sent_bytes: 0,
@@ -322,8 +318,6 @@ impl AppStatus {
                 difference_counts: Default::default(),
                 context: catalog::ContextStatus::default(),
                 codex_context_limits: Default::default(),
-                restart_required: false,
-                loaded: false,
                 request_verified: false,
                 revision: String::new(),
                 problem: None,
@@ -331,6 +325,14 @@ impl AppStatus {
             },
         }
     }
+}
+
+#[derive(Debug, Default)]
+struct CatalogVerification {
+    since: u64,
+    binding_version: Option<String>,
+    required: HashSet<String>,
+    pending: HashSet<String>,
 }
 
 #[derive(Debug)]
@@ -353,10 +355,10 @@ pub(crate) struct AppRuntime {
     transport_watch: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     traffic_persistence: AsyncMutex<Option<TrafficPersistence>>,
     lifecycle_lock: AsyncMutex<()>,
-    codex_pid_before_restart: Mutex<Option<u32>>,
+    stale_desktop_pid: Mutex<Option<u32>>,
     activation_baseline: AtomicU64,
     activation_baseline_request_id: AtomicU64,
-    pending_verification_models: Mutex<HashSet<String>>,
+    catalog_verification: Mutex<CatalogVerification>,
     shutting_down: AtomicBool,
     session_names: Arc<SessionNameCache>,
     session_name_task: AsyncMutex<Option<SessionNameTask>>,
@@ -422,8 +424,6 @@ impl AppRuntime {
                 self.paths.catalog_home(),
                 &self.paths.config_path,
                 &self.paths.catalog_recovery_path(),
-                true,
-                false,
                 false,
             ) {
                 Ok(next) => {
@@ -488,10 +488,10 @@ impl AppRuntime {
             transport_watch: Mutex::new(None),
             traffic_persistence: AsyncMutex::new(None),
             lifecycle_lock: AsyncMutex::new(()),
-            codex_pid_before_restart: Mutex::new(None),
+            stale_desktop_pid: Mutex::new(None),
             activation_baseline: AtomicU64::new(0),
             activation_baseline_request_id: AtomicU64::new(0),
-            pending_verification_models: Mutex::new(HashSet::new()),
+            catalog_verification: Mutex::default(),
             shutting_down: AtomicBool::new(false),
             session_names,
             session_name_task: AsyncMutex::new(None),
@@ -582,7 +582,6 @@ impl AppRuntime {
             status.upstream = AI_COVE_UPSTREAM.into();
             status.ai_cove_upstream = true;
             status.ai_cove_upstream_fix_available = false;
-            status.restart_required = false;
         });
     }
     pub(crate) async fn set_agent_mode(
@@ -683,7 +682,6 @@ impl AppRuntime {
                         status.upstream.clone_from(upstream);
                         status.ai_cove_upstream = *ai_cove;
                         status.codex_state = "checking".to_owned();
-                        status.restart_required = false;
                         status.ai_cove_upstream_fix_available = false;
                     });
                 } else {
@@ -765,9 +763,6 @@ impl AppRuntime {
         match result {
             Ok(None) => {}
             Ok(Some(catalog)) => {
-                if !legacy && catalog.restart_required {
-                    *lock_mutex(&self.codex_pid_before_restart) = codex_desktop_process_id();
-                }
                 self.catalog_last_sync_ms
                     .store(unix_time_ms(), Ordering::Relaxed);
                 self.publish_catalog(catalog);
@@ -810,17 +805,6 @@ impl AppRuntime {
                 status.provider.clone_from(&binding.source.name);
                 status.upstream.clone_from(&binding.source.root);
                 status.ai_cove_upstream = binding.source.is_preset();
-                if matches!(status.codex_state.as_str(), "restarting" | "restart_failed")
-                    || (binding.native
-                        && !verified
-                        && matches!(
-                            status.codex_state.as_str(),
-                            "waiting_start" | "restart_required" | "waiting_request"
-                        ))
-                {
-                    return;
-                }
-                status.restart_required = false;
                 if verified {
                     status.codex_state = "active".into();
                     status.config_message = "已观察到当前 Codex 接入的成功请求".into();
@@ -830,7 +814,6 @@ impl AppRuntime {
                 }
             }
             Err(reason) => {
-                status.restart_required = false;
                 status.config_state = "blocked".into();
                 status.codex_state = "unavailable".into();
                 status.config_message = reason;
@@ -845,7 +828,7 @@ impl AppRuntime {
     ) -> AppStatus {
         let binding = lock_mutex(&self.routing).codex_binding();
         let baseline = self.activation_baseline_request_id.load(Ordering::Relaxed);
-        let verified = |model: Option<&str>| {
+        let verified = |model: Option<&str>, since: u64| {
             let current = match &binding {
                 Some(Ok(current)) => Some(current.as_ref()),
                 Some(Err(_)) => return false,
@@ -854,51 +837,55 @@ impl AppRuntime {
             requests
                 .iter()
                 .rev()
-                .take_while(|r| r.id > baseline)
+                .take_while(|r| r.id > since)
                 .any(|r| r.is_successful_responses_for(model, current))
         };
-        let catalog_request_verified = {
-            let catalog = lock_mutex(&self.catalog);
-            let mut pending = lock_mutex(&self.pending_verification_models);
-            if !catalog.loaded || catalog.request_verified {
-                false
-            } else if pending.is_empty() {
-                // A removal leaves no removed model that could serve a verification request.
-                catalog.models.iter().any(|m| verified(Some(&m.slug)))
-            } else {
-                pending.retain(|slug| !verified(Some(slug)));
-                pending.is_empty()
+        // Do not consume pending models while a catalog edit is still being published.
+        if let Ok(_guard) = self.catalog_write_lock.try_lock() {
+            let mut catalog = lock_mutex(&self.catalog);
+            if catalog.state == "owned" {
+                let version = binding
+                    .as_ref()
+                    .and_then(|result| result.as_ref().ok())
+                    .map(|current| current.version.as_str());
+                let mut check = lock_mutex(&self.catalog_verification);
+                let changed = check.binding_version.as_deref() != version;
+                if changed {
+                    check.binding_version = version.map(str::to_owned);
+                    check.pending = check.required.clone();
+                }
+                if changed || !catalog.request_verified {
+                    let since = baseline.max(check.since);
+                    // When only removals changed the catalog, match a remaining model.
+                    let matched = if check.required.is_empty() {
+                        catalog
+                            .models
+                            .iter()
+                            .any(|m| verified(Some(&m.slug), since))
+                    } else {
+                        check.pending.retain(|slug| !verified(Some(slug), since));
+                        check.pending.is_empty()
+                    };
+                    if matched != catalog.request_verified {
+                        catalog.request_verified = matched;
+                        self.update_status(|status| status.catalog = catalog.clone());
+                    }
+                }
             }
-        };
-        let waiting_for_request = read_lock(&self.status).codex_state == "waiting_request";
+        }
         if binding.is_none()
             && successful_responses > self.activation_baseline.load(Ordering::Relaxed)
-            && verified(None)
-            && waiting_for_request
-            && read_lock(&self.status).config_state == "managed"
+            && verified(None, baseline)
         {
             self.update_status(|status| {
-                status.codex_state = "active".to_owned();
-                status.restart_required = false;
-                status.config_message = "已观察到本次配置后的成功 Responses 请求".to_owned();
+                if status.config_state == "managed" && status.codex_state == "assigned" {
+                    status.codex_state = "active".to_owned();
+                    status.config_message = "已观察到本次配置后的成功 Responses 请求".to_owned();
+                }
             });
         }
-        let catalog_update = if catalog_request_verified {
-            let mut catalog = lock_mutex(&self.catalog);
-            if catalog.loaded && !catalog.request_verified {
-                catalog.request_verified = true;
-                Some(catalog.clone())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let Some(catalog) = catalog_update {
-            self.update_status(|status| status.catalog = catalog);
-        }
         let mut status = read_lock(&self.status).clone();
-        let binding_verified = binding.is_some() && verified(None);
+        let binding_verified = binding.is_some() && verified(None, baseline);
         if let Some(binding) = binding {
             Self::describe_codex_binding(&mut status, binding, binding_verified);
         }
@@ -911,7 +898,6 @@ impl AppRuntime {
 
     pub(crate) async fn status_with_connections(&self, include_connections: bool) -> AppStatus {
         self.refresh_ownership().await;
-        self.verify_codex_restart().await;
         let connections = self.connection_snapshot().await;
         let metrics = self.metrics.snapshot();
         let traffic = self.metrics.traffic_snapshot();
@@ -1141,8 +1127,9 @@ impl AppRuntime {
             preferences.clone()
         };
         let _ = save_preferences(&self.paths.preferences_path(), &preferences);
-        let activation =
-            managed.then(|| self.prepare_codex_activation(true, codex_desktop_process_id()));
+        if managed {
+            self.prepare_codex_activation(true, codex_desktop_process_id());
+        }
         self.update_status(|status| {
             status.websocket_enabled = enabled;
             status.websocket_verified = false;
@@ -1152,11 +1139,9 @@ impl AppRuntime {
             } else {
                 "disabled".to_owned()
             };
-            if let Some((codex_state, restart_required, config_message)) = activation {
-                status.codex_state = codex_state.to_owned();
-                status.restart_required = restart_required;
-                status.desktop_restarted = false;
-                status.config_message = config_message.to_owned();
+            if managed {
+                status.codex_state = "assigned".into();
+                status.config_message = "Codex 传输偏好已更新".into();
             }
         });
         self.transport_changes.send_replace(());
@@ -1189,49 +1174,6 @@ impl AppRuntime {
 
     pub(crate) fn should_show_dock(&self, has_open_windows: bool) -> bool {
         has_open_windows || lock_mutex(&self.preferences).dock_visible
-    }
-
-    pub(crate) fn mark_desktop_restarting(&self) {
-        self.update_status(|status| {
-            status.codex_state = "restarting".to_owned();
-            status.restart_required = true;
-            status.desktop_restarted = false;
-            status.config_message = "正在等待 Codex 完成退出并重新启动".to_owned();
-        });
-    }
-
-    pub(crate) fn mark_desktop_restart_failed(&self, message: &str) {
-        self.update_status(|status| {
-            status.codex_state = "restart_failed".to_owned();
-            status.restart_required = true;
-            status.desktop_restarted = false;
-            status.config_message = message.to_owned();
-        });
-    }
-
-    pub(crate) fn mark_desktop_restarted(&self, pid: Option<u32>) {
-        self.reset_activation_baseline();
-        *lock_mutex(&self.codex_pid_before_restart) = pid;
-        self.update_status(|status| {
-            status.codex_state = "waiting_request".to_owned();
-            status.desktop_restarted = true;
-            status.restart_required = false;
-            status.config_message = "已检测到 Codex 重新启动，等待首次请求验证".to_owned();
-        });
-        let catalog_update = {
-            let mut catalog = lock_mutex(&self.catalog);
-            if catalog.restart_required {
-                catalog.restart_required = false;
-                catalog.loaded = true;
-                Some(catalog.clone())
-            } else {
-                None
-            }
-        };
-        if let Some(catalog) = catalog_update {
-            self.update_status(|status| status.catalog = catalog);
-        }
-        self.refresh_catalog();
     }
 
     #[allow(clippy::unused_async)]
@@ -1299,10 +1241,7 @@ impl AppRuntime {
         })?;
         drop(managed_guard);
         if per_model {
-            *lock_mutex(&self.codex_pid_before_restart) = codex_desktop_process_id();
             next.state = "owned".into();
-            next.restart_required = true;
-            next.loaded = false;
             next.request_verified = false;
             self.set_pending_verification_models(
                 next.models.iter().map(|model| model.slug.clone()),
@@ -1366,8 +1305,6 @@ impl AppRuntime {
                 home,
                 config,
                 &recovery,
-                current.restart_required || modified,
-                current.loaded && !modified,
                 current.request_verified && !modified,
             )
         });
@@ -1388,9 +1325,12 @@ impl AppRuntime {
             return Err(failure);
         }
         if modified {
-            let mut pending = lock_mutex(&self.pending_verification_models);
-            pending.extend(prepared.changed);
-            pending.retain(|slug| next.models.iter().any(|m| &m.slug == slug));
+            let mut check = lock_mutex(&self.catalog_verification);
+            check.pending.extend(prepared.changed);
+            check
+                .pending
+                .retain(|slug| next.models.iter().any(|m| &m.slug == slug));
+            check.required = check.pending.clone();
         }
         self.publish_catalog(next.clone());
         Ok(next)
@@ -1708,8 +1648,6 @@ impl AppRuntime {
                     &home,
                     &self.paths.config_path,
                     &self.paths.catalog_recovery_path(),
-                    true,
-                    false,
                     false,
                 ) {
                     Ok(catalog) => catalog,
@@ -2017,29 +1955,6 @@ impl AppRuntime {
         Ok(current)
     }
 
-    pub(crate) async fn verify_codex_restart(&self) {
-        {
-            let status = read_lock(&self.status);
-            if status.codex_state == "restarting"
-                || (!status.catalog.restart_required
-                    && !matches!(
-                        status.codex_state.as_str(),
-                        "restart_required" | "waiting_start" | "restart_failed"
-                    ))
-            {
-                return;
-            }
-        }
-        let previous = *lock_mutex(&self.codex_pid_before_restart);
-        let current = tauri::async_runtime::spawn_blocking(codex_desktop_process_id)
-            .await
-            .ok()
-            .flatten();
-        if codex_restart_observed(previous, current) {
-            self.mark_desktop_restarted(current);
-        }
-    }
-
     pub(crate) fn set_update_status(&self, state: &str, message: &str, progress: u8) {
         self.update_status(|status| {
             status.update_state = state.to_owned();
@@ -2116,7 +2031,6 @@ impl AppRuntime {
             status.config_message = reason.to_owned();
             status.codex_state = "unavailable".into();
             status.codex_config_present = self.paths.config_path.exists();
-            status.restart_required = false;
         });
     }
 
@@ -2169,8 +2083,8 @@ impl AppRuntime {
         let handoff_path = self.paths.session_handoff_path();
         let session_handoff = session_handoff_for_shutdown(
             managed.as_ref(),
-            &read_lock(&self.status),
-            codex_desktop_process_id(),
+            *lock_mutex(&self.stale_desktop_pid),
+            managed.as_ref().and_then(|_| codex_desktop_process_id()),
         );
         if let Some(managed) = managed {
             match restore(&managed, &recovery_path) {
@@ -2317,7 +2231,6 @@ impl AppRuntime {
                     status.config_state = "conflict".to_owned();
                     status.config_message =
                         "检测到外部修改，Turbo 已停止接管且不会覆盖当前 base_url".to_owned();
-                    status.restart_required = false;
                 });
             }
             Ok(ManagedOwnership::WebSocketLost) => {
@@ -2331,7 +2244,6 @@ impl AppRuntime {
                     status.websocket_state = "conflict".to_owned();
                     status.websocket_verified = false;
                     status.config_message = "检测到外部修改 supports_websockets；HTTP 通道继续运行，Turbo 不再覆盖该字段".to_owned();
-                    status.restart_required = false;
                 });
             }
             Err(error) => {
@@ -2351,7 +2263,6 @@ impl AppRuntime {
             status.config_message = message.to_owned();
             status.endpoint = "—".to_owned();
             status.codex_state = "checking".to_owned();
-            status.restart_required = false;
             status.ai_cove_upstream_fix_available = false;
         });
     }
@@ -2364,23 +2275,20 @@ impl AppRuntime {
         websocket_enabled: bool,
         codex_pid: Option<u32>,
     ) {
-        let config_changed = config_requires_codex_restart(
+        let config_changed = desktop_predates_config(
             session_handoff,
             check,
             &endpoint,
             websocket_enabled,
             codex_pid,
         );
-        let (codex_state, restart_required, config_message) =
-            self.prepare_codex_activation(config_changed, codex_pid);
+        self.prepare_codex_activation(config_changed, codex_pid);
         self.update_status(|status| {
             status.service_healthy = true;
             status.endpoint = endpoint;
             status.config_state = "managed".to_owned();
-            status.config_message = config_message.to_owned();
-            status.codex_state = codex_state.to_owned();
-            status.restart_required = restart_required;
-            status.desktop_restarted = false;
+            status.codex_state = "assigned".into();
+            status.config_message = "Codex 已配置，等待当前接入的首次成功请求".into();
             status.websocket_enabled = websocket_enabled;
             status.websocket_state = if websocket_enabled {
                 "waiting".to_owned()
@@ -2390,14 +2298,10 @@ impl AppRuntime {
         });
     }
 
-    fn prepare_codex_activation(
-        &self,
-        config_changed: bool,
-        codex_pid: Option<u32>,
-    ) -> (&'static str, bool, &'static str) {
+    fn prepare_codex_activation(&self, config_changed: bool, codex_pid: Option<u32>) {
         self.reset_activation_baseline();
-        *lock_mutex(&self.codex_pid_before_restart) = codex_pid;
-        initial_codex_state(config_changed, codex_pid)
+        // Only desktop session handoff needs to know if this process predates the write.
+        *lock_mutex(&self.stale_desktop_pid) = codex_pid.filter(|_| config_changed);
     }
 
     fn reset_activation_baseline(&self) {
@@ -2405,20 +2309,22 @@ impl AppRuntime {
             self.metrics.snapshot().successful_responses,
             Ordering::Relaxed,
         );
-        let request_id = self
-            .metrics
+        self.activation_baseline_request_id
+            .store(self.latest_request_id(), Ordering::Relaxed);
+    }
+
+    fn latest_request_id(&self) -> u64 {
+        self.metrics
             .traffic_snapshot()
             .recent_requests
             .last()
-            .map_or(0, |request| request.id);
-        self.activation_baseline_request_id
-            .store(request_id, Ordering::Relaxed);
+            .map_or(0, |request| request.id)
     }
 
     fn set_pending_verification_models(&self, models: impl IntoIterator<Item = String>) {
-        let mut pending = lock_mutex(&self.pending_verification_models);
-        pending.clear();
-        pending.extend(models);
+        let mut check = lock_mutex(&self.catalog_verification);
+        check.required = models.into_iter().collect();
+        check.pending = check.required.clone();
     }
 
     fn recover_stale_config(&self, recovery_path: &Path) -> Result<StaleRecovery, ConfigError> {
@@ -2443,6 +2349,14 @@ impl AppRuntime {
             && let Err(error) = catalog::remember_good(&next)
         {
             eprintln!("Turbo 模型目录备份失败：{error}");
+        }
+        if current.revision != next.revision
+            || current.state != next.state
+            || current.context.global_window != next.context.global_window
+            || current.context.compact_limit != next.context.compact_limit
+            || (current.request_verified && !next.request_verified)
+        {
+            lock_mutex(&self.catalog_verification).since = self.latest_request_id();
         }
         *current = next.clone();
         self.update_status(|status| status.catalog = next);
@@ -2550,8 +2464,6 @@ impl AppRuntime {
             &self.paths.config_path,
             &self.paths.catalog_recovery_path(),
             &current.revision,
-            current.restart_required,
-            current.loaded,
             current.request_verified,
         ) {
             Ok(mut updated) => {
@@ -2559,9 +2471,7 @@ impl AppRuntime {
                     != current.context.global_window
                     || updated.context.compact_limit != current.context.compact_limit;
                 if context_changed {
-                    updated.restart_required = true;
                     updated.request_verified = false;
-                    updated.loaded = false;
                 }
                 if updated.revision != current.revision || context_changed {
                     self.set_pending_verification_models(
@@ -2577,7 +2487,7 @@ impl AppRuntime {
     fn report_session_handoff_error(&self, error: &ConfigError) {
         self.update_status(|status| {
             status.config_message =
-                format!("Turbo 会话续接记录失败，下次启动将要求重启 Codex：{error}");
+                format!("Turbo 会话续接记录失败，下次启动将重新验证接入：{error}");
         });
     }
 }
@@ -2607,18 +2517,14 @@ fn clear_session_handoff(handoff_path: &Path) -> Option<ConfigError> {
 
 fn session_handoff_for_shutdown(
     managed: Option<&ManagedConfig>,
-    status: &AppStatus,
+    stale_desktop_pid: Option<u32>,
     codex_pid: Option<u32>,
 ) -> Option<SessionHandoff> {
-    let managed = managed?;
-    let codex_pid = codex_pid?;
-    (!status.restart_required
-        && matches!(status.codex_state.as_str(), "waiting_request" | "active"))
-    .then(|| SessionHandoff::new(managed, codex_pid))
-    .flatten()
+    let current = codex_pid.filter(|pid| Some(*pid) != stale_desktop_pid)?;
+    SessionHandoff::new(managed?, current)
 }
 
-fn config_requires_codex_restart(
+fn desktop_predates_config(
     session_handoff: Option<&SessionHandoff>,
     check: &Preflight,
     endpoint: &str,
@@ -2628,31 +2534,6 @@ fn config_requires_codex_restart(
     !session_handoff.is_some_and(|handoff| {
         handoff.matches_effective_config(check, endpoint, websocket_enabled, codex_pid)
     })
-}
-
-const fn initial_codex_state(
-    config_changed: bool,
-    codex_pid: Option<u32>,
-) -> (&'static str, bool, &'static str) {
-    if codex_pid.is_none() {
-        return (
-            "waiting_start",
-            false,
-            "本地服务已就绪，等待 Codex 启动后加载配置",
-        );
-    }
-    if config_changed {
-        return (
-            "restart_required",
-            true,
-            "本地服务已就绪，需要重启 Codex 加载新配置",
-        );
-    }
-    (
-        "waiting_request",
-        false,
-        "Codex 已加载相同配置，等待首次真实请求验证",
-    )
 }
 
 async fn persist_traffic(
@@ -2813,14 +2694,6 @@ fn save_preferences(path: &Path, preferences: &Preferences) -> std::io::Result<(
     write_atomic_bytes(path, &bytes)
 }
 
-const fn codex_restart_observed(previous: Option<u32>, current: Option<u32>) -> bool {
-    match (previous, current) {
-        (Some(previous), Some(current)) => previous != current,
-        (None, Some(_)) => true,
-        (Some(_) | None, None) => false,
-    }
-}
-
 #[cfg(all(not(test), target_os = "macos"))]
 pub(crate) fn codex_desktop_process_id() -> Option<u32> {
     let script = r#"tell application "System Events" to get unix id of first application process whose bundle identifier is "com.openai.codex""#;
@@ -2953,7 +2826,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn removing_legacy_codex_model_updates_catalog_revision_and_restart_state()
+    async fn removing_legacy_codex_model_updates_catalog_revision_and_verification()
     -> Result<(), Box<dyn Error>> {
         let root = tempdir()?;
         let home = root.path().join("home");
@@ -2983,7 +2856,7 @@ mod tests {
             .await?;
         runtime.apply_model_removal(preview.ticket).await?;
         let next = runtime.status().await.catalog;
-        assert!(next.restart_required && !next.loaded);
+        assert!(!next.request_verified);
         assert_ne!(initial.revision, next.revision);
         assert_eq!(next.revision, catalog::revision(&fs::read(&path)?));
         assert!(
@@ -3045,13 +2918,6 @@ command="keep"
                 .is_err()
         );
         assert_eq!(runtime.status().await.codex_state, "assigned");
-        runtime.mark_desktop_restarting();
-        assert_eq!(runtime.status().await.codex_state, "restarting");
-        runtime.mark_desktop_restart_failed("模拟失败");
-        let failed = runtime.status().await;
-        assert_eq!(failed.codex_state, "restart_failed");
-        assert_eq!(failed.config_message, "模拟失败");
-        runtime.mark_desktop_restarted(None);
         runtime.with_routing(|m| m.revoke(PRESET)).await?;
         let paused = runtime.status().await;
         assert_eq!(paused.codex_state, "unavailable");
@@ -3088,7 +2954,7 @@ command="keep"
         let updated = runtime.status().await;
         assert_ne!(state.websocket_enabled, updated.websocket_enabled);
         assert_eq!(updated.codex_state, "unavailable");
-        assert!(!updated.restart_required);
+        assert_eq!(updated.config_state, "blocked");
         reqwest::get(format!(
             "{}/healthz",
             state.endpoint.trim_end_matches("/v1")
@@ -3569,14 +3435,12 @@ experimental_bearer_token = "PROXY_MANAGED"
         runtime
             .catalog_last_sync_ms
             .store(unix_time_ms(), Ordering::Relaxed);
-        runtime.mark_desktop_restarted(Some(42));
         let kept = runtime.choose_context_window(600_000, false).await?;
-        assert!(kept.loaded && !kept.restart_required);
+        assert_eq!(kept.context.mode, "global");
         let chosen = runtime.choose_context_window(600_000, true).await?;
         assert_eq!(chosen.revision, revision);
-        assert!(chosen.restart_required && !chosen.loaded && !chosen.request_verified);
+        assert!(!chosen.request_verified);
         assert_eq!(chosen.context.global_window, None);
-        runtime.mark_desktop_restarted(Some(43));
         fs::write(
             &config_path,
             format!(
@@ -3588,15 +3452,15 @@ experimental_bearer_token = "PROXY_MANAGED"
         let changed = lock_mutex(&runtime.catalog).clone();
         assert_eq!(changed.context.global_window, Some(400_000));
         assert_eq!(changed.context.mode, "external");
-        assert!(changed.restart_required && !changed.loaded && !changed.request_verified);
+        assert!(!changed.request_verified);
         runtime.shutdown().await?;
         assert!(fs::read_to_string(&config_path)?.contains("model_context_window = 400000"));
         Ok(())
     }
 
     #[tokio::test]
-    async fn catalog_restart_and_request_states_are_independent_from_transport_restart()
-    -> Result<(), Box<dyn Error>> {
+    async fn catalog_verifies_new_requests_without_a_desktop_restart() -> Result<(), Box<dyn Error>>
+    {
         let root = tempdir()?;
         let home = root.path().join("home");
         let config_dir = home.join(".codex");
@@ -3620,6 +3484,9 @@ experimental_bearer_token = "PROXY_MANAGED"
         });
         let recovery = runtime.paths.catalog_recovery_path();
         let initial = catalog::ensure_catalog(&home, &config_path, &recovery)?;
+        runtime
+            .metrics
+            .record_successful_response_for_model_for_test("alpha", None);
         let saved = runtime
             .update_model_catalog(
                 vec![
@@ -3641,13 +3508,8 @@ experimental_bearer_token = "PROXY_MANAGED"
                 initial.revision,
             )
             .await?;
-        assert!(saved.restart_required);
-        assert!(!runtime.status().await.restart_required);
-
-        runtime.mark_desktop_restarted(Some(42));
-        let loaded = runtime.model_catalog().await;
-        assert!(loaded.loaded);
-        assert!(!loaded.request_verified);
+        assert!(!saved.request_verified);
+        assert!(!runtime.status().await.catalog.request_verified);
         runtime
             .metrics
             .record_successful_response_for_model_for_test("beta", None);
@@ -3764,8 +3626,7 @@ experimental_bearer_token = "PROXY_MANAGED"
                 ..CatalogMetadata::default()
             },
         )?;
-        let initial =
-            catalog::read_catalog(home, &paths.config_path, &recovery, false, true, true)?;
+        let initial = catalog::read_catalog(home, &paths.config_path, &recovery, true)?;
         let runtime = AppRuntime::new(paths);
         runtime.publish_catalog(initial.clone());
         let choose = |field: &str, choice: &str| {
@@ -3778,12 +3639,12 @@ experimental_bearer_token = "PROXY_MANAGED"
             .resolve_catalog_differences(&diff.revision, &[choose("display_name", "local")?])
             .await?;
         assert_eq!(kept.revision, initial.revision);
-        assert!(!kept.restart_required && kept.loaded && kept.request_verified);
+        assert!(kept.request_verified);
         let diff = runtime.catalog_differences().await?;
         let adopted = runtime
             .resolve_catalog_differences(&diff.revision, &[choose("description", "codex")?])
             .await?;
-        assert!(adopted.restart_required && !adopted.loaded && !adopted.request_verified);
+        assert!(!adopted.request_verified);
         assert_eq!(adopted.models[0].description, "Default description");
         assert_eq!(adopted.models[0].visibility, "list");
         assert!(!runtime.paths.model_policy_path().exists());
@@ -3954,7 +3815,7 @@ experimental_bearer_token = "PROXY_MANAGED"
         {
             let mut catalog = lock_mutex(&runtime.catalog);
             catalog.models = vec![CatalogModel::basic("writer".into())];
-            catalog.loaded = true;
+            catalog.state = "owned".into();
         }
         let binding = || {
             lock_mutex(&runtime.routing)
@@ -3987,9 +3848,13 @@ experimental_bearer_token = "PROXY_MANAGED"
             "Bearer sk-new-fixture"
         );
         record(Some(&first));
-        assert_eq!(runtime.status().await.codex_state, "assigned");
+        let stale = runtime.status().await;
+        assert_eq!(stale.codex_state, "assigned");
+        assert!(!stale.catalog.request_verified);
         record(Some(&next));
-        assert_eq!(runtime.status().await.codex_state, "active");
+        let current = runtime.status().await;
+        assert_eq!(current.codex_state, "active");
+        assert!(current.catalog.request_verified);
         runtime.reset_activation_baseline();
         assert_eq!(runtime.status().await.codex_state, "assigned");
         runtime.shutdown().await?;
@@ -4017,34 +3882,13 @@ base_url = "https://api.ai-cove.com/v1"
         runtime.metrics.record_successful_response_for_test();
         runtime.initialize().await;
 
-        let waiting = runtime.status().await;
-        assert_eq!(waiting.codex_state, "waiting_start");
-        assert!(!waiting.restart_required);
-
+        assert_eq!(runtime.status().await.codex_state, "assigned");
         runtime.metrics.record_failed_response_for_test();
-        assert_eq!(runtime.status().await.codex_state, "waiting_start");
-
-        runtime.metrics.record_successful_response_for_test();
-        assert_eq!(runtime.status().await.codex_state, "waiting_start");
-
-        runtime.mark_desktop_restarted(Some(42));
-        assert_eq!(runtime.status().await.codex_state, "waiting_request");
-        runtime.metrics.record_failed_response_for_test();
-        assert_eq!(runtime.status().await.codex_state, "waiting_request");
+        assert_eq!(runtime.status().await.codex_state, "assigned");
         runtime.metrics.record_successful_response_for_test();
         assert_eq!(runtime.status().await.codex_state, "active");
         runtime.shutdown().await?;
         Ok(())
-    }
-
-    #[test]
-    fn initial_activation_state_distinguishes_restart_and_startup() {
-        assert_eq!(initial_codex_state(true, Some(41)).0, "restart_required");
-        assert!(initial_codex_state(true, Some(41)).1);
-        assert_eq!(initial_codex_state(true, None).0, "waiting_start");
-        assert!(!initial_codex_state(true, None).1);
-        assert_eq!(initial_codex_state(false, Some(41)).0, "waiting_request");
-        assert!(!initial_codex_state(false, Some(41)).1);
     }
 
     #[test]
@@ -4067,20 +3911,15 @@ base_url = "https://api.ai-cove.com/v1"
             true,
             &recovery_path,
         )?;
-        let mut status = AppStatus::starting(&Preferences::default());
-        status.codex_state = "waiting_request".to_owned();
-
-        assert!(session_handoff_for_shutdown(Some(&managed), &status, Some(41)).is_some());
-        status.restart_required = true;
-        assert!(session_handoff_for_shutdown(Some(&managed), &status, Some(41)).is_none());
-        status.restart_required = false;
-        status.codex_state = "waiting_start".to_owned();
-        assert!(session_handoff_for_shutdown(Some(&managed), &status, Some(41)).is_none());
+        assert!(session_handoff_for_shutdown(Some(&managed), None, Some(41)).is_some());
+        assert!(session_handoff_for_shutdown(Some(&managed), Some(41), Some(41)).is_none());
+        assert!(session_handoff_for_shutdown(Some(&managed), Some(41), Some(42)).is_some());
+        assert!(session_handoff_for_shutdown(Some(&managed), None, None).is_none());
         Ok(())
     }
 
     #[test]
-    fn codex_restart_decision_requires_session_handoff() -> Result<(), Box<dyn Error>> {
+    fn desktop_handoff_requires_matching_pid_and_config() -> Result<(), Box<dyn Error>> {
         let root = tempdir()?;
         let config_path = root.path().join(".codex/config.toml");
         fs::create_dir_all(root.path().join(".codex"))?;
@@ -4099,21 +3938,21 @@ base_url = "https://api.ai-cove.com/v1"
         let check = preflight(&config_path)?;
         let handoff = SessionHandoff::new(&managed, 41).expect("managed config has a fingerprint");
 
-        assert!(!config_requires_codex_restart(
+        assert!(!desktop_predates_config(
             Some(&handoff),
             &check,
             endpoint,
             true,
             Some(41),
         ));
-        assert!(config_requires_codex_restart(
+        assert!(desktop_predates_config(
             None,
             &check,
             endpoint,
             true,
             Some(41),
         ));
-        assert!(config_requires_codex_restart(
+        assert!(desktop_predates_config(
             Some(&handoff),
             &check,
             endpoint,
@@ -4338,7 +4177,7 @@ supports_websockets = false
         assert_eq!(model.priority, 17);
         assert_eq!(model.display_name, "Customer Model");
         assert_eq!(runtime.status().await.catalog.revision, repaired.revision);
-        assert!(repaired.restart_required);
+        assert!(!repaired.request_verified);
         let broken_backup =
             fixed.with_extension(format!("json.damaged-{}", catalog::revision(broken)));
         assert!(fs::read(broken_backup)? == broken);
@@ -4544,14 +4383,6 @@ supports_websockets = false
         assert!(status.service_healthy);
         assert_eq!(status.config_state, "error");
         Ok(())
-    }
-
-    #[test]
-    fn codex_restart_requires_a_new_running_process() {
-        assert!(codex_restart_observed(Some(41), Some(42)));
-        assert!(codex_restart_observed(None, Some(42)));
-        assert!(!codex_restart_observed(Some(42), Some(42)));
-        assert!(!codex_restart_observed(Some(42), None));
     }
 
     #[tokio::test(start_paused = true)]

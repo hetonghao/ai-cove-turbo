@@ -52,7 +52,7 @@ export async function exercise(page, mode, snap) {
   await codex.waitFor();
   assert.equal(await codex.innerText(), "已接管");
   assert.equal(await codex.evaluate((node) => node.classList.contains("managed") && !node.classList.contains("warning")), true);
-  assert.equal(await codex.evaluate((node) => node.previousElementSibling.textContent), "启动");
+  assert.doesNotMatch(await page.locator('[data-client="codex"]').innerText(), /重启|启动/);
   await snap("codex");
   await page.locator('[data-config-view="settings"][role=tab]').click();
   await page.locator('[data-visible="websocket-no-models"]').waitFor();

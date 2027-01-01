@@ -201,7 +201,7 @@ export function install(mode) {
       id: "pi-user", version: "1", active: true,
       selection: { agent: "pi", upstreamId: "ai-cove", models: structuredClone(catalog.models), roles: {} },
     });
-    Object.assign(status, { configState: "managed", codexState: "restart_required", restartRequired: true });
+    Object.assign(status, { configState: "managed", codexState: "assigned" });
     window.agentTest.status = status;
   }
   let inventory;
@@ -341,13 +341,11 @@ export function install(mode) {
           status.catalog.restartRequired = args.perModel;
           return structuredClone(status.catalog);
         }
+        if (command === "codex_desktop_running") return Boolean(window.agentTest.desktopRunning);
         if (command === "restart_codex") {
-          if (window.agentTest.restartFails) {
-            Object.assign(status, { codexState: "restart_failed", configMessage: "请手动启动桌面端后重试" });
-            throw Error("模拟启动失败");
-          }
-          Object.assign(status, { codexState: "waiting_request", restartRequired: false });
-          return { ...status, serviceHealthy: true };
+          if (!window.agentTest.desktopRunning) throw Error("Codex 桌面端未运行，未执行重启。");
+          if (window.agentTest.restartFails) throw Error("Codex Desktop 未能退出，请稍后重试");
+          return;
         }
         if (command === "get_skills") return { skills: [], catalogState: "fresh" };
         if (command === "unlock_routing_vault") {
@@ -963,19 +961,46 @@ export async function exercise(page, mode, snap) {
     assert.doesNotMatch(await page.locator("#panel-live").innerText(), /重启|启动 Codex/);
     await page.locator('[data-tab="config"]').click();
     await page.locator('[data-config-view="agents"][role=tab]').click();
-    await page.locator('[data-client="codex"]').getByText("待重启").waitFor();
-    assert.equal(await page.locator('[data-action="restart-codex"]').count(), 1);
+    const codexRow = page.locator('[data-client="codex"]');
+    await codexRow.getByText("已接管", { exact: true }).waitFor();
+    assert.doesNotMatch(await codexRow.innerText(), /重启|启动|HTTP/);
     await noOverflow();
-    await snap("restart");
-    await page.evaluate(() => { window.agentTest.restartFails = true; });
-    await button("重启 Codex").click();
-    await page.locator('[data-client="codex"]').getByText("请手动启动桌面端后重试").waitFor();
-    assert.doesNotMatch(await page.locator('[data-config-view-panel="settings"]').textContent(), /请手动启动桌面端后重试/);
-    await snap("retry");
+    await snap("managed");
+    await manage("codex");
+    await dialog.getByText("尚未观察到当前接入的成功请求").waitFor();
+    const restart = button("重启 Codex 桌面端");
+    await page.waitForFunction(() => window.agentTest.calls.includes("codex_desktop_running"));
+    assert.equal(await restart.count(), 0);
+    await button("完成").click();
+    await page.evaluate(() => {
+      window.agentTest.desktopRunning = true;
+      window.agentTest.restartFails = true;
+      const now = Date.now();
+      Object.assign(window.agentTest.status, { codexState: "active", websocketEnabled: true,
+        recentRequests: [60, 50, 40, 30, 20, 10].map((age, id) => ({
+          id, timestampMs: now - age * 1000, agent: "codex", path: "/v1/responses",
+          route: "directHttp", model: "gpt-6.3-astra", result: "success", status: 200, transport: "HTTP",
+        })),
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await manage("codex");
+    await restart.waitFor();
+    await dialog.getByText("已收到当前接入的成功请求").waitFor();
+    assert.doesNotMatch(await codexRow.innerText(), /重启|启动|HTTP/);
+    await noOverflow();
+    await snap("desktop");
+    await restart.click();
+    await dialog.getByText(/未能退出/).waitFor();
     await page.evaluate(() => { window.agentTest.restartFails = false; });
-    await button("重试启动 Codex").click();
-    await page.locator('[data-client="codex"]').getByText("等待请求").waitFor();
-    assert.equal(await page.evaluate(() => window.agentTest.calls.filter((c) => c === "restart_codex").length), 2);
+    await restart.click();
+    await dialog.getByText("Codex 桌面端已重启。").waitFor();
+    await page.evaluate(() => { window.agentTest.desktopRunning = false; });
+    await restart.click();
+    await dialog.getByText(/桌面端未运行/).waitFor();
+    await restart.waitFor({ state: "hidden" });
+    await button("完成").click();
+    assert.equal(await page.evaluate(() => window.agentTest.calls.filter((c) => c === "restart_codex").length), 3);
     await page.evaluate(() => {
       const request = { agent: "codex", path: "/v1/responses", route: "directHttp", timestampMs: Date.now(), model: "writer" };
       Object.assign(window.agentTest.status, { codexState: "active", recentRequests: [
@@ -994,7 +1019,7 @@ export async function exercise(page, mode, snap) {
       recent.push({ ...recent[1], id: 3, threadId: "desktop", timestampMs: Date.now() });
       document.dispatchEvent(new Event("visibilitychange"));
     });
-    await codex.getByText("已生效", { exact: true }).waitFor();
+    await codex.getByText("已接管", { exact: true }).waitFor();
     const warning = codex.getByRole("button", { name: "Codex 上下文提示" });
     const panel = codex.getByRole("group", { name: "Codex 上下文设置" });
     await page.evaluate(() => {
@@ -1014,15 +1039,9 @@ export async function exercise(page, mode, snap) {
     await noOverflow();
     await snap("context");
     await panel.getByRole("button", { name: "恢复按模型管理" }).click();
-    await codex.getByText("待重启", { exact: true }).waitFor();
-    await warning.focus();
-    await panel.getByText(/重新加载/).waitFor();
-    await page.keyboard.press("Escape");
+    await page.locator("[data-routing-notice]").getByText(/重新加载正在使用的 Codex 客户端/).waitFor();
+    await codex.getByText("已接管", { exact: true }).waitFor();
     await panel.waitFor({ state: "hidden" });
-    await page.evaluate(() => {
-      window.agentTest.status.catalog.restartRequired = false;
-      document.dispatchEvent(new Event("visibilitychange"));
-    });
     await warning.waitFor({ state: "hidden" });
     await page.evaluate(() => {
       const catalog = window.agentTest.status.catalog;
@@ -1030,6 +1049,10 @@ export async function exercise(page, mode, snap) {
       catalog.models[1].effectiveContextWindowPercent = 90;
       document.dispatchEvent(new Event("visibilitychange"));
     });
+    await warning.focus();
+    await panel.waitFor();
+    await page.keyboard.press("Escape");
+    await panel.waitFor({ state: "hidden" });
     await warning.hover();
     await panel.getByText(/784.8k.*360k/).waitFor();
     await panel.getByRole("button", { name: "保留全局设置" }).click();
