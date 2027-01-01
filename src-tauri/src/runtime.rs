@@ -329,10 +329,42 @@ impl AppStatus {
 
 #[derive(Debug, Default)]
 struct CatalogVerification {
-    since: u64,
+    baseline_request_id: u64,
     binding_version: Option<String>,
     required: HashSet<String>,
     pending: HashSet<String>,
+}
+
+impl CatalogVerification {
+    fn set_models(&mut self, models: impl IntoIterator<Item = String>) {
+        self.required = models.into_iter().collect();
+        self.pending.clone_from(&self.required);
+    }
+
+    fn matches(
+        &mut self,
+        catalog: &CatalogStatus,
+        version: Option<&str>,
+        baseline: u64,
+        verified: impl Fn(Option<&str>, u64) -> bool,
+    ) -> bool {
+        if self.binding_version.as_deref() != version {
+            self.binding_version = version.map(str::to_owned);
+            self.pending.clone_from(&self.required);
+        } else if catalog.request_verified {
+            return true;
+        }
+        let since = baseline.max(self.baseline_request_id);
+        if self.required.is_empty() {
+            // When only removals changed the catalog, match a remaining model.
+            return catalog
+                .models
+                .iter()
+                .any(|m| verified(Some(&m.slug), since));
+        }
+        self.pending.retain(|slug| !verified(Some(slug), since));
+        self.pending.is_empty()
+    }
 }
 
 #[derive(Debug)]
@@ -848,28 +880,12 @@ impl AppRuntime {
                     .as_ref()
                     .and_then(|result| result.as_ref().ok())
                     .map(|current| current.version.as_str());
-                let mut check = lock_mutex(&self.catalog_verification);
-                let changed = check.binding_version.as_deref() != version;
-                if changed {
-                    check.binding_version = version.map(str::to_owned);
-                    check.pending = check.required.clone();
-                }
-                if changed || !catalog.request_verified {
-                    let since = baseline.max(check.since);
-                    // When only removals changed the catalog, match a remaining model.
-                    let matched = if check.required.is_empty() {
-                        catalog
-                            .models
-                            .iter()
-                            .any(|m| verified(Some(&m.slug), since))
-                    } else {
-                        check.pending.retain(|slug| !verified(Some(slug), since));
-                        check.pending.is_empty()
-                    };
-                    if matched != catalog.request_verified {
-                        catalog.request_verified = matched;
-                        self.update_status(|status| status.catalog = catalog.clone());
-                    }
+                let matched = lock_mutex(&self.catalog_verification)
+                    .matches(&catalog, version, baseline, verified);
+                if matched != catalog.request_verified {
+                    catalog.request_verified = matched;
+                    drop(catalog);
+                    self.update_status(|status| status.catalog.request_verified = matched);
                 }
             }
         }
@@ -1326,11 +1342,13 @@ impl AppRuntime {
         }
         if modified {
             let mut check = lock_mutex(&self.catalog_verification);
-            check.pending.extend(prepared.changed);
-            check
-                .pending
-                .retain(|slug| next.models.iter().any(|m| &m.slug == slug));
-            check.required = check.pending.clone();
+            let pending = std::mem::take(&mut check.pending);
+            check.set_models(
+                pending
+                    .into_iter()
+                    .chain(prepared.changed)
+                    .filter(|slug| next.models.iter().any(|m| &m.slug == slug)),
+            );
         }
         self.publish_catalog(next.clone());
         Ok(next)
@@ -2322,9 +2340,7 @@ impl AppRuntime {
     }
 
     fn set_pending_verification_models(&self, models: impl IntoIterator<Item = String>) {
-        let mut check = lock_mutex(&self.catalog_verification);
-        check.required = models.into_iter().collect();
-        check.pending = check.required.clone();
+        lock_mutex(&self.catalog_verification).set_models(models);
     }
 
     fn recover_stale_config(&self, recovery_path: &Path) -> Result<StaleRecovery, ConfigError> {
@@ -2356,7 +2372,7 @@ impl AppRuntime {
             || current.context.compact_limit != next.context.compact_limit
             || (current.request_verified && !next.request_verified)
         {
-            lock_mutex(&self.catalog_verification).since = self.latest_request_id();
+            lock_mutex(&self.catalog_verification).baseline_request_id = self.latest_request_id();
         }
         *current = next.clone();
         self.update_status(|status| status.catalog = next);
@@ -3486,7 +3502,7 @@ experimental_bearer_token = "PROXY_MANAGED"
         let initial = catalog::ensure_catalog(&home, &config_path, &recovery)?;
         runtime
             .metrics
-            .record_successful_response_for_model_for_test("alpha", None);
+            .record_codex_response_for_test("alpha", None);
         let saved = runtime
             .update_model_catalog(
                 vec![
@@ -3510,13 +3526,11 @@ experimental_bearer_token = "PROXY_MANAGED"
             .await?;
         assert!(!saved.request_verified);
         assert!(!runtime.status().await.catalog.request_verified);
-        runtime
-            .metrics
-            .record_successful_response_for_model_for_test("beta", None);
+        runtime.metrics.record_codex_response_for_test("beta", None);
         assert!(!runtime.status().await.catalog.request_verified);
         runtime
             .metrics
-            .record_successful_response_for_model_for_test("alpha", None);
+            .record_codex_response_for_test("alpha", None);
         assert!(runtime.status().await.catalog.request_verified);
         Ok(())
     }
@@ -3825,7 +3839,7 @@ experimental_bearer_token = "PROXY_MANAGED"
         let record = |route| {
             runtime
                 .metrics
-                .record_successful_response_for_model_for_test("writer", route);
+                .record_codex_response_for_test("writer", route);
         };
         let first = binding()??;
         record(None);
@@ -3886,6 +3900,10 @@ base_url = "https://api.ai-cove.com/v1"
         runtime.metrics.record_failed_response_for_test();
         assert_eq!(runtime.status().await.codex_state, "assigned");
         runtime.metrics.record_successful_response_for_test();
+        assert_eq!(runtime.status().await.codex_state, "assigned");
+        runtime
+            .metrics
+            .record_codex_response_for_test("writer", None);
         assert_eq!(runtime.status().await.codex_state, "active");
         runtime.shutdown().await?;
         Ok(())

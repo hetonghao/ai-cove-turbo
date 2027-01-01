@@ -2046,6 +2046,10 @@
     }
   }
 
+  function previewCatalog(models) {
+    return { ...state.catalog, models, requestVerified: false, state: "owned" };
+  }
+
   function catalogSaved(message, reload = true) {
     modelCatalogActionMessage = "";
     routing?.notify?.(message + (reload ? routing.reloadHint("codex") : ""));
@@ -2225,7 +2229,7 @@
         ? previousStateModels.map((candidate) => candidate.slug === persisted.slug ? { ...candidate, displayName: persisted.displayName, description: persisted.description } : candidate)
         : [...previousStateModels.filter((candidate) => candidate.slug !== persisted.slug), persisted]
           .sort((left, right) => (Number(left.priority) || 0) - (Number(right.priority) || 0));
-      state.catalog = { ...state.catalog, models, requestVerified: false, state: "owned" };
+      state.catalog = previewCatalog(models);
     }
     catalogDraft = mergeSavedModelIntoListDraft(state.catalog.models, previousDraft, previousStateModels);
   }
@@ -2257,7 +2261,7 @@
         state.modelPolicy = saved?.modelPolicy || state.modelPolicy;
         if (saved?.error) throw new Error(saved.error);
       } else {
-        state.catalog = { ...state.catalog, models: nextModels, requestVerified: false, state: "owned" };
+        state.catalog = previewCatalog(nextModels);
       }
       catalogDraft = null;
       renderedModelCatalogMarkup = "";
@@ -2541,7 +2545,7 @@
         throw new Error(saved.error);
       }
     } else {
-      state.catalog = { ...state.catalog, models: [...previousStateModels, ...imported], requestVerified: false, state: "owned" };
+      state.catalog = previewCatalog([...previousStateModels, ...imported]);
     }
     catalogDraft = mergeSavedModelIntoListDraft(state.catalog.models, previousDraft, previousStateModels);
   }
@@ -4112,9 +4116,7 @@
           const updates = catalogModels().map((model, priority) => ({ slug: model.slug, visibility: model.visibility, priority: priority + 1 }));
           state.catalog = invoke
             ? await invoke("update_model_catalog", { updates, expectedRevision: state.catalog.revision })
-            : { ...state.catalog, models: updates.map((update) => ({ ...catalogModels().find((model) => model.slug === update.slug), ...update })), requestVerified: false, state: "owned" };
-        }
-        if (saveCatalog) {
+            : previewCatalog(updates.map((update) => ({ ...catalogModels().find((model) => model.slug === update.slug), ...update })));
           catalogDraft = null;
           catalogSaved("模型目录已保存。");
         }
@@ -4138,7 +4140,7 @@
       if (invoke) {
         if (command === "check_for_updates") markUpdateCheckedToday();
         const status = await (args ? invoke(command, args) : invoke(command));
-      if (command === "confirm_non_ai_cove") state.nonAiCoveConfirmed = true;
+        if (command === "confirm_non_ai_cove") state.nonAiCoveConfirmed = true;
         applyStatus(status);
         if (command === "set_websocket" && status.configState === "managed") {
           routing?.notify?.("传输偏好已更新。" + routing.reloadHint("codex"));

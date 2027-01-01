@@ -410,6 +410,7 @@ export function install(mode) {
             const app = agents.find((a) => a.id === args.agent);
             app.keySource = args.apiKey ? "agent" : routing.globalKey ? "global" : "none";
             app.keyImported = false;
+            if (app.id === "codex") app.nativeVersion = args.apiKey ? "dedicated" : "global";
           } else {
             routing.globalKey = Boolean(args.apiKey);
             if (routing.globalKey) routing.setupRequired = false;
@@ -1066,6 +1067,33 @@ export async function exercise(page, mode, snap) {
     assert.equal(await panel.getByRole("button").count(), 0);
     await page.mouse.move(1, 1);
     await panel.waitFor({ state: "hidden" });
+    await manage("codex");
+    await dialog.locator("[data-rt=key]").click();
+    await dialog.locator("[name=apiKey]").fill("mock-code-only");
+    await button("保存密钥").click();
+    const reloadNotice = page.locator("[data-routing-notice]").getByText(/重新加载正在使用的 Codex 客户端/);
+    await reloadNotice.waitFor();
+    await manage("codex");
+    await dialog.locator("[data-rt=key]").click();
+    await button("改用全局密钥").click();
+    await button("改用全局密钥").click();
+    await reloadNotice.waitFor();
+    await page.evaluate(() => {
+      window.agentTest.desktopRunning = true;
+      window.agentTest.savedModels = window.agentTest.routing.catalog.models;
+      window.agentTest.routing.catalog.models = [];
+    });
+    await rescan();
+    await manage("codex");
+    await restart.waitFor();
+    await dialog.locator('[data-model-pane="available"]').click();
+    await dialog.getByText("添加模型候选后，就能在这里选择。").waitFor();
+    assert.equal(await restart.isVisible(), false);
+    await dialog.locator('[data-model-pane="configured"]').click();
+    await restart.waitFor();
+    await button("完成").click();
+    await page.evaluate(() => { window.agentTest.routing.catalog.models = window.agentTest.savedModels; });
+    await rescan();
     await manage("pi");
     const removeDefault = button("从 Pi 移除 gpt-6.2-sol");
     await removeDefault.click();

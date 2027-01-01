@@ -172,7 +172,7 @@ impl RequestEvent {
                     && origin.version == binding.version
                     && origin.api_format == crate::routing::ApiFormat::OpenAiResponses
             }
-            (None, None) => self.agent.is_none_or(|agent| agent == Agent::Codex),
+            (None, None) => self.agent == Some(Agent::Codex),
             _ => false,
         };
         let completed = ((200..300).contains(&self.status) && self.result != TrafficResult::Error)

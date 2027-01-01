@@ -775,12 +775,13 @@ impl Metrics {
     }
 
     #[cfg(test)]
-    pub(crate) fn record_successful_response_for_model_for_test(
+    pub(crate) fn record_codex_response_for_test(
         &self,
         model: &str,
         binding: Option<&crate::routing::Binding>,
     ) {
         let mut metadata = traffic::RequestMetadata {
+            agent: Some(crate::routing::Agent::Codex),
             model: Some(model.to_owned()),
             ..traffic::RequestMetadata::default()
         };

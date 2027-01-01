@@ -1268,7 +1268,7 @@ body:not([data-active-tab="config"]) .rt-notice,
 .rt-dialog footer [data-rt="restart-desktop"] {
   margin-right: auto;
 }
-.rt-dialog footer:has([type="submit"]:not([hidden])) [data-rt="restart-desktop"] {
+.rt-dialog:has([data-model-pane="available"][aria-selected="true"]) [data-rt="restart-desktop"] {
   display: none;
 }
 .rt-body:has([data-manager]),

@@ -482,6 +482,12 @@ fn codex_client_evidence_labels_legacy_traffic_without_creating_a_binding()
         store.record_with_timing_and_metadata(record(121_000, 100), None, None, Some(item));
     }
     let snapshot = store.snapshot_at(121_000);
+    for (event, expected) in snapshot.recent_requests.iter().zip([true, true, false]) {
+        assert_eq!(
+            event.is_successful_responses_for(Some("same"), None),
+            expected
+        );
+    }
     let events = serde_json::to_value(&snapshot.recent_requests)?;
     let entries = events.as_array().ok_or("missing events")?;
     assert_eq!(entries.len(), 3);

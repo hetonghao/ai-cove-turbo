@@ -273,6 +273,10 @@
     notice.addEventListener("mouseleave", scheduleDismissal);
     notice.addEventListener("focusin", () => clearTimeout(noticeTimer));
     notice.addEventListener("focusout", scheduleDismissal);
+    function reloadHintFor(agents) {
+      const unique = new Set(agents);
+      return unique.size ? reloadHint(unique.size === 1 ? [...unique][0] : null) : "";
+    }
     function reloadHint(agent) {
       return agent === "codex" ? "请重新加载正在使用的 Codex 客户端。" : "请重新加载对应客户端。";
     }
@@ -715,7 +719,7 @@
             selecting = false;
           }
           close();
-          const synced = agents.length ? `，已同步 ${agents.length} 个智能体。${reloadHint(agents.length === 1 ? agents[0] : null)}` : "。";
+          const synced = agents.length ? `，已同步 ${agents.length} 个智能体。${reloadHintFor(agents)}` : "。";
           await reload(`已删除 ${rows.length} 个候选模型${synced}`);
           ui('[data-rt="start-pick"]:enabled, [data-rt="cancel-pick"], [data-search]', catalog)?.focus({ preventScroll: true });
         },
@@ -1060,6 +1064,18 @@
       );
       return affected.size ? `更改后需重新确认 ${[...affected].join("、")} 已分配的模型。` : "";
     }
+    async function reloadAfterKeyChange(agent, message, initial) {
+      const before = client("codex")?.nativeVersion;
+      const effect = keyEffect(agent);
+      close();
+      await reload();
+      if (state.vaultIssue) return;
+      const after = client("codex")?.nativeVersion;
+      const rotated = before !== after && connected("codex");
+      if (initial) discovery(initial);
+      if (initial && !rotated) return;
+      tell(message + effect + (rotated ? reloadHint("codex") : ""));
+    }
     function keyEditor(agent, discoverAfter = false) {
       const app = agent && client(agent);
       if (app && !editable(app)) return;
@@ -1081,9 +1097,7 @@
           submit(discoverAfter ? "保存并选择模型" : "保存密钥"),
         async (form) => {
           const initial = await saveSecret(form, agent, discoverAfter);
-          close();
-          await reload("密钥已保存。" + keyEffect(agent));
-          if (discoverAfter) discovery(initial);
+          await reloadAfterKeyChange(agent, "密钥已保存。", discoverAfter ? initial : null);
         },
       );
       bindKeySource(ui("form")).focus();
@@ -1101,8 +1115,7 @@
         label,
         async () => {
           await call("set_cove_key", { agent, apiKey: null });
-          close();
-          await reload(fallback ? "已切换到全局密钥。" : "已移除密钥。");
+          await reloadAfterKeyChange(agent, fallback ? "已切换到全局密钥。" : "已移除密钥。");
         },
       );
     }
@@ -2009,7 +2022,7 @@
           const chosen = new FormData(form).getAll("apply");
           if (!chosen.length) throw new Error("没有选中可以应用的目标。");
           let count = 0;
-          const changed = new Set();
+          const changed = [];
           for (const i of chosen) {
             const section = ui(`[data-preview="${i}"]`);
             const row = results[i];
@@ -2018,7 +2031,7 @@
             box.disabled = true;
             try {
               await call("apply_application", { ticket: row.value.ticket });
-              if (!row.value.unchanged) changed.add(row.value.selection.agent);
+              if (!row.value.unchanged) changed.push(row.value.selection.agent);
               outcome.textContent = "已写入，等待请求验证。";
               count++;
             } catch (error) {
@@ -2046,7 +2059,7 @@
           }
           await reload(
             `已应用 ${count} 个目标。` +
-              (changed.size ? reloadHint(changed.size === 1 ? [...changed][0] : null) : "") +
+              reloadHintFor(changed) +
               (count === chosen.length ? "" : "未成功的目标可单独重试。"),
           );
         },
