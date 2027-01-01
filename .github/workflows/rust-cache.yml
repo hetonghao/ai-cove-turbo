@@ -4,53 +4,53 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths:
-      - src-tauri/Cargo.toml
-      - src-tauri/Cargo.lock
-      - package-lock.json
-      - rust-toolchain.toml
-      - scripts/rust-cache-key.mjs
-      - .github/actions/rust-dependencies/action.yml
-      - .github/workflows/rust-cache.yml
 
 permissions:
   contents: read
 
 jobs:
-  changes:
+  plan:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
-      warm: ${{ steps.diff.outputs.warm }}
+      tasks: ${{ steps.missing.outputs.tasks }}
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
-      - id: diff
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: node scripts/desktop-version.mjs
+      - id: missing
         env:
-          BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          node scripts/desktop-version.mjs
-          if [ -z "$BEFORE" ]; then
-            echo 'warm=true' >> "$GITHUB_OUTPUT"
+          # 手动补热让 Windows 按真实的缓存路径与压缩格式复查。
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            tasks='["check","bundle"]'
           else
-            changed=$(node scripts/rust-cache-key.mjs "$BEFORE")
-            echo "warm=$changed" >> "$GITHUB_OUTPUT"
+            tasks=$(node scripts/rust-cache-key.mjs plan)
           fi
+          echo "tasks=$tasks" >> "$GITHUB_OUTPUT"
+          echo "Windows 需要复查的 Rust 依赖缓存 \`$tasks\`" >> "$GITHUB_STEP_SUMMARY"
 
   warm:
-    needs: changes
-    if: needs.changes.outputs.warm == 'true'
+    needs: plan
+    if: needs.plan.outputs.tasks != '[]'
     strategy:
       fail-fast: false
       matrix:
-        task: [check, bundle]
+        task: ${{ fromJSON(needs.plan.outputs.tasks) }}
     runs-on: windows-latest
     concurrency:
       group: turbo-rust-windows-latest-${{ matrix.task }}
-      cancel-in-progress: true
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: ./.github/actions/rust-dependencies
         with:

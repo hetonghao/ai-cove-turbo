@@ -31,9 +31,20 @@ jobs:
         run: node scripts/desktop-version.mjs
       - uses: dtolnay/rust-toolchain@stable
       - name: Restore Rust dependencies
+        id: rust
         uses: ./.github/actions/rust-dependencies
         with:
           task: ${{ matrix.task }}
+      # 发布器从成功的步骤名读取真实命中结果，不依赖预热状态或下载整份日志。
+      - name: Rust cache exact
+        if: steps.rust.outputs.match == 'exact'
+        run: echo "Windows ${{ matrix.task }} Rust 缓存精确命中" >> $env:GITHUB_STEP_SUMMARY
+      - name: Rust cache compatible
+        if: steps.rust.outputs.match == 'compatible'
+        run: echo "Windows ${{ matrix.task }} Rust 缓存兼容命中，Cargo 按锁文件重建差异" >> $env:GITHUB_STEP_SUMMARY
+      - name: Rust cache miss
+        if: steps.rust.outputs.match == 'miss'
+        run: echo "Windows ${{ matrix.task }} Rust 缓存未命中，执行冷编译" >> $env:GITHUB_STEP_SUMMARY
       - name: Install dependencies
         run: npm ci --no-audit --no-fund
       - name: Check and test
@@ -42,8 +53,8 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_PROFILE_TEST_DEBUG: "0"
         run: |
-          npm run check
-          npm test
+          npm run check -- --locked
+          npm test -- --locked
       - name: Build Tauri bundle
         if: matrix.task == 'bundle'
         shell: bash
