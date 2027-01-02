@@ -126,6 +126,7 @@ struct DiscoveryEvidence {
 pub(crate) struct Manager {
     root: PathBuf,
     home: PathBuf,
+    catalog_recovery: PathBuf,
     vault: Arc<Vault>,
     websockets: bool,
     legacy_codex: bool,
@@ -209,6 +210,7 @@ impl Manager {
         Self {
             home,
             root,
+            catalog_recovery: crate::catalog::recovery_path(data),
             vault,
             websockets: true,
             legacy_codex: false,
@@ -910,6 +912,27 @@ impl Manager {
             }
         }
         let endpoint = self.endpoint.as_ref().ok_or("本地通道尚未启动")?;
+        if s.agent == Agent::Codex
+            && !s.native
+            && s.upstream_id == PRESET
+            && self.targets.get(&s.id()).is_some_and(|r| {
+                r.resume && !r.selection.native && r.selection.upstream_id == PRESET
+            })
+            && let [cfg, catalog] = docs.as_mut_slice()
+            && let Some(released) = crate::catalog::released_assignment_catalog(
+                &self.catalog_recovery,
+                &cfg.path,
+                &catalog.path,
+                &cfg.value,
+            )
+        {
+            // Stage the handoff in the same transaction as the provider and models.
+            // The original values stay in the assignment's backup for release.
+            cfg.remove(&["model_catalog_json"])?;
+            if matches!(released, crate::catalog::ReleasedCatalog::PerModel) {
+                cfg.remove(&["model_context_window"])?;
+            }
+        }
         s.project_into(&mut docs, &format!("{endpoint}/t/{}", s.id()), token)?;
         for doc in &docs {
             for (other, r) in &self.targets {

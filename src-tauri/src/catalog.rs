@@ -46,6 +46,10 @@ pub(crate) use catalog_types::{
 };
 use catalog_types::{OfficialContext, OwnershipRecord};
 
+pub(crate) fn recovery_path(data: &Path) -> PathBuf {
+    data.join("catalog-recovery.json")
+}
+
 pub(crate) fn fixed_catalog_path(home: &Path) -> PathBuf {
     home.join(".codex")
         .join("model-catalogs")
@@ -62,6 +66,41 @@ fn is_fixed_pointer(pointer: Option<&Path>, fixed_path: &Path) -> bool {
 
 fn owned_record(record: &OwnershipRecord, fixed_path: &Path, config_path: &Path) -> bool {
     paths_eq(&record.fixed_path, fixed_path) && paths_eq(&record.config_path, config_path)
+}
+
+pub(crate) enum ReleasedCatalog {
+    KeepWindow,
+    PerModel,
+}
+
+// The legacy owner returns its pointer after the assignment has detached.
+// A saved assignment may take it back only from that exact released state.
+pub(crate) fn released_assignment_catalog(
+    recovery: &Path,
+    config: &Path,
+    fixed: &Path,
+    root: &Value,
+) -> Option<ReleasedCatalog> {
+    let pointer = Path::new(root.get("model_catalog_json")?.as_str()?);
+    if paths_eq(pointer, fixed) {
+        return None;
+    }
+    let record = read_record(recovery).ok()??;
+    if !record.released
+        || !owned_record(&record, fixed, config)
+        || record.original_model_catalog_json.as_deref().map(Path::new) != Some(pointer)
+    {
+        return None;
+    }
+    match record.window_policy {
+        context::WindowPolicy::PerModel(original)
+            if root.get("model_context_window").and_then(Value::as_i64) == Some(original) =>
+        {
+            Some(ReleasedCatalog::PerModel)
+        }
+        context::WindowPolicy::PerModel(_) | context::WindowPolicy::External => None,
+        _ => Some(ReleasedCatalog::KeepWindow),
+    }
 }
 
 fn rewrite_stale_fixed_pointer(

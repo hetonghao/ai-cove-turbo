@@ -89,7 +89,7 @@ impl RuntimePaths {
     }
 
     fn catalog_recovery_path(&self) -> PathBuf {
-        self.data_dir.join("catalog-recovery.json")
+        catalog::recovery_path(&self.data_dir)
     }
 
     fn preferences_path(&self) -> PathBuf {

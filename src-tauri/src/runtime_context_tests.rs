@@ -1,9 +1,186 @@
 use super::*;
-use crate::routing::Agent;
+use crate::routing::{Agent, Candidate, PRESET, application::Request};
+use serde_json::json;
 use std::{error::Error, fs};
 use tempfile::tempdir;
 
 type TestResult = Result<(), Box<dyn Error>>;
+
+async fn assigned_codex(
+    home: &Path,
+    per_model: bool,
+) -> Result<(RuntimePaths, Request), Box<dyn Error>> {
+    let paths = RuntimePaths {
+        config_path: home.join(".codex/config.toml"),
+        data_dir: home.join("data"),
+    };
+    let original = home.join(".codex/original.json");
+    fs::create_dir_all(home.join(".codex"))?;
+    fs::write(
+        &original,
+        json!({"models":[catalog::client_model(CatalogModel::basic("writer".into()))]}).to_string(),
+    )?;
+    let window = if per_model {
+        "model_context_window=600000\n"
+    } else {
+        ""
+    };
+    fs::write(
+        &paths.config_path,
+        format!(
+            "model_provider='relay'\nmodel='writer'\n{window}model_catalog_json={}\n[model_providers.relay]\nbase_url='{AI_COVE_UPSTREAM}'\n",
+            toml_edit::value(original.display().to_string())
+        ),
+    )?;
+    let app = AppRuntime::new(paths.clone());
+    app.initialize().await;
+    if per_model {
+        app.choose_context_window(600_000, true).await?;
+    }
+    let request = app
+        .with_routing(|m| {
+            m.set_key(Some(Agent::Codex), Some("sk-fixture"))?;
+            let revision = json!(m.state())["catalog"]["revision"]
+                .as_u64()
+                .ok_or("revision")?;
+            let models = ["writer", "reviewer"].map(|name| {
+                Candidate::from_entry(
+                    PRESET,
+                    name,
+                    &json!({"supported_endpoint_types":["openai-response"]}),
+                    "manual",
+                )
+            });
+            let [writer, reviewer] = models.each_ref().map(|m| m.candidate_id.clone());
+            m.save_candidates(revision, models.into())?;
+            let request = Request {
+                revision: revision + 1,
+                model_ids: vec![writer, reviewer.clone()],
+                roles: BTreeMap::from([
+                    ("review".into(), reviewer.clone()),
+                    ("subagent".into(), reviewer),
+                ]),
+                ..Request::default()
+            };
+            let preview = m.preview(&request)?;
+            m.apply(&preview.ticket)?;
+            Ok(request)
+        })
+        .await?;
+    app.shutdown().await?;
+    Ok((paths, request))
+}
+
+#[tokio::test]
+async fn codex_assignment_resumes_after_turbo_returns_the_original_catalog() -> TestResult {
+    let dir = tempdir()?;
+    let (paths, request) = assigned_codex(dir.path(), false).await?;
+    let original = dir.path().join(".codex/original.json");
+    let bytes = fs::read(&original)?;
+    let fixed = catalog::fixed_catalog_path(dir.path());
+    let config = || {
+        fs::read_to_string(&paths.config_path)?
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(io::Error::other)
+    };
+    for _ in 0..2 {
+        assert_eq!(config()?["model_catalog_json"].as_str(), original.to_str());
+        let app = AppRuntime::new(paths.clone());
+        app.initialize().await;
+        let status = json!(lock_mutex(&app.routing).refresh());
+        let target = &status["targets"][0];
+        assert_eq!(target["active"], true, "{}", target["problem"]);
+        assert_eq!(
+            target["selection"]["models"].as_array().map(Vec::len),
+            Some(2)
+        );
+        let applied = config()?;
+        assert_eq!(applied["model_catalog_json"].as_str(), fixed.to_str());
+        assert_eq!(applied["review_model"].as_str(), Some("reviewer"));
+        assert_eq!(
+            applied["agents"]["default_subagent_model"].as_str(),
+            Some("reviewer")
+        );
+        let before = fs::read(&paths.config_path)?;
+        lock_mutex(&app.routing).preview(&request)?;
+        assert_eq!(fs::read(&paths.config_path)?, before);
+        app.shutdown().await?;
+        assert_eq!(config()?["model_catalog_json"].as_str(), original.to_str());
+        assert_eq!(fs::read(&original)?, bytes);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_assignment_never_reclaims_a_different_catalog_after_exit() -> TestResult {
+    let dir = tempdir()?;
+    let (paths, request) = assigned_codex(dir.path(), false).await?;
+    let config = fs::read_to_string(&paths.config_path)?;
+    let changed = config.replace("original.json", "someone-else.json");
+    assert_ne!(changed, config);
+    fs::write(&paths.config_path, changed)?;
+    let fixed = catalog::fixed_catalog_path(dir.path());
+    let before = fs::read(&fixed)?;
+    let app = AppRuntime::new(paths.clone());
+    app.initialize().await;
+    {
+        let mut routing = lock_mutex(&app.routing);
+        let state = json!(routing.refresh());
+        let target = &state["targets"][0];
+        assert_eq!(target["active"], false);
+        assert!(
+            routing
+                .retry(target["id"].as_str().ok_or("target")?)
+                .is_err()
+        );
+        assert!(
+            routing
+                .preview(&request)
+                .is_err_and(|e| e.contains("外部工具"))
+        );
+    }
+    app.shutdown().await?;
+    assert!(fs::read_to_string(&paths.config_path)?.contains("someone-else.json"));
+    assert_eq!(fs::read(&fixed)?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_assignment_honors_the_released_window_and_protects_a_later_edit() -> TestResult {
+    let dir = tempdir()?;
+    let (paths, _) = assigned_codex(dir.path(), true).await?;
+    let read = || fs::read_to_string(&paths.config_path);
+    assert!(read()?.contains("600000"));
+    let app = AppRuntime::new(paths.clone());
+    app.initialize().await;
+    assert!(lock_mutex(&app.routing).codex_bound());
+    assert!(!read()?.contains("model_context_window"));
+    app.shutdown().await?;
+    let restored = read()?;
+    assert!(restored.contains("600000") && restored.contains("original.json"));
+    fs::write(&paths.config_path, restored.replace("600000", "400000"))?;
+    let next = AppRuntime::new(paths.clone());
+    next.initialize().await;
+    assert!(!lock_mutex(&next.routing).codex_bound());
+    assert!(read()?.contains("400000") && read()?.contains("original.json"));
+    next.shutdown().await?;
+    assert!(read()?.contains("400000"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_assignment_requires_the_catalog_release_record() -> TestResult {
+    let dir = tempdir()?;
+    let (paths, request) = assigned_codex(dir.path(), false).await?;
+    fs::remove_file(paths.catalog_recovery_path())?;
+    let app = AppRuntime::new(paths.clone());
+    app.initialize().await;
+    assert!(!lock_mutex(&app.routing).codex_bound());
+    assert!(lock_mutex(&app.routing).preview(&request).is_err());
+    assert!(fs::read_to_string(&paths.config_path)?.contains("original.json"));
+    app.shutdown().await?;
+    Ok(())
+}
 
 fn released_window(home: &Path, url: &str) -> Result<RuntimePaths, Box<dyn Error>> {
     let paths = RuntimePaths {
