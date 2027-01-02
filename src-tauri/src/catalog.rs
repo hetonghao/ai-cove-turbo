@@ -51,9 +51,11 @@ pub(crate) fn recovery_path(data: &Path) -> PathBuf {
 }
 
 pub(crate) fn fixed_catalog_path(home: &Path) -> PathBuf {
-    home.join(".codex")
-        .join("model-catalogs")
-        .join("ai_cove_turbo.json")
+    catalog_path_in(&home.join(".codex"))
+}
+
+pub(crate) fn catalog_path_in(codex_home: &Path) -> PathBuf {
+    codex_home.join("model-catalogs").join("ai_cove_turbo.json")
 }
 
 fn paths_eq(left: &Path, right: &Path) -> bool {
@@ -68,9 +70,9 @@ fn owned_record(record: &OwnershipRecord, fixed_path: &Path, config_path: &Path)
     paths_eq(&record.fixed_path, fixed_path) && paths_eq(&record.config_path, config_path)
 }
 
-pub(crate) enum ReleasedCatalog {
-    KeepWindow,
-    PerModel,
+pub(crate) struct ReleasedCatalog {
+    pub(crate) fixed_path: PathBuf,
+    pub(crate) per_model: bool,
 }
 
 // The legacy owner returns its pointer after the assignment has detached.
@@ -81,26 +83,33 @@ pub(crate) fn released_assignment_catalog(
     fixed: &Path,
     root: &Value,
 ) -> Option<ReleasedCatalog> {
-    let pointer = Path::new(root.get("model_catalog_json")?.as_str()?);
-    if paths_eq(pointer, fixed) {
+    let pointer = match root.get("model_catalog_json") {
+        Some(value) => Some(Path::new(value.as_str()?)),
+        None => None,
+    };
+    if is_fixed_pointer(pointer, fixed) {
         return None;
     }
     let record = read_record(recovery).ok()??;
     if !record.released
         || !owned_record(&record, fixed, config)
-        || record.original_model_catalog_json.as_deref().map(Path::new) != Some(pointer)
+        || record.original_model_catalog_json.as_deref().map(Path::new) != pointer
     {
         return None;
     }
-    match record.window_policy {
+    let per_model = match record.window_policy {
         context::WindowPolicy::PerModel(original)
             if root.get("model_context_window").and_then(Value::as_i64) == Some(original) =>
         {
-            Some(ReleasedCatalog::PerModel)
+            true
         }
-        context::WindowPolicy::PerModel(_) | context::WindowPolicy::External => None,
-        _ => Some(ReleasedCatalog::KeepWindow),
-    }
+        context::WindowPolicy::PerModel(_) | context::WindowPolicy::External => return None,
+        context::WindowPolicy::Ask | context::WindowPolicy::KeepGlobal => false,
+    };
+    Some(ReleasedCatalog {
+        fixed_path: record.fixed_path,
+        per_model,
+    })
 }
 
 fn rewrite_stale_fixed_pointer(

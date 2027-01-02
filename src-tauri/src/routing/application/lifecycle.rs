@@ -32,6 +32,35 @@ pub(super) struct LocalToken {
 }
 
 impl Manager {
+    fn check_restored_fields(&self, saved: &Receipt, docs: &[Document]) -> Result<()> {
+        for doc in docs {
+            let fields = saved
+                .restored
+                .get(&doc.path)
+                .ok_or("配置位置已变更，请重新预览")?;
+            for (key, expected) in fields {
+                if doc.matches_field(key, expected) {
+                    continue;
+                }
+                // Old Windows receipts fingerprinted the fixed path before the
+                // legacy catalog returned its original pointer on shutdown.
+                if key.as_slice() == ["model_catalog_json"]
+                    && let [cfg, _] = docs
+                    && cfg.path == doc.path
+                    && let Some(released) = self.released_codex_catalog(&saved.selection, docs)
+                    && crate::routing::document::matches_hash(
+                        Some(&serde_json::json!(released.fixed_path)),
+                        expected,
+                    )
+                {
+                    continue;
+                }
+                return Err("退出后配置已变化，保留外部修改，请重新预览".into());
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn local_token(
         &self,
         selection: &Selection,
@@ -62,13 +91,8 @@ impl Manager {
             });
             let previous = if let Some(r) = saved
                 && r.restored.len() == docs.len()
-                && docs.iter().all(|doc| {
-                    r.restored.get(&doc.path).is_some_and(|fields| {
-                        fields
-                            .iter()
-                            .all(|(key, value)| doc.matches_field(key, value))
-                    })
-                }) {
+                && self.check_restored_fields(r, docs).is_ok()
+            {
                 r.codex_token.as_ref()
             } else {
                 None
@@ -622,19 +646,14 @@ impl Manager {
         if source.credential_version.as_ref() != Some(&saved.credential_version) {
             return Err("密钥已更换或撤销，请重新预览并确认应用".into());
         }
-        let mut revisions = BTreeMap::new();
-        for doc in saved.selection.documents(&self.home, false)? {
-            if !saved.restored.is_empty() {
-                let owned = saved
-                    .restored
-                    .get(&doc.path)
-                    .ok_or("配置位置已变更，请重新预览")?;
-                if owned.iter().any(|(k, v)| !doc.matches_field(k, v)) {
-                    return Err("退出后配置已变化，保留外部修改，请重新预览".into());
-                }
-            }
-            revisions.insert(doc.path.clone(), doc.revision());
+        let docs = saved.selection.documents(&self.home, false)?;
+        if !saved.restored.is_empty() {
+            self.check_restored_fields(&saved, &docs)?;
         }
+        let revisions = docs
+            .iter()
+            .map(|doc| (doc.path.clone(), doc.revision()))
+            .collect();
         self.install(saved.selection, Some(&revisions)).map(drop)
     }
     pub(crate) fn resume(&mut self) {

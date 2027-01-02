@@ -182,6 +182,44 @@ async fn codex_assignment_requires_the_catalog_release_record() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn codex_assignment_upgrades_the_windows_catalog_fingerprint() -> TestResult {
+    for valid in [true, false] {
+        let dir = tempdir()?;
+        let (paths, _) = assigned_codex(dir.path(), false).await?;
+        let targets = paths.data_dir.join("routing/targets");
+        let file = fs::read_dir(targets)?
+            .next()
+            .ok_or("missing assignment")??
+            .path();
+        let mut receipt: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
+        let fields = receipt["restored"]
+            .as_object_mut()
+            .ok_or("restored files")?
+            .iter_mut()
+            .find(|(path, _)| Path::new(path) == paths.config_path)
+            .and_then(|(_, fields)| fields.as_array_mut())
+            .ok_or("restored config")?;
+        // Older Windows builds rewrote one separator. The manual receipt saved
+        // the fixed pointer just before the legacy owner returned the original.
+        assert!(!fields.iter().any(|f| f[0] == json!(["model_catalog_json"])));
+        let prior = if valid {
+            catalog::fixed_catalog_path(dir.path())
+        } else {
+            dir.path().join("unrelated.json")
+        };
+        let fingerprint = catalog::revision(&serde_json::to_vec(&prior)?);
+        fields.push(json!([["model_catalog_json"], fingerprint]));
+        fs::write(&file, serde_json::to_vec(&receipt)?)?;
+        let app = AppRuntime::new(paths.clone());
+        app.initialize().await;
+        assert_eq!(lock_mutex(&app.routing).codex_bound(), valid);
+        app.shutdown().await?;
+        assert!(fs::read_to_string(&paths.config_path)?.contains("original.json"));
+    }
+    Ok(())
+}
+
 fn released_window(home: &Path, url: &str) -> Result<RuntimePaths, Box<dyn Error>> {
     let paths = RuntimePaths {
         config_path: home.join(".codex/config.toml"),

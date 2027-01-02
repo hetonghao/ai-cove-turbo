@@ -350,7 +350,7 @@ fn field_hash(value: Option<&Value>) -> String {
     }
     digest(value.to_string().as_bytes())
 }
-fn matches_hash(value: Option<&Value>, expected: &str) -> bool {
+pub(super) fn matches_hash(value: Option<&Value>, expected: &str) -> bool {
     if expected.starts_with("json-") {
         return field_hash(value) == expected;
     }

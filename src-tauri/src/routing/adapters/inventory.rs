@@ -159,7 +159,7 @@ impl Agent {
         Ok(match self {
             Self::Codex => vec![
                 file("config.toml", Kind::Toml),
-                file("model-catalogs/ai_cove_turbo.json", Kind::Json),
+                (crate::catalog::catalog_path_in(root), Kind::Json),
             ],
             Self::Opencode => {
                 let path = match env_dir("OPENCODE_CONFIG") {

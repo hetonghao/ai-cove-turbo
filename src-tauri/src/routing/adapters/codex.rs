@@ -92,14 +92,17 @@ pub(super) fn project(s: &Selection, docs: &mut [Document], base: &str, token: &
     let id = s.provider_id();
     check_effective_route(&cfg.value, &id, base)?;
     bind_codex_proxy_placeholder(cfg, base, token)?;
-    let path = catalog.path.to_str().ok_or("模型目录路径无效")?;
-    if cfg
-        .value
-        .get("model_catalog_json")
-        .and_then(Value::as_str)
-        .is_some_and(|p| std::path::Path::new(p) != catalog.path)
-    {
-        return Err("当前模型目录由外部工具管理，请先核对归属".into());
+    match cfg.value.get("model_catalog_json") {
+        None => {
+            let path = catalog.path.to_str().ok_or("模型目录路径无效")?;
+            cfg.set(&["model_catalog_json"], json!(path))?;
+        }
+        // Rewriting an equivalent path would claim a field owned by the legacy catalog.
+        Some(value)
+            if value
+                .as_str()
+                .is_some_and(|p| std::path::Path::new(p) == catalog.path) => {}
+        Some(_) => return Err("当前模型目录由外部工具管理，请先核对归属".into()),
     }
     cfg.set(&["model_provider"], json!(id))?;
     for (key, value) in [
@@ -112,7 +115,6 @@ pub(super) fn project(s: &Selection, docs: &mut [Document], base: &str, token: &
     ] {
         cfg.set(&["model_providers", &id, key], value)?;
     }
-    cfg.set(&["model_catalog_json"], json!(path))?;
     if let Some(default) = &s.default_id {
         let model = s.model(default)?;
         cfg.set(&["model"], json!(model.raw_model_id))?;

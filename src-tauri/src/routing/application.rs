@@ -880,6 +880,26 @@ impl Manager {
         let docs = self.docs(s)?;
         self.render_documents(s, docs, token)
     }
+    fn released_codex_catalog(
+        &self,
+        selection: &Selection,
+        docs: &[Document],
+    ) -> Option<crate::catalog::ReleasedCatalog> {
+        if selection.agent != Agent::Codex || selection.native || selection.upstream_id != PRESET {
+            return None;
+        }
+        let saved = self.targets.get(&selection.id())?;
+        if !saved.resume || saved.selection.native || saved.selection.upstream_id != PRESET {
+            return None;
+        }
+        let [cfg, catalog] = docs else { return None };
+        crate::catalog::released_assignment_catalog(
+            &self.catalog_recovery,
+            &cfg.path,
+            &catalog.path,
+            &cfg.value,
+        )
+    }
     fn render_documents(
         &self,
         s: &Selection,
@@ -912,24 +932,13 @@ impl Manager {
             }
         }
         let endpoint = self.endpoint.as_ref().ok_or("本地通道尚未启动")?;
-        if s.agent == Agent::Codex
-            && !s.native
-            && s.upstream_id == PRESET
-            && self.targets.get(&s.id()).is_some_and(|r| {
-                r.resume && !r.selection.native && r.selection.upstream_id == PRESET
-            })
-            && let [cfg, catalog] = docs.as_mut_slice()
-            && let Some(released) = crate::catalog::released_assignment_catalog(
-                &self.catalog_recovery,
-                &cfg.path,
-                &catalog.path,
-                &cfg.value,
-            )
+        if let Some(released) = self.released_codex_catalog(s, &docs)
+            && let [cfg, _] = docs.as_mut_slice()
         {
             // Stage the handoff in the same transaction as the provider and models.
             // The original values stay in the assignment's backup for release.
             cfg.remove(&["model_catalog_json"])?;
-            if matches!(released, crate::catalog::ReleasedCatalog::PerModel) {
+            if released.per_model {
                 cfg.remove(&["model_context_window"])?;
             }
         }

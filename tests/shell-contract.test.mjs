@@ -518,6 +518,7 @@ test("Windows 探测 Codex 不启动 PowerShell", async () => {
 
 test("Windows 能定位 Codex CLI 并使用本机路径分隔符", async () => {
   const catalog = await readFile(new URL("../src-tauri/src/catalog.rs", import.meta.url), "utf8");
+  const inventory = await readFile(new URL("../src-tauri/src/routing/adapters/inventory.rs", import.meta.url), "utf8");
   const lib = await readFile(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
 
   assert.match(catalog, /fn bundled_cli_candidates\(\)/);
@@ -527,7 +528,10 @@ test("Windows 能定位 Codex CLI 并使用本机路径分隔符", async () => {
   assert.match(catalog, /USERPROFILE/);
   assert.match(catalog, /join\("\.codex"\)\s*\.join\("bin"\)/);
   assert.match(catalog, /fn paths_eq\(/);
-  assert.match(catalog, /home\.join\("\.codex"\)\s*\.join\("model-catalogs"\)\s*\.join\("ai_cove_turbo\.json"\)/);
+  assert.match(catalog, /catalog_path_in\(&home\.join\("\.codex"\)\)/);
+  assert.match(catalog, /codex_home\.join\("model-catalogs"\)\s*\.join\("ai_cove_turbo\.json"\)/);
+  assert.match(inventory, /crate::catalog::catalog_path_in\(root\)/);
+  assert.doesNotMatch(inventory, /file\("model-catalogs\/ai_cove_turbo\.json"/);
   assert.doesNotMatch(catalog, /FIXED_CATALOG_RELATIVE_PATH/);
   assert.doesNotMatch(catalog, /home\.join\("\.codex\/config\.toml"\)/);
   assert.match(lib, /home\.join\("\.codex"\)\.join\("config\.toml"\)/);

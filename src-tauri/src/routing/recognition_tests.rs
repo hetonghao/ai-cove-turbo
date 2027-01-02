@@ -224,12 +224,13 @@ fn codex_catalog_ownership_compares_path_components_and_rejects_other_directorie
         fs::read_to_string(home.join(config)).map_err(|e| e.to_string())?,
         external
     );
-    write(
-        home,
-        config,
-        &pointer(".codex/./model-catalogs/ai_cove_turbo.json"),
-    )?;
-    app.preview(&request)?;
+    let equivalent = pointer(".codex/./model-catalogs/ai_cove_turbo.json");
+    write(home, config, &equivalent)?;
+    let preview = app.preview(&request)?;
+    app.apply(&preview.ticket)?;
+    let active = fs::read_to_string(home.join(config)).map_err(|e| e.to_string())?;
+    assert!(active.contains(&equivalent));
+    app.shutdown()?;
     Ok(())
 }
 
