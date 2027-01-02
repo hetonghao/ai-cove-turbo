@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "ai-cove-turbo"
-version = "3.0.5"
+version = "3.0.6"
 dependencies = [
  "axum",
  "base64 0.22.1",
