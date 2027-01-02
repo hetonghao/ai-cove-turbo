@@ -26,6 +26,9 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "native-tokio", "ring", "tls12"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 reqwest = { version = "0.12", default-features = false, features = ["http2", "rustls-tls", "stream"] }
+# 更新包沿用 tauri-plugin-updater 的 HTTP、系统证书和签名验证依赖。
+updater-http = { package = "reqwest", version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
+minisign-verify = "0.2.5"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }

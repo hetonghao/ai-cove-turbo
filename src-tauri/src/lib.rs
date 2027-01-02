@@ -22,6 +22,7 @@ mod session_names;
 pub(crate) mod skills;
 mod skills_catalog;
 mod skills_install;
+mod update_download;
 #[cfg(target_os = "windows")]
 mod windows_process;
 
@@ -57,10 +58,7 @@ mod updater_tests {
 
 use std::{
     process::Command,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -783,10 +781,10 @@ async fn install_update(
     app: AppHandle,
     runtime: State<'_, Arc<AppRuntime>>,
 ) -> Result<AppStatus, String> {
-    if updater_public_key().is_none() {
+    let Some(public_key) = updater_public_key() else {
         runtime.set_update_status("unconfigured", "当前构建未注入 Turbo 独立更新公钥", 0);
         return Ok(runtime.status().await);
-    }
+    };
     let endpoint = updater_endpoint()?;
     let updater = app
         .updater_builder()
@@ -799,27 +797,18 @@ async fn install_update(
         return Ok(runtime.status().await);
     };
     runtime.set_update_status("downloading", "正在下载签名更新", 0);
-    let progress_runtime = Arc::clone(runtime.inner());
-    let downloaded = Arc::new(AtomicU64::new(0));
-    let progress_downloaded = Arc::clone(&downloaded);
-    let bytes = match update
-        .download(
-            move |chunk, total| {
-                let downloaded =
-                    progress_downloaded.fetch_add(chunk as u64, Ordering::Relaxed) + chunk as u64;
-                let progress = total
-                    .filter(|total| *total > 0)
-                    .map_or(0, |total| ((downloaded * 100) / total).min(99) as u8);
-                progress_runtime.set_update_status("downloading", "正在下载签名更新", progress);
-            },
-            || {},
-        )
-        .await
+    let bytes = match update_download::download_verified(
+        &update.download_url,
+        &update.signature,
+        public_key,
+        |progress, message| runtime.set_update_status("downloading", message, progress),
+    )
+    .await
     {
         Ok(bytes) => bytes,
         Err(error) => {
             runtime.set_update_status("error", &format!("下载失败，可重新下载：{error}"), 0);
-            return Err(error.to_string());
+            return Ok(runtime.status().await);
         }
     };
     runtime.set_update_status("installing", "签名已验证，正在安装", 100);

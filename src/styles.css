@@ -3144,11 +3144,10 @@ body[data-active-tab="statistics"] {
   font-family: var(--font-mono);
 }
 
-.b-version-bar__status span {
-  overflow: hidden;
+.b-version-bar__status [data-state="update-message"] {
   color: var(--b-faint);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .b-version-bar__percent {
